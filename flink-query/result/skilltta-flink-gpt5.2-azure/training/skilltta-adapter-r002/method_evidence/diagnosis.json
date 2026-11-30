@@ -1,0 +1,97 @@
+{
+  "diagnoses": [
+    {
+      "id": "D1",
+      "title": "Output includes many jobIds that should be excluded (unfinished / not eligible jobs)",
+      "evidence": [
+        "Per-job feedback reports delivery_issues: [\"unexpected_jobs:362\"] and delivery_contract = failed.",
+        "A large number of exclude:* checks failed (e.g., exclude:6207099771, exclude:6252450609, exclude:6266341588, exclude:8000000004..8000000066, etc.), meaning these jobIds appeared in output but were expected absent.",
+        "Baseline output contains many lines for jobIds that are explicitly labeled exclude:* by the evaluator."
+      ],
+      "likely_root_cause": "The job is not filtering results to jobs that have a JOB FINISH event in the provided job_events input (or is using an incorrect finish filter/join), so it emits longest-stage counts for jobs that are not finished within the job_events file.",
+      "impact": "Breaks the delivery contract by emitting 362 extra tuples; even if per-job counts are otherwise correct, evaluation penalizes presence of unexpected jobIds."
+    },
+    {
+      "id": "D2",
+      "title": "Session boundary error for a small number of boundary-case jobs (incorrect longest-stage size)",
+      "evidence": [
+        "Only 2 positive jobs failed: job:6264439886 and job:6265065829 (correct_jobs = 642 / 644).",
+        "Boundary category shows boundary total=10, correct=8, incorrect=2, consistent with a session-gap edge condition.",
+        "Task timestamps are in microseconds per prompt; Flink windows typically operate on millisecond timestamps unless carefully scaled."
+      ],
+      "likely_root_cause": "Timestamp precision/rounding during microseconds→milliseconds conversion likely distorts inter-event gaps by up to ~1ms (e.g., floor(ts/1000) per event), causing an incorrect split/merge when the true inactivity gap is extremely close to 10 minutes.",
+      "impact": "Produces wrong longest-stage counts for a small number of jobs whose SUBMIT events fall near the 10-minute inactivity threshold."
+    },
+    {
+      "id": "D3",
+      "title": "Emits (jobId,0) rows that are expected to be absent",
+      "evidence": [
+        "Baseline output includes numerous tuples with a zero count, e.g. (6138068982,0), (6234237196,0), (6217588558,0), and many 80000000xx entries with 0.",
+        "These jobIds are largely marked as exclude:* and failed, indicating the evaluator expects no output row at all (not a default 0)."
+      ],
+      "likely_root_cause": "An outer/left join (or union) against job-event-derived jobIds (or similar) is producing default 0 outputs for jobs that do not have qualifying task SUBMIT sessions in the given task file and/or are not eligible per finish criteria.",
+      "impact": "Further increases unexpected job emission and violates expected output semantics."
+    }
+  ],
+  "affected_files": [
+    "src/main/java/clusterdata/query/LongestSessionPerJob.java",
+    "src/main/java/clusterdata/datatypes/TaskEvent.java",
+    "src/main/java/clusterdata/datatypes/JobEvent.java"
+  ],
+  "repair_plan": [
+    {
+      "step": 1,
+      "action": "Derive the set of finished jobs from job_events input",
+      "details": "Parse job events, filter to JOB_FINISH eventType (per trace schema), map to jobId, and distinct to obtain finishedJobIds."
+    },
+    {
+      "step": 2,
+      "action": "Filter longest-stage results to finished jobs with inner semantics",
+      "details": "Ensure the final emitted stream/table contains only jobIds present in finishedJobIds AND present in the computed task-session aggregation (avoid left join defaults that emit 0)."
+    },
+    {
+      "step": 3,
+      "action": "Fix event-time precision for session windowing to address boundary-case errors",
+      "details": "Avoid per-record truncation artifacts around the 10-minute threshold. Prefer keeping timestamps in microseconds as the event-time unit and set the session gap to 10*60*1_000_000 time-units (using Time.milliseconds(...) with scaled units), with a watermark strategy compatible with that scaling (e.g., monotonous timestamps if input is sorted, or a custom generator if needed). Alternatively, use a conversion/rounding scheme proven consistent with expected evaluation."
+    },
+    {
+      "step": 4,
+      "action": "Validate against known failing cases and delivery contract",
+      "details": "Re-check that job:6264439886 and job:6265065829 now match expected counts, and that no exclude:* jobIds are present in the output (eliminate the unexpected_jobs:362 issue)."
+    }
+  ],
+  "preservation_constraints": [
+    "Do not change the class name LongestSessionPerJob.",
+    "Do not modify pom.xml entrypoint/jar configuration.",
+    "Keep output line format exactly \"(first_int,second_int)\"; ordering not required.",
+    "Stage definition must remain: per-job, event-time sessions of task SUBMIT events with a 10-minute inactivity gap.",
+    "Count resubmitted tasks as separate SUBMIT events (no deduplication by task index).",
+    "Ensure sink behavior matches the required single output path (avoid multiple part files unless verifier explicitly accepts them)."
+  ],
+  "confidence": 0.78,
+  "_usage": {
+    "completion_tokens": 18248,
+    "completion_tokens_details": {
+      "accepted_prediction_tokens": 0,
+      "audio_tokens": 0,
+      "reasoning_tokens": 17014,
+      "rejected_prediction_tokens": 0
+    },
+    "latency_checkpoint": {
+      "engine_tbt_ms": 18,
+      "engine_ttft_ms": 1130,
+      "engine_ttlt_ms": 332795,
+      "pre_inference_ms": 226,
+      "service_tbt_ms": 18,
+      "service_ttft_ms": 1762,
+      "service_ttlt_ms": 333421,
+      "user_visible_ttft_ms": 1536
+    },
+    "prompt_tokens": 60459,
+    "prompt_tokens_details": {
+      "audio_tokens": 0,
+      "cached_tokens": 0
+    },
+    "total_tokens": 78707
+  }
+}
