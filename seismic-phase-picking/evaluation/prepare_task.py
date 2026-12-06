@@ -8,6 +8,8 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS = ("group_00", "group_01", "group_02", "group_03")
 OUTPUT_RULE = ("Note that it is acceptable to output more than one P (or S) picks or no P (or S) pick per file.")
+PUBLIC_ENVIRONMENT = "\nenvironment:\n  network_mode: public\n"
+TEST_NETWORK_MODE = "no-network"
 SCORING = """Performance evaluation:
 Each waveform has one P ground-truth item and one S item. Use the waveform's full filename,
 including .npz, and submit a single zero-based integer sample index for each phase.
@@ -36,9 +38,13 @@ def prepare(split, output):
     prompt, heading, _ = text.partition("Performance evaluation:\n")
     if not heading or OUTPUT_RULE not in prompt:
         raise ValueError("Original task prompt format changed")
+    if prompt.count(PUBLIC_ENVIRONMENT) != 1:
+        raise ValueError("Cannot set test network policy: original environment header changed")
+    prompt = prompt.replace(PUBLIC_ENVIRONMENT, PUBLIC_ENVIRONMENT.replace("public", TEST_NETWORK_MODE), 1)
     prompt = prompt.replace("12000 samples", f"{samples} samples")
     environment = output / "environment"
     shutil.copytree(ROOT / "environment", environment, ignore=shutil.ignore_patterns("data"))
+    shutil.copyfile(ROOT / "evaluation/Dockerfile", environment / "Dockerfile")
     shutil.copytree(group / "inputs/data", environment / "data")
     verifier = output / "verifier"
     verifier.mkdir()
@@ -51,7 +57,7 @@ def prepare(split, output):
                                     + SCORING, encoding="utf-8", newline="\n")
     export = {"task_id": "seismic-phase-picking", "split": split, "sample_rate_hz": rate,
               "window_seconds": manifest["window_seconds"], "items": manifest["groups"][split]["gt_items"],
-              "output": "/root/results.csv"}
+              "network_mode": TEST_NETWORK_MODE, "output": "/root/results.csv"}
     (output / "EXPORT.json").write_text(json.dumps(export, indent=2) + "\n", encoding="utf-8")
     return output
 

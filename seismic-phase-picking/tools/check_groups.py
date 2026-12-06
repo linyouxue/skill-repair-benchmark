@@ -91,10 +91,17 @@ def main():
     report["distance_snr_strata_match"] = True
     report["distinct_waveform_arrays"] = len(waveforms)
     with TemporaryDirectory(prefix="seismic-export-") as temp:
+        prepare = str(EVALUATION / "prepare_task.py")
+        training = Path(temp) / "train"
+        subprocess.run([sys.executable, prepare, "--split", "train", "--output", str(training)], check=True)
+        assert (training / "task.md").read_bytes() == (ROOT / "task.md").read_bytes()
+        assert (training / "environment/Dockerfile").read_bytes() == (ROOT / "environment/Dockerfile").read_bytes()
         for group in GROUPS:
             task = Path(temp) / group
-            subprocess.run([sys.executable, str(EVALUATION / "prepare_task.py"), "--split", group,
+            subprocess.run([sys.executable, prepare, "--split", group,
                             "--output", str(task)], check=True)
+            assert "\nenvironment:\n  network_mode: no-network\n" in (task / "task.md").read_text(encoding="utf-8")
+            assert (task / "environment/Dockerfile").read_bytes() == (EVALUATION / "Dockerfile").read_bytes()
             input_files = {path.name for path in (task / "environment/data").iterdir()}
             reference = task / "verifier/labels.csv"
             reference_labels = SCORER["read_labels"](reference)
@@ -112,6 +119,7 @@ def main():
                                 "--sample-rate-hz", str(rate)]))
             assert (result["correct"], result["total"]) == (200, 200)
     report["test_task_exports_verified"] = 4
+    report["test_network_mode"] = "no-network"
     (ROOT / "tools/validation.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 
