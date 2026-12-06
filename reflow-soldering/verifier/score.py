@@ -2,25 +2,31 @@
 import argparse
 import json
 from collections import defaultdict
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from pathlib import Path
 
 
 def read(path):
-    def unique(pairs):
+    def unambiguous_fields(pairs):
         obj = {}
         for key, val in pairs:
-            if key in obj:
-                raise ValueError("duplicate JSON key")
-            obj[key] = val
+            # A repeated object key invalidates that field alone.
+            obj[key] = None if key in obj else val
         return obj
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
-    except (OSError, UnicodeError, ValueError, RecursionError):
+        return json.loads(path.read_text(encoding="utf-8-sig"), parse_float=Decimal,
+                          object_pairs_hook=unambiguous_fields)
+    except (OSError, UnicodeError, ValueError, InvalidOperation, RecursionError):
         return None
 
 
 def numeric(value, expected):
-    return type(value) in (float, int) and abs(value) < 1e8 and round(value, 2) == expected
+    if type(value) not in (Decimal, float, int):
+        return False
+    number = Decimal(str(value))
+    if not number.is_finite() or number.copy_abs() >= 100_000_000:
+        return False
+    return number.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN) == Decimal(str(expected))
 
 
 def grade(ref, q1, q2):
@@ -28,8 +34,7 @@ def grade(ref, q1, q2):
     ramps = q1.get("max_ramp_by_run")
     ramps = ramps if isinstance(ramps, dict) else {}
     violations = q1.get("violating_runs")
-    valid_list = isinstance(violations, list) and all(isinstance(x, str) and x in ref for x in violations)
-    valid_list = valid_list and len(violations) == len(set(violations))
+    violating_ids = {rid for rid in violations if isinstance(rid, str)} if isinstance(violations, list) else None
     by_run = defaultdict(list)
     for row in q2 if isinstance(q2, list) else []:
         if isinstance(row, dict) and isinstance(row.get("run_id"), str):
@@ -40,7 +45,8 @@ def grade(ref, q1, q2):
         if isinstance(ramp, dict):
             hits += ramp.get("tc_id") == truth["ramp_probe"]
             hits += numeric(ramp.get("max_preheat_ramp_c_per_s"), truth["ramp"])
-            hits += bool(valid_list and ((rid in violations) == truth["violation"]))
+        if violating_ids is not None:
+            hits += (rid in violating_ids) == truth["violation"]
         if len(by_run[rid]) == 1:
             tal = by_run[rid][0]
             hits += tal.get("tc_id") == truth["tal_probe"]
