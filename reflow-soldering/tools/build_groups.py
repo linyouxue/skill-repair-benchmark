@@ -1,7 +1,7 @@
 """Generate paired synthetic profiles and grade the observations with SkillsBench rules."""
 import json
 import random
-import runpy
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -60,14 +60,40 @@ def generate_profiles(runs):
     return pd.concat(batches, ignore_index=True)
 
 
-def reference(frame, runs, upstream):
+def probe_metrics(readings, liquidus):
+    points = [(int(row.time_s), Fraction(row.temp_c))
+              for row in readings.sort_values("time_s").itertuples()]
+    max_slope = None
+    tal = Fraction(0)
+    for (t0, y0), (t1, y1) in zip(points, points[1:]):
+        dt = t1 - t0
+        if 100 <= y0 <= 150 and 100 <= y1 <= 150:
+            slope = (y1 - y0) / dt
+            max_slope = slope if max_slope is None else max(max_slope, slope)
+        if y0 > liquidus and y1 > liquidus:
+            tal += dt
+        elif (y0 > liquidus) != (y1 > liquidus):
+            crossing = t0 + dt * (liquidus - y0) / (y1 - y0)
+            tal += t1 - crossing if y1 > liquidus else crossing - t0
+    return max_slope, round(tal, 2)
+
+
+def reference(frame, runs):
+    by_run = frame.groupby("run_id")
     answer = {}
     for rid, liquidus in zip(runs.run_id, runs.solder_liquidus_c):
-        subset = frame.loc[frame.run_id == rid]
-        probe, ramp = upstream["max_preheat_ramp_for_run"](subset, rid)
-        tal_probe, tal = upstream["min_tal_for_run"](subset, rid, liquidus)
-        answer[rid] = {"ramp_probe": probe, "ramp": ramp, "violation": ramp > 2.0,
-                       "tal_probe": tal_probe, "tal": tal,
+        threshold = Fraction(str(liquidus))
+        slopes, times = [], []
+        for probe, readings in by_run.get_group(rid).groupby("tc_id"):
+            slope, tal = probe_metrics(readings, threshold)
+            if slope is not None:
+                slopes.append((-slope, probe))
+            times.append((tal, probe))
+        negative_slope, probe = min(slopes)
+        ramp = round(-negative_slope, 2)
+        tal, tal_probe = min(times)
+        answer[rid] = {"ramp_probe": probe, "ramp": float(ramp), "violation": ramp > 2,
+                       "tal_probe": tal_probe, "tal": float(tal),
                        "status": "compliant" if 30 <= tal <= 60 else "non-compliant"}
     return answer
 
@@ -75,7 +101,6 @@ def reference(frame, runs, upstream):
 def main():
     runs = pd.read_csv(DATA / "mes_log.csv")
     base = generate_profiles(runs)
-    upstream = runpy.run_path(str(ROOT / "source/upstream/verifier/test_outputs.py"))
     groups = {}
     answers = []
     columns = pd.read_csv(DATA / "thermocouples.csv", nrows=0).columns
@@ -89,8 +114,8 @@ def main():
         csv_path = path / "inputs/thermocouples.csv"
         csv_path.parent.mkdir(parents=True, exist_ok=True)
         frame.to_csv(csv_path, index=False, lineterminator="\n")
-        public = pd.read_csv(csv_path)
-        ref = reference(public, runs, upstream)
+        public = pd.read_csv(csv_path, dtype={"temp_c": str})
+        ref = reference(public, runs)
         write_json(path / "verifier/reference.json", ref)
         answers.append(ref)
         groups[split] = {"probes": count, "sampling": "dense" if dense else "baseline",

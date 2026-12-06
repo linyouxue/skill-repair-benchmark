@@ -3,6 +3,7 @@ import csv
 import json
 import runpy
 from collections import defaultdict
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,11 +18,11 @@ def rows(path):
 def calculate(path, thresholds):
     probes = defaultdict(list)
     for row in rows(path):
-        probes[row["run_id"], row["tc_id"]].append((int(row["time_s"]), float(row["temp_c"])))
+        probes[row["run_id"], row["tc_id"]].append((int(row["time_s"]), Decimal(row["temp_c"])))
     slopes, times = defaultdict(list), defaultdict(list)
     for (rid, probe), points in probes.items():
         points.sort()
-        eligible, total = [], 0.0
+        eligible, total = [], Decimal(0)
         threshold = thresholds[rid]
         for (a,x), (b,y) in zip(points, points[1:]):
             if 100 <= min(x,y) and max(x,y) <= 150:
@@ -38,13 +39,13 @@ def calculate(path, thresholds):
         slope, probe = min(slopes[rid])
         tal, tal_probe = min(times[rid])
         ramp = round(-slope, 2)
-        answer[rid] = {"ramp_probe": probe, "ramp": ramp, "violation": ramp > 2,
-                       "tal_probe": tal_probe, "tal": tal, "status": "compliant" if 30 <= tal <= 60 else "non-compliant"}
+        answer[rid] = {"ramp_probe": probe, "ramp": float(ramp), "violation": ramp > 2,
+                       "tal_probe": tal_probe, "tal": float(tal), "status": "compliant" if 30 <= tal <= 60 else "non-compliant"}
     return answer
 
 
 def main():
-    thresholds = {r["run_id"]: float(r["solder_liquidus_c"]) for r in rows(ROOT/"environment/data/mes_log.csv")}
+    thresholds = {r["run_id"]: Decimal(r["solder_liquidus_c"]) for r in rows(ROOT/"environment/data/mes_log.csv")}
     evaluation = ROOT/"evaluation"
     manifest = json.loads((evaluation/"manifest.json").read_text(encoding="utf-8"))
     profiles = {}
@@ -63,14 +64,28 @@ def main():
         assert len(times) == manifest["groups"][folder.name]["samples_per_probe"]
         assert sum(1 for _ in rows(path)) == len(expected_keys) == manifest["groups"][folder.name]["csv_data_rows"]
         ref = json.loads((folder/"verifier/reference.json").read_text(encoding="utf-8"))
-        independently = calculate(path, thresholds)
+        with localcontext() as context:
+            context.prec = 50
+            context.rounding = ROUND_HALF_EVEN
+            independently = calculate(path, thresholds)
         assert ref == independently
+        if dense:
+            # Guards the tie and midpoint regressions introduced in PR #98.
+            assert ref["R0047"]["ramp_probe"] == "TC2"
+            assert ref["R0034"]["ramp"] == 2.06
         q1 = {"violating_runs": [rid for rid,s in ref.items() if s["violation"]],
               "max_ramp_by_run": {rid: {"tc_id": r["ramp_probe"], "max_preheat_ramp_c_per_s": r["ramp"]}
                                   for rid,r in ref.items()}}
         q2 = [{"run_id": rid, "tc_id": r["tal_probe"], "tal_s": r["tal"], "status": r["status"]}
               for rid,r in ref.items()]
         assert GRADE(ref,q1,q2) == 360 and GRADE(ref,None,None) == 0
+        listed = q1["violating_runs"]
+        assert GRADE(ref, dict(q1, violating_runs=listed + [listed[0]]), q2) == 360
+        assert GRADE(ref, dict(q1, violating_runs=listed[1:] + ["unknown"]), q2) == 359
+        other_ramps = q1["max_ramp_by_run"].copy()
+        del other_ramps[listed[0]]
+        assert GRADE(ref, dict(q1, max_ramp_by_run=other_ramps), q2) == 358
+        assert GRADE(ref, q1, q2 + [q2[0]]) == 357
         q2[0]["tal_s"] += 1
         assert GRADE(ref,q1,q2) == 359
         q2.pop(0)
