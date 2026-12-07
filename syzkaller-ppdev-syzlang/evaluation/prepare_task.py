@@ -43,6 +43,10 @@ def export_case(group, device, target):
     shutil.copytree(source / "include", data / "include")
     guide, = (source / "guides").glob(device + ".*")
     shutil.copyfile(guide, data / "device-guide.txt")
+    shutil.copytree(source / "numbers", data / "numbers")
+    evidence = source / "evidence" / device
+    if evidence.is_dir() and any(evidence.iterdir()):
+        shutil.copytree(evidence, data / "evidence")
     shutil.copyfile(shared / "Dockerfile", env / "Dockerfile")
     for folder in (data, target / "verifier"):
         folder.mkdir(parents=True, exist_ok=True)

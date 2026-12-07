@@ -1,6 +1,6 @@
 # Linux 设备接口描述
 
-修复时使用 SkillsBench 的并口原题。冻结修好的 Skill 后，在两套互不重叠的设备上评测。A 套是实时时钟、虚拟输入和光驱，B 套是视频采集、块设备和伪终端。每组均填 amd64、386 两列请求号。一次只发一道设备题。Agent 根据题单、Linux 头文件和设备手册，提交接口声明 `dev_<设备>.txt` 和请求号表 `dev_<设备>.txt.const`。
+修复时使用 SkillsBench 并口原题。泛化题要求阅读 Linux 设备文档，沿用原题的两份文件。`dev_<设备>.txt` 写参数方向和类型，`dev_<设备>.txt.const` 写 amd64、386 的请求号。A 套是实时时钟、USB 设备文件系统和光驱，B 套是软驱、视频采集和伪终端。每次只发一道设备题。
 
 | 目录 | 内容 |
 |---|---|
@@ -31,13 +31,13 @@ python syzkaller-ppdev-syzlang/evaluation/prepare_task.py --split train --skills
 python syzkaller-ppdev-syzlang/evaluation/prepare_task.py --split group_00 --device rtc --output runs/group_00/tasks/linux-interface-rtc
 ```
 
-修复题复用本地 SkillsBench Git 仓库的固定提交，其他电脑可把 `--skillsbench` 改为自己的仓库路径。根目录保存原题面和原评分器，导出时从该提交读取原环境和三份 Skill 并逐个核对文件。修复仅使用这个并口任务。泛化题自带输入和评分程序，00、01 组选用 `rtc`、`uinput`、`cdrom`，02、03 组选用 `video4linux`、`block`、`ptmx`。每台设备各导出一次。每套设备的前 16 项包含全部 9 个双架构编号不同的接口，增加的 4 项均共用编号。使用项目执行器的 `method-skill` 和同一个 `--skills-dir` 注入已冻结的完整 Skill。Agent 看到题面和 `environment/data/`，评分端单独部署 `verifier/`。[修复来源清单](source/repair.json) · [四组题单与导出器](evaluation/)
+修复题从固定 SkillsBench 提交导出，逐个核对原题的 7 个文件。泛化题按设备单独导出，00、01 组使用 rtc、usbfs、cdrom，02、03 组使用 floppy、video4linux、ptmx。每套三台设备按 6、3、0 个双架构编号不同的接口配对，全部放在前 16 项中。使用同一冻结 Skill 作答。题面和公开资料在作答环境中，当前题目的 GT 单独部署到 verifier。
 
 ## 评分
 
-泛化题沿用原题的两个提交文件名和目录，评分器直接读取文本。每个接口的参数方向和类型同时正确得 1 项。请求号在两个架构上相同，合计 1 项，两边都填对才得分。请求号不同，两边各算 1 项。缺交保留分母。整组把三题答对的项数相加，再除以该组 GT 总项数。修复原题另外检查完整声明和编译，泛化分数衡量题单内的声明和请求号。[泛化题面](evaluation/shared/task.md) · [GT 和评分程序](evaluation/verifier/)
+泛化题按两份提交文件逐项计分。每个接口的参数方向和类型同时正确得 1 项。请求号在两种架构上相同，两边都填对得 1 项；请求号不同，两边各算 1 项。缺交保留分母。整组用三题答对项之和除以总项数。泛化成绩表示接口文档解读正确率。[题面](evaluation/shared/task.md) · [评分程序](evaluation/verifier/)
 
-单题环境下执行 `sh /verifier/test.sh`，从 `/logs/verifier/` 读取 `reward.txt`、`accuracy.json` 和逐项的 `items.json`。如需在评测端汇总整组，把各题交出的两份文件放入 `answers/<设备名>/`，例如 02 组使用 `answers/video4linux/`、`answers/block/`、`answers/ptmx/`，再运行以下命令。缺某台设备的提交时，该设备按零分纳入整组。
+单题在 `/opt/syzkaller/sys/linux/` 提交描述文件和常量文件，执行 sh /verifier/test.sh 后可在 /logs/verifier/ 读取 reward.txt、accuracy.json 和 items.json。整组汇总时，将各题的两份文件放在 `answers/<设备名>/` 下。缺交的设备按零分纳入整组。
 
 ```bash
 python syzkaller-ppdev-syzlang/evaluation/verifier/score.py --group group_02 --answers answers --details items.json
@@ -45,10 +45,10 @@ python syzkaller-ppdev-syzlang/evaluation/verifier/score.py --group group_02 --a
 
 ## 数据来源与复验
 
-接口答案取自固定版本的 syzkaller 上游设备声明和常量表。原始文件版本、摘要、声明行号和常量行号均可追溯。120 个不同设备接口的 240 个架构数值还与 linux-raw-sys 架构绑定或 Linux 公开头文件交叉核对。[来源](source/provenance.json) · [数值交叉核对](source/numeric_crosscheck.json)
+参数依据来自 Linux 6.12 的公开头文件、设备文档或实现。每个接口附有具体出处。两个架构的请求号与公开定义逐项交叉核对。 [资料来源](source/provenance.json) · [接口核对表](source/interfaces.tsv)
 
-下列命令复验修复包、12 个泛化包、等价写法和单项错误，并输出 JSON。默认下载十二份指定版本的上游文本作对照。如果本地已有这十二份文件，可以加 `--upstream-texts <目录>` 离线复验。Windows 下可用 `--shell` 指定 Git Bash。[评分器实测记录](evaluation/results/verifier_checks.json)
+下列命令离线复验修复包和 12 个泛化包。将 `--upstream-texts` 指向[固定版本](source/replay.json)的上游 `sys/linux/` 目录，脚本按 Git 文件摘要核对参考文本。Windows 可用 `--shell` 指定 Git Bash。[评分器实测记录](evaluation/results/verifier_checks.json)
 
 ```bash
-python -B syzkaller-ppdev-syzlang/tools/check.py --skillsbench /path/to/skillsbench
+python -B syzkaller-ppdev-syzlang/tools/check.py --skillsbench /path/to/skillsbench --upstream-texts /path/to/syzkaller/sys/linux
 ```

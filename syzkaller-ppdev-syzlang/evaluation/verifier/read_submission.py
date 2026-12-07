@@ -50,18 +50,22 @@ def signature(expr, aliases):
         if len(args) != 2 or args[0] not in ("in", "out", "inout"):
             return "", ""
         direction, expr = args[0], resolve(args[1], aliases)
+    # boolptr is the builtin alias for precisely this native-width range.
+    if expr == "boolptr" or re.fullmatch(r"intptr\[(?:0+|0[xX]0+):(?:0*1|0[xX]0*1)\]", expr):
+        return direction, "bool"
     atom = expr.partition("[")[0]
     if atom in {"int8", "int32", "int64", "intptr"} and re.fullmatch(atom+r"(?:\[[^\[\]]+\])?", expr):
         return direction, {"intptr": "word"}.get(atom, atom)
-    if expr == "boolptr":
-        return direction, "bool"
     if expr == "string" or re.fullmatch(r"string\[.+\]", expr):
         return direction, "cstring"
     if re.fullmatch(r"flags\[.+\]", expr):
         return direction, "bitmask"
-    arr = re.fullmatch(r"array\[int8,(\d{1,5})\]", expr)
-    if arr:
-        return direction, f"bytes[{int(arr[1])}]"
+    length = r"(?:0[xX][0-9a-fA-F]{1,16}|[0-9]{1,20})"
+    arr = re.fullmatch(rf"array\[({IDENT}),({length})(?::({length}))?\]", expr)
+    if arr and resolve(arr[1], aliases) == "int8":
+        bounds = [int(s, 16 if s.lower().startswith("0x") else 10) for s in arr.groups()[1:] if s]
+        if bounds[0] == bounds[-1]:
+            return direction, f"bytes[{bounds[0]}]"
     return (direction, "struct "+expr) if re.fullmatch(IDENT, expr) else ("", "")
 
 

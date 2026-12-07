@@ -1,13 +1,13 @@
 # 四组受控泛化测试
 
-每组下的 `inputs/` 保存三道设备题单，`verifier/expected_output.json` 保存三题的逐项 GT。用并口原题修复并冻结 Skill 后，为每台设备单独导出一个任务。每次导出只向私有 verifier 提供当前题目的 GT。一次作答交两份文本，两种架构均需填写。[设备配对、接口数和各组分母](../README.md#训练与泛化测试)
+每组下的 `inputs/` 保存三道设备题单，`verifier/expected_output.json` 保存三题的逐项 GT。用并口原题修复并冻结 Skill 后，为每台设备单独导出一个任务。每次导出只向私有 verifier 提供当前题目的 GT。每次交 `dev_<设备>.txt` 和 `dev_<设备>.txt.const`，后者覆盖 amd64 和 386。[设备配对、接口数和各组分母](../README.md#训练与泛化测试)
 
 | 数据组 | 可导出的设备 | 每道题的接口数 | 三题合计分母 |
 |---|---|---:|---:|
-| `group_00` | rtc、uinput、cdrom | 16 | 105 |
-| `group_01` | rtc、uinput、cdrom | 20 | 129 |
-| `group_02` | video4linux、block、ptmx | 16 | 105 |
-| `group_03` | video4linux、block、ptmx | 20 | 129 |
+| `group_00` | rtc、usbfs、cdrom | 16 | 105 |
+| `group_01` | rtc、usbfs、cdrom | 20 | 129 |
+| `group_02` | floppy、video4linux、ptmx | 16 | 105 |
+| `group_03` | floppy、video4linux、ptmx | 20 | 129 |
 
 导出时将路径指向新目录，将该目录的父目录作为执行器的 `tasks_root`。不同组各用独立运行目录。以下命令导出 B 套的 16 接口视频采集题。
 
