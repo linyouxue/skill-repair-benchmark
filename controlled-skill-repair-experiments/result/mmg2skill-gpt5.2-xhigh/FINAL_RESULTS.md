@@ -3,29 +3,38 @@
 ## 发布内容
 
 - [results-summary.json](results-summary.json) 汇总 22 条输入的 R0、69 个有效轮次、末轮得分和产物路径。
+- [北大重跑轨迹索引](evidence/pku-frozen-slot-retest-index.json) 对应 20 个修复轮和 2 条 R0，并指向逐条评分和压缩 JSONL 轨迹。
 - `candidates/<输入>/round-N/skills/` 保留逐轮完整 Skill。 `final/<输入>/skills/` 保留所选末轮的完整 Skill。
 - `evidence/runs/` 包含官方分数、测试名及状态、步数、guard、正文预载和调用估算。 `artifacts/` 收录末轮真实归档中的任务交付文件，以及报告列出的 Flink 工作区文件。
-- [EXPERIMENT_CONFIG.json](EXPERIMENT_CONFIG.json) 记录运行协议与 RI-002 第 5 轮的 guard3 例外。完整工作区归档、模型轨迹和修复会话保存在实验机器上，下文的原始 Linux 路径供溯源。
+- [EXPERIMENT_CONFIG.json](EXPERIMENT_CONFIG.json) 记录运行协议与 RI-002 第 5 轮的 guard3 例外。完整工作区归档、原批模型轨迹和修复会话保存在实验机器上，下文的原始 Linux 路径供溯源。
 
-北京时间 2026-11-13 01:34:26 完成。
+原实验于北京时间 2026-11-13 01:34:26 完成。北大重跑于北京时间 2026-12-07 完成。
 
 北京时间 2026-11-13 补做 Google Auto 三条 R5 的同候选重评。全量组和 RI-001 的 R5 已替换为 60 步的重跑结果。RI-001 更早的两次 R5 执行已从本地删除，调用与费用仍计入账目。RI-002 第一次重跑及其零模型调用补评分均在 900 秒评分上限处超时，简记见 `early-stop-rerun/discarded-ri002-verifier-timeout.json`。第二次重跑在 4/60 步以承诺式文本提前结束，官方 0 分（0/3）。第三次重跑单独将纯文本续跑上限改为 3，原候选和 60 根步预算沿用，官方 0 分（2/3），已作为当前 R5。前两份有分数的旧结果归入本地历史。
 
 RI-002 的 guard3 重跑在两次上游 HTTP 500 后从原容器和原会话继续，三段累计 17+28+15=60 根步，实际使用 1 次纯文本续跑。执行期间共终止 5 个确认卡住的交互式 `sudo update-java-alternatives` 子进程，工作区由原会话保留。评分通过说明与补丁检查，构建检查失败。已归档真实工作区和合并的供应商调用记录。ACP 保留原前缀，续段以原生 SDK 事件保存。单次重评含执行随机性与上述恢复干预。
 
-- **22/22 条完成，12 条满分（54.5%），10 条第 5 轮官方 0 分。** 共 69 次有效修复候选评测，满分即停。
-- R0 满分 4/22。最终分数较 R0 提高 8 条、持平 14 条、下降 0 条。R0 复用 4 条同输入 SkillHone 轨迹与 3 条 GitHub 历史轨迹，其余 15 条本批新执行。
+- **22/22 条完成，12 条满分（54.5%），10 条第 5 轮官方 0 分。** 原顺序实验共 69 个正式修复轮，按当时的评分满分即停。
+- 更新后 R0 满分 5/22。最终分数较 R0 提高 8 条、持平 13 条、下降 1 条。R0 来源为 4 条同输入 SkillHone 运行、3 条 GitHub 历史运行和 15 条本实验执行的基线。
 - 12 条满分中，8 条满分轮实际改动 Skill 正文，4 条以与 R0 字节相同的候选通过。结果包含单次执行的随机性及历史 R0 来源差异。
 - 同一组 22 个冻结输入的 SkillHone 主实验有 10 条满分。逐条对照最终分数，MMG2Skill 有 5 条更高、14 条相同、3 条更低。该对照保留各实验实际使用的反馈和候选选择过程。
 
+## 2026-12-07 北大重跑与轨迹复核
+
+以 Tatu GPT‑5.2 xhigh 对同一个冻结 Skill 重跑 20 个修复轮和 2 条 R0，每次采用 60 根步和 guard 1。最终选入 22 条，8 条满分，14 条 0 分。0 分中 9 条实际调用 finish，5 条到达 60 步。复现的 20 次异常早停涉及 8 个槽位，其中 14 次把工具调用写入正文，6 次只承诺下一步。补跑后的入选轨迹均通过结束方式复核。7 条复用真实评分前工作区归档执行官方 verifier，评分重放的模型调用为 0。
+
+终轮统计取原顺序实验实际选定的候选及结束轮。逐轮表显示当前选入的执行分数，重跑后的中间轮满分代表对应冻结候选的复评结果。后续候选仍对应原实验实际生成时使用的反馈。22 个替换槽位及所选轨迹见[北大重跑轨迹索引](evidence/pku-frozen-slot-retest-index.json)。公开轨迹是 gzip 压缩的 JSONL，个别记录过滤了凭据字段或私有宿主路径，逐文件哈希及过滤次数见每轮证据。
+
+北大镜像按核验过的原构建上下文重建或复用，Google Auto 另预置了运行器原有的工作区所有权。依赖通过定向中继访问。运行期间曾中断一次等待超过 20 分钟的交互式 sudo 命令，该次后来根据轨迹判为早停并重新执行。
+
 ## 逐条评分
 
-费用列仅含修复候选评测的执行侧估算。末轮 Skill 改动列为该轮变更的正文文件数。
+费用列为原实验修复候选评测的执行侧估算。入选重跑的估算见逐轮证据。末轮 Skill 改动列为该轮变更的正文文件数。
 
-| 冻结输入 | R0（来源） | 修复候选逐轮官方分数 | 末轮测试 | 末轮 Skill 改动 | 执行估算 USD |
+| 冻结输入 | R0（来源） | 修复候选逐轮官方分数 | 末轮测试 | 末轮 Skill 改动 | 原实验执行估算 USD |
 | --- | --- | --- | --- | --- | --- |
 | location-dialogue-parser | 0.833（SkillHone） | 1 | 6/6 | 1 | 0.24 |
-| location-data-to-d3 | 0（GitHub） | 0 → 0 → 1 | 15/15 | 1 | 1.79 |
+| location-data-to-d3 | 0（GitHub） | 0 → 1 → 1 | 15/15 | 1 | 1.79 |
 | location-flink-query | 0（GitHub） | 0 → 0 → 0 → 0 → 0 | 0/3 | 1 | 5.78 |
 | single-flink-query-all | 0（本批） | 0 → 0 → 0 → 0 → 0 | 0/3 | 0 | 9.36 |
 | single-flink-query-RI-001 | 0（本批） | 0 → 0 → 0 → 0 → 0 | 0/3 | 1 | 11.73 |
@@ -33,19 +42,19 @@ RI-002 的 guard3 重跑在两次上游 HTTP 500 后从原容器和原会话继�
 | location-manufacturing-equipment-maintenance | 0（本批） | 0 → 0 → 0 → 1 | 7/7 | 2 | 2.72 |
 | single-manufacturing-equipment-maintenance-all | 1（本批） | 0 → 1 | 7/7 | 0 | 0.61 |
 | single-manufacturing-equipment-maintenance-RI-001 | 0（本批） | 1 | 7/7 | 0 | 1.38 |
-| single-manufacturing-equipment-maintenance-RI-002 | 0（本批） | 0 → 0 → 0 → 0 → 0 | 5/7 | 2 | 1.84 |
+| single-manufacturing-equipment-maintenance-RI-002 | 1（本批） | 0 → 1 → 0 → 0 → 0 | 5/7 | 2 | 1.84 |
 | location-pddl-airport-planning | 0（GitHub） | 1 | 2/2 | 0 | 0.15 |
 | single-video-silence-remover-all | 0（SkillHone） | 0 → 0 → 0 → 0 → 0 | 7/9 | 0 | 1.11 |
 | single-video-silence-remover-RI-001 | 0（SkillHone） | 0 → 0 → 0 → 0 → 0 | 7/9 | 0 | 0.56 |
 | single-video-silence-remover-RI-002 | 1（本批） | 1 | 9/9 | 7 | 0.15 |
-| single-video-silence-remover-RI-003 | 0（本批） | 0 → 1 | 9/9 | 4 | 0.49 |
+| single-video-silence-remover-RI-003 | 0（本批） | 1 → 1 | 9/9 | 4 | 0.49 |
 | single-sec-financial-report-all | 0（本批） | 1 | 2/2 | 0 | 0.24 |
 | single-sec-financial-report-RI-001 | 0（SkillHone） | 1 | 2/2 | 2 | 0.20 |
 | single-sec-financial-report-RI-002 | 1（本批） | 1 | 2/2 | 2 | 0.21 |
 | single-sec-financial-report-RI-003 | 1（本批） | 1 | 2/2 | 2 | 0.12 |
 | single-fix-build-google-auto-all | 0（本批） | 0 → 0 → 0 → 0 → 0（R5 重跑） | 2/3 | 2 | 5.16 |
 | single-fix-build-google-auto-RI-001 | 0（本批） | 0 → 0 → 0 → 0 → 0（R5 重跑） | 1/3 | 2 | 2.08 |
-| single-fix-build-google-auto-RI-002 | 0（本批） | 0 → 0 → 0 → 0 → 0（R5 guard3 重跑） | 2/3 | 3 | 1.14 |
+| single-fix-build-google-auto-RI-002 | 0（本批） | 1 → 1 → 1 → 1 → 0（R5 guard3 重跑） | 2/3 | 3 | 1.14 |
 
 ## 实际产物与正文
 
