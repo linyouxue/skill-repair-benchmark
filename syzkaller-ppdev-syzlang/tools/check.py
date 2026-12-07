@@ -1,4 +1,4 @@
-"""Calibrate the exported static graders against published text and isolated mistakes."""
+"""Replay pinned public documents through the exported verifier and check item-level grading."""
 import argparse
 import hashlib
 import json
@@ -9,228 +9,246 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from urllib.request import urlopen
+from unittest.mock import Mock
 
-ROOT = Path(__file__).resolve().parents[1]
-EVAL = ROOT / "evaluation"
+import build
+
+ROOT = build.ROOT
+EVAL = build.EVAL
 sys.path[:0] = [str(EVAL), str(EVAL / "verifier")]
 import prepare_task
-import read_submission
 import score
-
-
-def verified_texts(cache):
-    sources = score.load(ROOT / "source/provenance.json")
-    texts = {}
-    for source, meta in sources.items():
-        if source.startswith("sys/linux/"):
-            name = Path(source).name
-            if cache is None:
-                with urlopen(meta["url"], timeout=30) as response:
-                    data = response.read()
-            else:
-                data = (cache / name).read_bytes()
-            if hashlib.sha256(data).hexdigest() != meta["sha256"]:
-                raise ValueError(f"Reference source changed: {name}")
-            texts[name] = data.decode()
-    return texts
-
-
-def constant_row(name, values, formatted=False):
-    arch_names = {"amd64": "x86_64", "386": "i386"} if formatted else {}
-    pairs = list(values.items())
-    if formatted:
-        pairs.reverse()
-    return name + " = " + ", ".join(
-        f"{arch_names.get(a,a)}:{hex(v) if formatted else v}" for a,v in pairs)
-
-
-def declaration_variants(line, index):
-    """Change the spelling of an existing field, or change just its passing convention."""
-    func, body = line.split("(", 1)
-    fields = read_submission.split_args(body.partition("#")[0].strip()[:-1])
-    if len(fields) == 2:
-        return line, func + "(" + ", ".join(fields + ["arg intptr"]) + ")"
-    label, expr = fields[2].split(None, 1)
-    alias = f"doc_alias_{index}"
-    equivalent = (f"type {alias}_base {expr}\ntype {alias} {alias}_base\n" +
-                  func + "(" + ", ".join(fields[:2] + [f"{label} {alias}"]) + ")")
-    pointer = re.fullmatch(r"ptr\[(inout|in|out),\s*(.+)\]", expr)
-    if pointer:
-        changed = "in" if pointer[1] != "in" else "out"
-        wrong_expr = f"ptr[{changed}, {pointer[2]}]"
-    else:
-        wrong_expr = f"ptr[in, {expr}]"
-    wrong = func + "(" + ", ".join(fields[:2] + [label+" "+wrong_expr]) + ")"
-    return equivalent, wrong
+import read_submission as submission
 
 
 def shell_grade(task, answers, shell):
     logs = task / "logs"
     env = {**os.environ, "ANSWERS_DIR": str(answers.resolve()), "VERIFIER_LOGS": str(logs.resolve())}
-    subprocess.run([shell, "verifier/test.sh"], cwd=task, env=env,
-                   check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([shell, "verifier/test.sh"], cwd=task, env=env, check=True, stdout=subprocess.DEVNULL)
     result = score.load(logs / "accuracy.json")
+    details = score.load(logs / "items.json")
     assert float((logs / "reward.txt").read_text()) == result["accuracy"]
-    assert sum(i["hit"] for i in score.load(logs / "items.json")) == result["correct"]
+    assert result["total"] == len(details) and result["correct"] == sum(r["hit"] for r in details)
     return result
 
 
-def check_device(task, answers, texts, shell):
-    private = task / "verifier"
-    q = score.load(private / "question.json")
-    ref = score.load(private / "reference.json")
-    names, arches = q["interfaces"], q["architectures"]
-    assert list(ref) == names and score.load(task / "environment/data/question.json") == q
-    assert {p.name for p in (task/"environment/data").iterdir()} == {"question.json","include","device-guide.txt"}
-    assert set(p.name for p in (task/"environment").iterdir()) == {"data","Dockerfile"}
-    source = EVAL/"shared/environment"
-    guide, = (source/"guides").glob(q["device"] + ".*")
-    assert (task/"environment/data/device-guide.txt").read_bytes() == guide.read_bytes()
-    for h in (source/"include").rglob("*.h"):
-        assert (task/"environment/data"/h.relative_to(source)).read_bytes() == h.read_bytes()
-    for name in ("score.py", "read_submission.py", "test.sh"):
-        assert (private/name).read_bytes() == (EVAL/"verifier"/name).read_bytes()
+def source_files(directory, dev, pin):
+    stem = pin["stems"].get(dev, "dev_" + dev)
+    paths = [directory / (stem + suffix) for suffix in (".txt", ".txt.const")]
+    for p in paths:
+        data = p.read_bytes()
+        digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        if digest != pin["git_blobs"][p.name]:
+            raise ValueError(f"{p.name} differs from the pinned upstream file")
+    return paths
+
+
+def grade_text(q, ref, desc, nums):
+    # Let the same file parser read in-memory text without altering the upstream files.
+    def file(text):
+        return Mock(read_text=lambda **kwargs: text)
+
+    return score.grade_case(ref, q, submission.declarations(file(desc)),
+                            submission.constants(file(nums), q["architectures"]))
+
+
+def one_miss(items, name, field, arch=None):
+    lost = [row for row in items if not row["hit"]]
+    assert len(lost) == 1 and (lost[0]["name"], lost[0]["field"]) == (name, field), lost
+    if arch:
+        bad = [a for a, n in lost[0]["actual"].items() if n != lost[0]["expected"]]
+        assert bad == [arch], lost
+
+
+def check_bool_alias():
+    """Guards the original-file parser from the benchmark added in PR #95 (3ff5677d0)."""
+    name = "EXAMPLE_SWITCH"
+    ref = {name: {"direction": "in", "type": "bool", "numbers": {"amd64": 42, "386": 42}}}
+    q = {"interfaces": [name], "architectures": build.ARCHES}
+    nums = "arches = amd64, 386\nEXAMPLE_SWITCH = 42\n"
+
+    def result(arg, aliases=""):
+        declaration = f"ioctl$example(dummy fd, command const[{name}], setting {arg})\n"
+        return grade_text(q, ref, aliases + declaration, nums)
+
+    for arg in ("ptr[in,boolptr]", "ptr[in,intptr[0:1]]", "ptr[in,intptr[0x0:0x01]]"):
+        assert all(row["hit"] for row in result(arg)), arg
+    aliases = "type First intptr[0:1]\ntype Second First\n"
+    assert all(row["hit"] for row in result("ptr[in, Second]", aliases))
+    for arg in ("ptr[in,intptr[0:2]]", "ptr[in,int32[0:1]]", "ptr[out,boolptr]", "intptr[0:1]"):
+        one_miss(result(arg), name, "declaration")
+    basic = f"ioctl$example(dummy fd, command const[{name}], setting ptr[in,boolptr])\n"
+    for answers in ("", basic + basic):
+        one_miss(grade_text(q, ref, answers, nums), name, "declaration")
+    for table in ("arches = amd64, 386\n", nums + "EXAMPLE_SWITCH = 42\n"):
+        one_miss(grade_text(q, ref, basic, table), name, "number")
+    return {"equivalent_full_credit": 4, "different_lost_declaration_only": 4,
+            "missing_or_duplicate_lost_one_item": 4}
+
+
+def check_faults(q, ref, descpath, constpath):
+    decls = submission.declarations(descpath)["interfaces"]
+    values = submission.constants(constpath, q["architectures"])
+    params = {r["name"]: r for r in decls if r["name"] in ref}
+    nums = {(r["name"], r["arch"]): r for r in values if r["name"] in ref}
+
+    def grade():
+        return score.grade_case(ref, q, {"interfaces": decls}, values)
+
+    for name in ref:
+        for arch in q["architectures"]:
+            row = nums[name, arch]
+            original = row["value"]
+            row["value"] = int(original, 0) ^ 1
+            one_miss(grade(), name, "number", arch)
+            row["value"] = original
+        row = params[name]
+        for field, alternatives in (("direction", ("in", "out")), ("type", ("int8", "int64"))):
+            original = row[field]
+            row[field] = next(v for v in alternatives if v != original)
+            one_miss(grade(), name, "declaration")
+            row[field] = original
+    assert all(item["hit"] for item in grade())
+
+
+def wrong_386(constpath, name, numbers):
+    original = constpath.read_bytes()
+    text = original.decode("utf-8")
+    pattern = r"^" + re.escape(name) + r"[ \t]*=(.*)$"
+    match = re.search(pattern, text, re.M)
+    terms = []
+    for term in match[1].split(","):
+        *arches, value = term.strip().split(":")
+        if "386" in arches:
+            arches.remove("386")
+            if not arches:
+                continue
+        terms.append(":".join([*arches, value]))
+    terms.append(f"386:{numbers['386'] ^ 1}")
+    line = name + " = " + ", ".join(terms)
+    wrong, count = re.subn(pattern, line, text, flags=re.M)
+    assert count == 1
+    # The pinned files contain extra architectures. Keep those values intact too.
+    header = re.search(r"^arches\s*=([^\n]+)", text, re.M)
+    all_arches = [a.strip() for a in header[1].split(",")]
+    def values():
+        return {r["arch"]: score.uint32(r["value"]) for r in submission.constants(constpath, all_arches)
+                if r["name"] == name}
+    before = values()
+    constpath.write_bytes(wrong.encode("utf-8"))
+    assert values() == {**before, "386": numbers["386"] ^ 1}
+    return original
+
+
+def check_device(task, folder, shell, upstream, pin):
+    q = score.load(task / "verifier/question.json")
+    ref = score.load(task / "verifier/reference.json")
+    assert list(ref) == q["interfaces"] and q == score.load(task / "environment/data/question.json")
+    assert not list((task / "environment").rglob("reference.json"))
+    assert not list((task / "environment").rglob("interfaces.tsv"))
     dev = q["device"]
-    decl = answers / ("dev_" + dev + ".txt")
-    nums = answers / (decl.name + ".const")
-    answers.mkdir(parents=True)
-    empty = shell_grade(task, answers, shell)
-    assert empty["correct"] == 0
-    decl.write_text(texts[decl.name], encoding="utf-8")
-    nums.write_text(texts[nums.name], encoding="utf-8")
-    native = shell_grade(task, answers, shell)
-    total = native["total"]
-    assert native["correct"] == total == empty["total"]
-    upstream_lines = texts[decl.name].splitlines()
-    lines = [upstream_lines[ref[n]["description_line"] - 1] for n in names]
-    alts, wrongs = zip(*(declaration_variants(line, i) for i,line in enumerate(lines)))
-    pairs = [{a: ref[n]["numbers"][a] for a in arches} for n in names]
-    basic_header = "arches = " + ", ".join(arches)
-    fmt_header = "arches = " + ", ".join({"amd64":"x86_64","386":"i386"}[a] for a in reversed(arches))
-    original = [constant_row(n, pair) for n,pair in zip(names, pairs)]
-    formatted = [constant_row(n, pair, True) for n,pair in zip(names, pairs)]
+    filename = "dev_" + dev + ".txt"
+    prompt = (task / "task.md").read_text(encoding="utf-8")
+    for suffix in ("", ".const"):
+        assert f"`/opt/syzkaller/sys/linux/{filename}{suffix}`" in prompt
+    assert ".tsv" not in prompt
+    folder.mkdir(parents=True)
+    empty = shell_grade(task, folder, shell)
+    total = empty["total"]
+    assert not empty["correct"]
+    paths = [folder / filename, folder / (filename + ".const")]
+    for origin, path in zip(source_files(upstream, dev, pin), paths):
+        shutil.copyfile(origin, path)
+    assert shell_grade(task, folder, shell)["correct"] == total
+    desc, nums = (p.read_text(encoding="utf-8") for p in paths)
 
-    def write(path, records):
-        path.write_text("\n".join(records)+"\n", encoding="utf-8")
+    def formatted(text):
+        return "# layout only\r\n" + "\r\n".join(line + "  " for line in text.splitlines()) + "\r\n"
 
-    equivalent = {}
-    for style, declarations, header, values in (
-        ("format", list(reversed(lines)), fmt_header, reversed(formatted)),
-        ("aliases", alts, basic_header, original),
-        ("combined", list(reversed(alts)), fmt_header, reversed(formatted)),
-    ):
-        write(decl, declarations)
-        write(nums, [header, *values])
-        result = shell_grade(task, answers, shell)
-        equivalent[style] = result["correct"]
-        assert result["correct"] == total, (dev,style,result)
-
-    def only_miss(name, field, arch=None):
-        items = score.read_case(q, ref, answers)
-        missed = [i for i in items if not i["hit"]]
-        assert len(items) == total and len(missed) == 1, (dev,name,field,missed)
-        item = missed[0]
-        assert (item["name"], item["field"]) == (name, field), item
-        if arch:
-            assert [a for a,v in item["actual"].items() if v != item["expected"]] == [arch], item
-
-    write(decl, lines)
-    mutations = 0
-    for index, (name, pair) in enumerate(zip(names, pairs)):
-        for arch, good in pair.items():
-            bad = next((v for v in pair.values() if v != good), good ^ 1)
-            changed = original.copy()
-            changed[index] = constant_row(name, {**pair, arch: bad})
-            write(nums, [basic_header, *changed])
-            only_miss(name, "number", arch)
-            mutations += 1
-    write(nums, [basic_header, *original])
-    for i, wrong in enumerate(wrongs):
-        changed = lines.copy()
-        changed[i] = wrong
-        write(decl, changed)
-        only_miss(names[i], "declaration")
-    for changed in (lines[1:], [*lines, lines[0]]):
-        write(decl, changed)
-        only_miss(names[0], "declaration")
-    write(decl, lines)
-    # Removing the whole row drops one item for a shared value and two for differing values.
-    for changed in (original[1:], [*original, original[0]]):
-        write(nums, [basic_header,*changed])
-        missed = [i for i in score.read_case(q, ref, answers) if not i["hit"]]
-        assert len(missed) == len(set(pairs[0].values()))
-        assert all(i["name"] == names[0] and i["field"] == "number" for i in missed)
-    write(nums, [basic_header,*original])
-    example = None
-    if dev in ("rtc", "video4linux"):
-        name = next(n for n, pair in zip(names, pairs) if len(set(pair.values())) == 2)
-        index = names.index(name)
-        arch = arches[-1]
-        pair = pairs[index]
-        bad = next((v for v in pair.values() if v != pair[arch]), pair[arch] ^ 1)
-        changed = original.copy()
-        changed[index] = constant_row(name, {**pair,arch:bad})
-        write(nums, [basic_header,*changed])
-        item_result = shell_grade(task, answers, shell)
-        assert item_result["correct"] == total-1
-        example = {"interface":name,"arch":arch,"expected":pair[arch],"submitted":bad}
-    return {"total":total,"upstream_correct":native["correct"],"equivalent_correct":equivalent,
-            "empty_correct":0,"single_number_faults":mutations,"single_declaration_faults":len(names),
-            "missing_duplicate_checks":4,"single_error_example":example}
+    for a, b in ((formatted(desc), nums), (desc, formatted(nums)), (formatted(desc), formatted(nums))):
+        assert all(row["hit"] for row in grade_text(q, ref, a, b))
+    result = {"total": total, "standard_correct": total, "empty_correct": 0, "format_checks": 3,
+              "single_number_faults": 2 * len(ref), "single_direction_faults": len(ref),
+              "single_type_faults": len(ref)}
+    if dev == "cdrom":
+        expanded = re.sub(r"\bboolptr\b", "intptr[0:1]", desc)
+        assert expanded != desc
+        result["expanded_bool_correct"] = score.summarize(grade_text(q, ref, expanded, nums))["correct"]
+        assert result["expanded_bool_correct"] == total
+    if "FDGETDRVTYP" in ref:
+        # Regression for the fixed byte-array length in the dataset from PR #95 (3ff5677d0).
+        size_results = {}
+        for length, expected in (("0x10", total), ("16:0x10", total),
+                                 ("0x11", total - 1), ("16:17", total - 1)):
+            variant, count = re.subn(r"(array\[int8,\s*)16\]", rf"\g<1>{length}]", desc)
+            assert count
+            rows = grade_text(q, ref, variant, nums)
+            if expected != total:
+                one_miss(rows, "FDGETDRVTYP", "declaration")
+            size_results[length] = score.summarize(rows)["correct"]
+            assert size_results[length] == expected
+        result["byte_array_length_correct"] = size_results
+    check_faults(q, ref, *paths)
+    return result
 
 
-def main(opts):
-    texts = verified_texts(opts.upstream_texts)
-    shell = opts.shell or shutil.which("sh") or shutil.which("bash")
+def run(opts):
+    shell = opts.shell or shutil.which("sh")
     if not shell:
-        raise ValueError("Pass --shell with a POSIX sh or Bash executable")
-    report = {"repair": {}, "groups": {}}
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        repair = prepare_task.prepare("repair",work/"repair",checkout=opts.skillsbench)
-        pin = score.load(ROOT/"source/repair.json")
-        paths = {p.relative_to(repair).as_posix() for p in repair.rglob("*") if p.is_file()}
-        assert paths == set(pin["files"])
-        report["repair"] = {"commit":pin["commit"], "matching_upstream_files":len(paths)}
-        refs = score.load(EVAL/"verifier/reference.json")
-        panels = (("rtc","uinput","cdrom"), ("video4linux","block","ptmx"))
-        assert set(panels[0]).isdisjoint(panels[1])
-        for index, devices in enumerate(panels):
-            small, large = score.GROUPS[2*index:2*index+2]
-            assert set(score.group_devices(small)) == set(score.group_devices(large)) == set(devices)
-            for dev, quota in zip(devices,(6,3,0)):
-                a,b = [score.load(EVAL/g/"inputs"/(dev+".json")) for g in (small,large)]
-                assert a["architectures"] == b["architectures"] == ["amd64","386"]
-                assert a["interfaces"] == b["interfaces"][:16] and len(a["interfaces"]) == 16
-                assert len(b["interfaces"]) == len(set(b["interfaces"])) == len(refs[dev]) == 20
-                for q in (a,b):
-                    assert sum(len(set(refs[dev][n]["numbers"].values()))==2 for n in q["interfaces"]) == quota
-        for group, total in zip(score.GROUPS,(105,129,105,129)):
+        raise ValueError("Specify a POSIX shell with --shell")
+    for path, data in build.groups():
+        assert score.load(path) == data, path
+    for path, source in score.load(ROOT / "source/provenance.json").items():
+        b = (EVAL / "shared/environment" / path).read_bytes()
+        assert hashlib.sha256(b).hexdigest() == source["sha256"], path
+    pin = score.load(ROOT / "source/replay.json")
+    report = {"repair": {}, "upstream_commit": pin["commit"], "boolean_alias": check_bool_alias(), "groups": {}}
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        repair = prepare_task.prepare("repair", tmp / "repair", checkout=opts.skillsbench)
+        repair_pin = score.load(ROOT / "source/repair.json")
+        files = {f.relative_to(repair).as_posix() for f in repair.rglob("*") if f.is_file()}
+        assert files == set(repair_pin["files"])
+        report["repair"] = {"commit": repair_pin["commit"], "matching_upstream_files": len(files)}
+        for group, denominator in zip(score.GROUPS, (105, 129, 105, 129)):
+            folder = tmp / group / "answers"
+            expected = build.PANELS[int(group[-1]) // 2]
+            assert set(score.group_devices(group)) == set(expected)
             cases = {}
-            snapshots = work/group/"answers"
-            for dev in score.group_devices(group):
-                task = prepare_task.prepare(group,work/group/"tasks"/dev,dev)
-                cases[dev] = check_device(task,snapshots/dev,texts,shell)
-            aggregate, items = score.grade(group,snapshots)
-            failures = [item for item in items if not item["hit"]]
-            example, = (c["single_error_example"] for c in cases.values() if c["single_error_example"])
-            assert aggregate["total"] == total and aggregate["correct"] == total-1
-            assert len(failures)==1 and failures[0]["name"] == example["interface"]
-            report["groups"][group] = {
-                "total":total,"upstream_correct":sum(c["upstream_correct"] for c in cases.values()),
-                "single_number_faults":sum(c["single_number_faults"] for c in cases.values()),
-                "single_declaration_faults":sum(c["single_declaration_faults"] for c in cases.values()),
-                "one_bad_value_correct":aggregate["correct"],"cases":cases}
-    print(json.dumps(report, indent=2))
-    if opts.output:
-        opts.output.write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
+            for dev in expected:
+                task = prepare_task.prepare(group, tmp / group / "tasks" / dev, dev)
+                cases[dev] = check_device(task, folder / dev, shell, opts.upstream_texts, pin)
+            result, items = score.grade(group, folder)
+            assert result["correct"] == result["total"] == denominator
+            first = expected[0]
+            q = score.load(EVAL / group / "inputs" / (first + ".json"))
+            ref = score.load(EVAL / group / "verifier/expected_output.json")[first]
+            name = q["interfaces"][0]
+            file = folder / first / ("dev_" + first + ".txt.const")
+            original = wrong_386(file, name, ref[name]["numbers"])
+            changed, details = score.grade(group, folder)
+            one_miss(details, name, "number", "386")
+            assert changed["total"] == denominator and changed["correct"] == denominator - 1
+            assert shell_grade(tmp / group / "tasks" / first, folder / first, shell)["correct"] == cases[first]["total"] - 1
+            file.write_bytes(original)
+            archived = tmp / group / "withheld"
+            (folder / first).rename(archived)
+            incomplete, _ = score.grade(group, folder)
+            assert incomplete["total"] == denominator and incomplete["correct"] == denominator - cases[first]["total"]
+            report["groups"][group] = {"total": denominator, "standard_correct": result["correct"],
+                "one_bad_value_correct": changed["correct"], "withheld_device_correct": incomplete["correct"], "cases": cases}
+    return report
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--skillsbench", type=Path, required=True)
-    p.add_argument("--upstream-texts", type=Path, help="Optional local directory with the twelve pinned public source files")
-    p.add_argument("--shell", help="sh / Bash executable for testing the actual verifier/test.sh")
-    p.add_argument("--output", type=Path)
-    main(p.parse_args())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skillsbench", type=Path, required=True)
+    parser.add_argument("--upstream-texts", type=Path, required=True, help="Pinned upstream sys/linux text directory")
+    parser.add_argument("--shell")
+    parser.add_argument("--output", type=Path)
+    opts = parser.parse_args()
+    result = json.dumps(run(opts), indent=2) + "\n"
+    if opts.output:
+        opts.output.write_text(result, encoding="utf-8", newline="\n")
+    else:
+        print(result)
