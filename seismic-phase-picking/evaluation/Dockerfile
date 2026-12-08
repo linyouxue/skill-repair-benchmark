@@ -3,9 +3,9 @@ FROM python:3.12-slim
 WORKDIR /root
 ENV SEISBENCH_CACHE_ROOT=/opt/seisbench-cache
 
-# CPU-only evaluation. iptables is used by BenchFlow before the agent starts.
+# BenchFlow uses iptables to block agent egress and procps to stop agent processes before scoring.
 RUN apt-get -o Acquire::Retries=3 update && \
-    apt-get -o Acquire::Retries=3 install -y --no-install-recommends libxml2 libxslt1.1 iptables && \
+    apt-get -o Acquire::Retries=3 install -y --no-install-recommends libxml2 libxslt1.1 iptables procps && \
     rm -rf /var/lib/apt/lists/*
 
 RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
