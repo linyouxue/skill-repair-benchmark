@@ -10,10 +10,12 @@ GROUPS = tuple(f"group_{i:02}" for i in range(4))
 DIRECTION = {"none":"none","no argument":"none","value":"value","by value":"value",
              "in":"in","input":"in","out":"out","output":"out","inout":"inout","in/out":"inout"}
 ARCH = {"amd64":"amd64","x86_64":"amd64","386":"386","i386":"386"}
+# These Linux UAPI outputs carry status or capability bits in a 32-bit word.
+MASK32_OUTPUTS = {"RTC_VL_READ", "USBDEVFS_GET_CAPABILITIES"}
 TYPE = {"none":"none","void":"none","word":"word","intptr":"word","bool":"bool",
         "boolean":"bool","cstring":"cstring","nul-terminated string":"cstring",
         "bitmask":"bitmask","flag mask":"bitmask",
-        **{s:t for t,n in (("int8",8),("int32",32),("int64",64))
+        **{s:t for t,n in (("int8",8),("int16",16),("int32",32),("int64",64))
            for s in (t,f"bits{n}")}}
 
 
@@ -35,6 +37,8 @@ def parameter_type(text, aliases):
         text = clean(aliases[text])
     if text in TYPE:
         return TYPE[text]
+    if text in read_submission.TYPED_FLAGS:
+        return text
     size = re.fullmatch(r"(?:bytes|byte)\s*\[\s*([0-9]{1,5})\s*\]",text)
     if size:
         return f"bytes[{int(size[1])}]"
@@ -79,7 +83,11 @@ def grade_case(ref, question, declarations, constants):
         row = declared.get(name) or {}
         want = [gt["direction"],gt["type"]]
         got = [DIRECTION.get(clean(row.get("direction"))),parameter_type(row.get("type"),aliases)]
-        items.append({"name":name,"field":"declaration","expected":want,"actual":got,"hit":got==want})
+        type_hit = (got[1] == want[1]
+                    or (want[1] == "bitmask" and got[1] in read_submission.TYPED_FLAGS)
+                    or (name in MASK32_OUTPUTS and want == ["out", "int32"] and got[1] == "flags[int32]"))
+        items.append({"name":name,"field":"declaration","expected":want,"actual":got,
+                      "hit":got[0] == want[0] and type_hit})
         # Equal GT values form one scoring item, but require an answer on each requested architecture.
         by_value = {}
         for arch in question["architectures"]:
