@@ -9,7 +9,7 @@
 | [evaluation](evaluation/README.md) | 四组题单、各组 GT 和隔离导出入口 |
 | [verifier](verifier/) | 并口修复题的原始评分程序 |
 | [result](result/README.md) | 原题历史基线与当前收录的运行证据 |
-| [evaluation/results](evaluation/results/README.md) | 四组逐项评分器校验结果，模型泛化成绩待测 |
+| [evaluation/results](evaluation/results/README.md) | 四组评分器校验和官方 Skill 基线，12 道题合计 245/468（52.35%） |
 | [source](source/README.md) | 固定来源、GT 筛选和两个架构数值的交叉核对 |
 
 ## 训练与泛化测试
