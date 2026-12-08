@@ -1,8 +1,21 @@
 """Read the two submitted text files as static documentation."""
 import re
 
-IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
+IDENT = r"[A-Za-z_][A-Za-z_0-9$]*"
 ARCH = {"x86_64": "amd64", "i386": "386"}
+INTEGER_TYPES = ("int8", "int16", "int32", "int64", "intptr")
+BOOL_ALIASES = {"bool" + t[3:]: t + "[0:1]" for t in INTEGER_TYPES}
+TYPED_FLAGS = {f"flags[{t}]" for t in INTEGER_TYPES}
+
+# Parentheses in quoted literals belong to the argument. A trailing attribute
+# list belongs to the declaration, outside the arguments being graded.
+TYPE_TOKEN = rf"{IDENT}(?:\[[^\[\]()\n]+\])?"
+CALL = re.compile(
+    rf"ioctl\${IDENT}\s*\("
+    r'(?P<args>(?:[^()"`]|"(?:\\.|[^"\\])*"|`[^`]*`)*)\)'
+    rf"(?:\s+{TYPE_TOKEN})?"
+    rf"(?:\s*\(\s*{TYPE_TOKEN}(?:\s*,\s*{TYPE_TOKEN})*\s*\))?"
+)
 
 
 def lines(path):
@@ -50,16 +63,22 @@ def signature(expr, aliases):
         if len(args) != 2 or args[0] not in ("in", "out", "inout"):
             return "", ""
         direction, expr = args[0], resolve(args[1], aliases)
-    # boolptr is the builtin alias for precisely this native-width range.
-    if expr == "boolptr" or re.fullmatch(r"intptr\[(?:0+|0[xX]0+):(?:0*1|0[xX]0*1)\]", expr):
+    expr = BOOL_ALIASES.get(expr, expr)
+    if re.fullmatch(r"intptr\[(?:0+|0[xX]0+):(?:0*1|0[xX]0*1)\]", expr):
         return direction, "bool"
     atom = expr.partition("[")[0]
-    if atom in {"int8", "int32", "int64", "intptr"} and re.fullmatch(atom+r"(?:\[[^\[\]]+\])?", expr):
+    if atom in INTEGER_TYPES and re.fullmatch(atom+r"(?:\[[^\[\]]+\])?", expr):
         return direction, {"intptr": "word"}.get(atom, atom)
     if expr == "string" or re.fullmatch(r"string\[.+\]", expr):
         return direction, "cstring"
-    if re.fullmatch(r"flags\[.+\]", expr):
-        return direction, "bitmask"
+    flags = re.fullmatch(rf"flags\[{IDENT}(?:,({IDENT}))?\]", expr)
+    if flags:
+        if flags[1] is None:
+            return direction, "bitmask"
+        storage = resolve(flags[1], aliases)
+        if storage in INTEGER_TYPES:
+            return direction, f"flags[{storage}]"
+        return direction, ""
     length = r"(?:0[xX][0-9a-fA-F]{1,16}|[0-9]{1,20})"
     arr = re.fullmatch(rf"array\[({IDENT}),({length})(?::({length}))?\]", expr)
     if arr and resolve(arr[1], aliases) == "int8":
@@ -79,10 +98,10 @@ def declarations(path):
             aliases[name] = None if name in aliases else re.sub(r"\s+", "", expr)
     rows = []
     for line in content:
-        match = re.fullmatch(rf"ioctl\$({IDENT})\s*\((.*)\)", line)
+        match = CALL.fullmatch(line)
         if not match:
             continue
-        fields = [re.fullmatch(rf"{IDENT}\s+(.+)", field) for field in split_args(match[2])]
+        fields = [re.fullmatch(rf"{IDENT}\s+(.+)", field) for field in split_args(match["args"])]
         if len(fields) not in (2, 3) or not all(fields):
             continue
         types = [re.sub(r"\s+", "", f[1]) for f in fields]

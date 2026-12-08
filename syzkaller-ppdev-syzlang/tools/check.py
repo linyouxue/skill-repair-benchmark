@@ -111,6 +111,69 @@ def check_faults(q, ref, descpath, constpath):
     assert all(item["hit"] for item in grade())
 
 
+def check_documented_forms(q, ref, desc, nums):
+    """Regressions for the three declaration misgrades in PR #104."""
+    mask = [
+        ("mask32", "ptr[out,flags[audit_bits,int32]]", "", True),
+        ("qualified_set_name", "ptr[out,flags[audit$bits,int32]]", "", True),
+        ("base_alias", "ptr[out,flags[audit_bits,audit_u32]]", "", True),
+        ("mask64", "ptr[out,flags[audit_bits,int64]]", "", False),
+        ("unsized_mask", "ptr[out,flags[audit_bits]]", "", False),
+        ("wrong_direction", "ptr[in,flags[audit_bits,int32]]", "", False),
+    ]
+    samples = {
+        "CDROM_CLEAR_OPTIONS": [
+            ("qualified_set_name", "flags[audit$bits]", "", True),
+            ("wrong_kind", "int64", "", False),
+        ],
+        "RTC_VL_READ": mask,
+        "USBDEVFS_GET_CAPABILITIES": mask,
+        "VIDIOC_OVERLAY": [
+            ("bool32", "ptr[in,bool32]", "", True),
+            ("expanded", "ptr[in,int32[0:1]]", "", True),
+            ("local_alias", "ptr[in,audit_switch]", "", True),
+            ("bool64", "ptr[in,bool64]", "", False),
+            ("wrong_direction", "ptr[out,bool32]", "", False),
+        ],
+        "RTC_RD_TIME": [
+            ("timeout", "ptr[out,rtc_time]", " (timeout[100])", True),
+            ("attributes", "ptr[out,rtc_time]", " (timeout[100], prog_timeout[200])", True),
+            ("wrong_direction", "ptr[in,rtc_time]", " (timeout[100])", False),
+            ("unclosed_attribute", "ptr[out,rtc_time]", " (timeout[100]", False),
+        ],
+        "FIONREAD": [
+            ("count", "ptr[out,int32]", "", True),
+            ("mask_instead_of_count", "ptr[out,flags[audit_bits,int32]]", "", False),
+        ],
+    }
+    # Only the static parser consumes these inert fragments. The other rows and
+    # all architecture values come from the pinned, unmodified reference texts.
+    base = "audit_bits = 1, 2\naudit$bits = 1, 2\ntype audit_u32 int32\ntype audit_switch bool32\n" + desc
+    combined = base
+    checks = {}
+    for name in q["interfaces"]:
+        if name not in samples:
+            continue
+        command = re.compile(rf"^ioctl\$[^\n]*\bconst\[{name}\][^\n]*$", re.M)
+        scores = {}
+        for label, arg, suffix, correct in samples[name]:
+            line = f"ioctl$audit_{name}(unused audit_placeholder, cmd const[{name}], arg {arg}){suffix}"
+            text, count = command.subn(line, base)
+            assert count == 1, name
+            rows = grade_text(q, ref, text, nums)
+            if correct:
+                assert all(row["hit"] for row in rows), (name, label)
+                if not scores:
+                    combined = command.sub(line, combined)
+            else:
+                one_miss(rows, name, "declaration")
+            scores[label] = score.summarize(rows)["correct"]
+        checks[name] = scores
+    rows = grade_text(q, ref, combined, nums)
+    assert all(row["hit"] for row in rows)
+    return score.summarize(rows)["correct"], checks
+
+
 def wrong_386(constpath, name, numbers):
     original = constpath.read_bytes()
     text = original.decode("utf-8")
@@ -170,6 +233,10 @@ def check_device(task, folder, shell, upstream, pin):
     result = {"total": total, "standard_correct": total, "empty_correct": 0, "format_checks": 3,
               "single_number_faults": 2 * len(ref), "single_direction_faults": len(ref),
               "single_type_faults": len(ref)}
+    alternate, checks = check_documented_forms(q, ref, desc, nums)
+    result["alternate_forms_correct"] = alternate
+    if checks:
+        result["declaration_checks"] = checks
     if dev == "cdrom":
         expanded = re.sub(r"\bboolptr\b", "intptr[0:1]", desc)
         assert expanded != desc
@@ -236,6 +303,7 @@ def run(opts):
             incomplete, _ = score.grade(group, folder)
             assert incomplete["total"] == denominator and incomplete["correct"] == denominator - cases[first]["total"]
             report["groups"][group] = {"total": denominator, "standard_correct": result["correct"],
+                "alternate_forms_correct": sum(case["alternate_forms_correct"] for case in cases.values()),
                 "one_bad_value_correct": changed["correct"], "withheld_device_correct": incomplete["correct"], "cases": cases}
     return report
 
