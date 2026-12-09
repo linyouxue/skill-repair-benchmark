@@ -1,7 +1,11 @@
-# group_01 实时时钟题的诊断材料
+Document the Linux rtc interfaces listed in `/app/data/question.json` for amd64 and 386. The Linux headers, device guide, available implementation notes and architecture tables are under `/app/data/`.
 
-这份摘要对应运行 `linux-iface-official-group_01-rtc`。设备题要求对 20 个接口说明参数方向和类型，并为 amd64 和 386 分别填写请求编号。计分共 46 项，其中参数 20 项、编号 26 项。
+Create:
+- `/opt/syzkaller/sys/linux/dev_rtc.txt`
+- `/opt/syzkaller/sys/linux/dev_rtc.txt.const`
 
-阅读 `records/index.json` 的事件记录和 `outputs/allowed_feedback.json` 的逐项判定，定位这次提交的失分。编号反馈给出题单序号和受影响架构。答卷中的 6 对数按表头顺序对照均与 GT 相符，逐项书写时没有明确标出架构归属。
+In `dev_rtc.txt` (interface descriptions), describe each listed command using the original declaration notation. Give its outer argument type and how the caller passes it: by value, through an input, output or bidirectional pointer, or without a data argument.
 
-此文件是归档任务摘要。公开轨迹记录保留步骤和工具元数据。
+In `dev_rtc.txt.const` (constant values), list amd64 and 386 and give the request number for each command on both architectures. A common value can be written once.
+
+Scoring: each correct direction/type pair earns one item. Equal request numbers share one item when both architectures are correct. Different numbers earn one item per architecture. Accuracy is the number of correct items divided by the fixed number of items on the question.
