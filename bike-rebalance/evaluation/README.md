@@ -1,16 +1,18 @@
-# 四组受控泛化测试
+# 三组受控泛化测试
 
-每组 `inputs/case_01/` 到 `inputs/case_10/` 各放一道题，`verifier/reference.json` 放该组 GT。四组题面、环境和评分程序共用。各组按同一批日期配对，城市和时段见[分组表](../README.md#训练与泛化测试)。
+冻结 Skill 后，每组独立运行 10 题。`group_01` 只换需求时段，`group_02` 只换地区站网，`group_03` 同时换两者。每组的 `inputs/case_01/` 至 `inputs/case_10/` 存题目输入，`verifier/reference.json` 存评分端使用的逐题 GT。
+
+根目录可以直接运行纽约上午的训练题 `case_07`。导出其余训练题时指定题号，省略训练题号时默认使用 `case_07`。历史 SkillsBench 原题可通过 `--split upstream` 导出。
 
 ```bash
-python bike-rebalance/evaluation/prepare_task.py --split train --output /tmp/bike-train/tasks/bike-rebalance
+python bike-rebalance/evaluation/prepare_task.py --split train --case case_07 --output /tmp/bike-train/tasks/bike-rebalance
 python bike-rebalance/evaluation/prepare_task.py --split group_02 --case case_01 --output /tmp/bike-g02-c01/tasks/bike-rebalance
 ```
 
-泛化时同一份冻结 Skill 分别跑 40 次，每次使用独立目录和 rollout ID。导出器只把该题 `data.json` 放入作答环境，评分参考放在该次的 `verifier/`。Agent 交 `/root/report.json`，评分器在 `/logs/verifier/` 保存 `accuracy.json` 和 `reward.txt`。
+作答环境仅包含当题输入和官方 Skill，评分参考单独放在导出的 `verifier/`。每题使用独立的 `tasks_root` 和 rollout ID。评分器读取 `/root/report.json`，在 `/logs/verifier/` 写入 `accuracy.json` 和 `reward.txt`。
 
-收齐后将该组的提交分别放在 `answers/case_01/report.json` 到 `answers/case_10/report.json`，用下列命令汇总。少交的题仍保留 16 个评分项。
+收齐后，将每组的提交分别放到 `answers/case_01/report.json` 至 `answers/case_10/report.json` 再汇总。每组满分 210 项，缺交一题计 0/21。三个测试组合计 630 项，训练组 210 项单列。[官方 Skill 的逐组成绩](results/README.md)
 
 ```bash
-python bike-rebalance/evaluation/score.py --group bike-rebalance/evaluation/group_02 --answers answers
+python bike-rebalance/verifier/score.py --group bike-rebalance/evaluation/group_02 --answers answers
 ```

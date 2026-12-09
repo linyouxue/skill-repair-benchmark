@@ -56,7 +56,7 @@ def selected(name):
 
 
 def main():
-    stations = json.loads((ROOT / "environment/data.json").read_text())["stations"]
+    stations = json.loads((ROOT / "result/upstream/inputs/data.json").read_text())["stations"]
     ids = {str(station["id"]) for station in stations}
     counts = defaultdict(lambda: [0, 0])
     members = []

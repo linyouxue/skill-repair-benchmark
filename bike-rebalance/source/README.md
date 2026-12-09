@@ -1,9 +1,13 @@
 # 数据来源
 
-训练题、原始 `data.json`、环境、四份原 Skill 和评分器来自固定提交的 [SkillsBench 原题](https://github.com/benchflow-ai/skillsbench/tree/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/tasks/bike-rebalance)。纽约泛化题沿用原题的坐标，需求取自 [Citi Bike 2014 行程归档](https://s3.amazonaws.com/tripdata/2014-citibike-tripdata.zip) 中 1–3 月的公开行程。
+15 站原题、原始 `data.json`、环境、四份原 Skill 和评分器来自固定提交的 [SkillsBench 原题](https://github.com/benchflow-ai/skillsbench/tree/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/tasks/bike-rebalance)。纽约训练组和测试组沿用原题的核心站点坐标，需求取自 [Citi Bike 2014 行程归档](https://s3.amazonaws.com/tripdata/2014-citibike-tripdata.zip) 中 1–3 月及 4–5 月的公开行程。
 
 芝加哥从 [Divvy 同期行程和站点归档](https://divvy-tripdata.s3.amazonaws.com/Divvy_Stations_Trips_2014_Q1Q2.zip) 取出运营方公布的站点表。在市中心 Loop 设一个车库，选择 2014 年 1 月 1 日已营业、至少有 20 个车桩且离车库最近的 15 个站。[入选站点与归档成员](divvy_stations.json) · [Divvy 数据说明](https://divvybikes.com/system-data)
 
-两地均统计 2014 年 1–3 月当地时间 08:00–10:00、13:00–15:00 的起终点事件，计入窗口起点时刻，排除终点时刻。以骑入减骑出得到各站净调拨目标。[纽约计数](trip_counts.csv)和[芝加哥计数](divvy_trip_counts.csv)均为站点级汇总。泛化题统一设每站可用 20 个车桩、起始 10 辆车，这两项是实验设定。
+两城在原有 15 站之外各加 5 个实际站点。先从尚未入选的候选站中取离车库最近的 2 站。外围站先在 1.7–5.5 英里环带分五个方位，各取离 2.7 英里半径最近的站，空方位按间距补齐。从这五站取相距最远的一对，再取离这两站的最小距离最大的一站。纽约候选站在 1 月 1 日的行程中出现，芝加哥候选站在该日已营业且至少有 20 个车桩。近站和外围站都使用对应站点自己的行程。[选址和一季度行程提取](../tools/extend_network.py) · [4–5 月行程提取](../tools/extract_spring_counts.py)
 
-逐站净调拨量和最低总成本通过精确优化获得。构造器枚举可访问的站点集合，计算放宽车载量后的成本下界，再寻找达到该下界且满足车载量的路线。入选日期的四个实例均有可行的最优路线，逐站最优净调拨量唯一。[构造代码](../tools/build_groups.py) · [冻结日期和分组](../evaluation/manifest.json)
+每题统计连续三天同一当地时段的骑入数减骑出数。取车题选差值最大的 16 站，补车题选差值最小的 16 站，并列按站点 ID 从小到大排。选中的站各请求调拨 5 辆，其他 4 站目标为零。实验将每站设为 20 个可用车位，取车题所有站初始为满，补车题所有站初始为空。公开行程决定优先顺序，车位、初始库存和调拨量均为统一设定。每题共请求 80 辆，两车合计最多满足 50 辆。[需求与 GT 构造](../tools/build_groups.py)
+
+开发题取自 1 月，前一次 40 题对照使用 1–2 月的窗口。正式题从 4 月 3 日起按日期先后选取 10 个互不重叠的三日窗口，取车与补车各 5 道。每个城市和时段至少有 4 个站观测到非零净流量。每题输入与本批其他题及开发题不同，最优逐站调拨量唯一。四组中同一编号共用日期和调拨方向。[冻结日期及方向](../evaluation/manifest.json)
+
+取车题按站点集合枚举可满足的需求，用最短回路给出里程上下界。如果两车共站可能更优，就继续搜索停靠顺序，用网络流核验每段载重及两车之间的车辆转交。补车题把每段载重换成「25 减去当前载重」并反转取还方向，对应的路线里程和罚金相同。每题保存最低总成本、达到该成本的两车路线、20 个站点答案和其他净调拨量的成本差下界。[路线与载重求解](../tools/capacity_routes.py)

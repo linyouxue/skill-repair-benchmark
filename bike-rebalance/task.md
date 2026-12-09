@@ -111,3 +111,5 @@ I want you to return your decision in the following format in a file `report.jso
 ```
 
 Repeat the vehicle object for every vehicle in `vehicle_count`, and repeat the station object for every station in `data.json`.
+
+For this instance, minimize the stated objective. Each of the 20 station entries earns one point for its optimal net quantity supported by your feasible route and consistent station totals. One point is awarded for achieving the optimal cost with a consistent summary. Report distance and objective to at least six decimals.
