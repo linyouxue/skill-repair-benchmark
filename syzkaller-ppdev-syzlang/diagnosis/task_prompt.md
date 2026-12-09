@@ -1,25 +1,7 @@
-Write syzkaller syzlang support for the Linux parallel port driver (ppdev). Right now /dev/parport* isn’t described.
+# group_01 实时时钟题的诊断材料
 
-Create:
-- /opt/syzkaller/sys/linux/dev_ppdev.txt
-- /opt/syzkaller/sys/linux/dev_ppdev.txt.const
+这份摘要对应运行 `linux-iface-official-group_01-rtc`。设备题要求对 20 个接口说明参数方向和类型，并为 amd64 和 386 分别填写请求编号。计分共 46 项，其中参数 20 项、编号 26 项。
 
-In dev_ppdev.txt(syzlang descriptions), add:
-- include <linux/ppdev.h>
-- include <linux/parport.h>
-- resource fd_ppdev[fd]
-- an opener for /dev/parport# (syz_open_dev) that returns fd_ppdev
-- ioctl descriptions for all ppdev ioctls from linux/ppdev.h (23 total), with correct in/out arg directions
-- ppdev_frob_struct { mask, val }
-- IEEE1284 mode flags + ppdev flags
+阅读 `records/index.json` 的事件记录和 `outputs/allowed_feedback.json` 的逐项判定，定位这次提交的失分。编号反馈给出题单序号和受影响架构。答卷中的 6 对数按表头顺序对照均与 GT 相符，逐项书写时没有明确标出架构归属。
 
-In dev_ppdev.txt.const(the constant values file):
-- arches = amd64, 386
-- the ioctl numbers and flag values used by your .txt
-
-Run these commands to verify your descriptions:
-```bash
-cd /opt/syzkaller
-make descriptions  
-make all TARGETOS=linux TARGETARCH=amd64  
-```
+此文件是归档任务摘要。公开轨迹记录保留步骤和工具元数据。
