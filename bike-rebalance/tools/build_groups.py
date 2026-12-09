@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import itertools
 import json
 import math
 from datetime import date, timedelta
@@ -71,10 +70,6 @@ def tour_paths(dist):
     return cycle, parent, last, path
 
 
-def tours(dist):
-    return tour_paths(dist)[:3]
-
-
 def route(mask, parent, last):
     order = []
     j = int(last[mask])
@@ -85,20 +80,28 @@ def route(mask, parent, last):
 
 
 def networks(source):
-    original = json.loads((ROOT / "result/upstream/inputs/data.json").read_text())
-    divvy = json.loads((source / "divvy_stations.json").read_text(encoding="utf-8"))
     result = {}
-    for city, raw in (("nyc", original), ("chicago", divvy)):
+    for city, filename in (("nyc", "nyc_stations.json"), ("chicago", "divvy_stations.json")):
+        raw = json.loads((source / filename).read_text(encoding="utf-8"))
         outer = json.loads(
             (source / f"{city}_additional_stations.json").read_text(encoding="utf-8")
         )
-        # Preserve SkillsBench field order for the original 15 and five additional stations.
         stations = [
             {k: s[k] for k in ("id", "latitude", "longitude")}
             | {"initial_bikes": LOT, "station_capacity": LOT}
             for s in [*raw["stations"], *outer]
         ]
-        result[city] = dict(original, depot=raw["depot"], stations=stations)
+        result[city] = {
+            "vehicle_count": 2,
+            "vehicle_capacity": 25,
+            "penalty_weight": PENALTY,
+            "distance_metric": "great_circle_miles",
+            "net_rebalancing_target_sign_convention": (
+                "positive means pick up bikes from the station; negative means drop off bikes to the station"
+            ),
+            "depot": raw["depot"],
+            "stations": stations,
+        }
     return result
 
 
@@ -154,114 +157,6 @@ def instance(base, flow, direction):
             for s in base["stations"]
         ],
     )
-
-
-# Original-training-instance bound used by replay_difficulty.py.
-def geometry(base):
-    stations = base["stations"]
-    points = [*stations, base["depot"]]
-    cycle, parent, last = tours(
-        np.array([[distance(a, b) for b in points] for a in points])
-    )
-    # A second visit can improve the per-station service bound only if a
-    # station can supply or receive more than one truckload.
-    hubs = [
-        i
-        for i, s in enumerate(stations)
-        if max(s["initial_bikes"], s["station_capacity"] - s["initial_bikes"])
-        > base["vehicle_capacity"]
-    ]
-    layouts = []
-    for k in range(len(hubs) + 1):
-        for doubled in itertools.combinations(hubs, k):
-            shared = sum(1 << i for i in doubled)
-            free = np.array(
-                [i for i in range(len(stations)) if i not in doubled], dtype=np.int64
-            )
-            sets = np.zeros(1 << len(free), dtype=np.int32)
-            for j, i in enumerate(free):
-                half = 1 << j
-                sets[half : 2 * half] = sets[:half] | (1 << int(i))
-            layouts.append((shared, free, sets, cycle[sets | shared]))
-    return parent, last, cycle, layouts
-
-
-@njit
-def partition(costs, free_gains):
-    """For each first truck subset A, minimize the second tour over subsets of its complement."""
-    length = len(costs)
-    gain = np.zeros(length)
-    for j in range(len(free_gains)):
-        half = 1 << j
-        gain[half : 2 * half] = gain[:half] + free_gains[j]
-    solo = costs - gain
-    other = solo.copy()
-    arg = np.arange(length, dtype=np.int32)
-    for j in range(len(free_gains)):
-        half = 1 << j
-        for block in range(0, length, half * 2):
-            for k in range(block, block + half):
-                if other[k] < other[k + half]:
-                    other[k + half] = other[k]
-                    arg[k + half] = arg[k]
-    combined = solo + other[::-1]
-    return combined, arg
-
-
-def lower_bound(
-    target,
-    clipped,
-    cap,
-    weight,
-    geometry,
-    reference=None,
-    find_witness=False,
-    bonus=1e-4,
-):
-    parent, last, cycle, layouts = geometry
-    assert 0 < bonus < weight
-    best = float("inf")
-    options = []
-    index = np.arange(len(target))
-    for shared, free, sets, costs in layouts:
-        shared_at = (shared >> index) & 1
-        quantity = np.clip(clipped, -cap * (1 + shared_at), cap * (1 + shared_at))
-        absent = weight * np.abs(target)
-        present = weight * np.abs(target - quantity)
-        if reference is not None:
-            # Reward any station that differs from the proposed GT. One integer
-            # unit of service costs at least 0.5, far above this perturbation.
-            absent = absent - bonus * (reference != 0)
-            present = present - bonus * (quantity != reference)
-        gains = absent - present
-        fixed = absent.sum() - np.dot(shared_at, gains)
-        pair, arg = partition(costs, gains[free])
-        candidate = float(pair.min() + fixed)
-        if candidate < best - 1e-9:
-            best = candidate
-            options.clear()
-        if find_witness and candidate <= best + 1e-9:
-            for a in np.flatnonzero(pair + fixed <= best + 1e-9):
-                b = arg[len(arg) - 1 - a]
-                left, right = shared | int(sets[a]), shared | int(sets[b])
-                if left > right:
-                    continue
-                net = quantity * (((left | right) >> index) & 1)
-                options.append((candidate, left, right, net))
-        # Both trucks may visit the same single ordinary station.
-        if not shared:
-            same = 2 * cycle[1 << index] + absent.sum() - gains
-            candidate = float(same.min())
-            if candidate < best - 1e-9:
-                best = candidate
-                options.clear()
-            if find_witness and candidate <= best + 1e-9:
-                for i in np.flatnonzero(same <= best + 1e-9):
-                    mask = 1 << int(i)
-                    options.append(
-                        (candidate, mask, mask, quantity * ((mask >> index) & 1))
-                    )
-    return best, options
 
 
 def capacity_geometry(base):
@@ -473,7 +368,7 @@ def main(out, src):
         out / "manifest.json",
         {
             "version": "paired-directional-capacity-2",
-            "upstream": "benchflow-ai/skillsbench@b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af",
+            "skillsbench_source": "benchflow-ai/skillsbench@b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af",
             "archives": {
                 "nyc": "https://s3.amazonaws.com/tripdata/2014-citibike-tripdata.zip",
                 "chicago": "https://divvy-tripdata.s3.amazonaws.com/Divvy_Stations_Trips_2014_Q1Q2.zip",
@@ -487,7 +382,7 @@ def main(out, src):
             "station_capacity": STATION_CAPACITY,
             "active_stations": ELIGIBLE,
             "bikes_per_active_station": LOT,
-            "screen": "First ten jointly certifiable and input-distinct three-day blocks from April 3, with at least four nonzero observed station flows in each city/window, at least three days apart. No solver replay scores used. Development and prior frozen inputs used first-quarter dates.",
+            "screen": "First ten jointly certifiable and input-distinct three-day blocks from April 3, with at least four nonzero observed station flows in each city/window, at least three days apart. No solver replay scores used.",
             "groups": {
                 g: dict(
                     region=r,

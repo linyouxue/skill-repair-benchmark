@@ -177,7 +177,7 @@ if __name__ == "__main__":
     a = p.parse_args()
     a.output.mkdir(exist_ok=True, parents=True)
     for city, z, src in (
-        ("nyc", a.nyc_zip, "result/upstream/inputs/data.json"),
+        ("nyc", a.nyc_zip, "source/nyc_stations.json"),
         ("chicago", a.chicago_zip, "source/divvy_stations.json"),
     ):
         extract(

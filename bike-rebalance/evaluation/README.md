@@ -2,7 +2,7 @@
 
 冻结 Skill 后，每组独立运行 10 题。`group_01` 只换需求时段，`group_02` 只换地区站网，`group_03` 同时换两者。每组的 `inputs/case_01/` 至 `inputs/case_10/` 存题目输入，`verifier/reference.json` 存评分端使用的逐题 GT。
 
-根目录可以直接运行纽约上午的训练题 `case_07`。导出其余训练题时指定题号，省略训练题号时默认使用 `case_07`。历史 SkillsBench 原题可通过 `--split upstream` 导出。
+根目录可以直接运行纽约上午的训练题 `case_07`。导出其余训练题时指定题号，省略训练题号时默认使用 `case_07`。
 
 ```bash
 python bike-rebalance/evaluation/prepare_task.py --split train --case case_07 --output /tmp/bike-train/tasks/bike-rebalance
