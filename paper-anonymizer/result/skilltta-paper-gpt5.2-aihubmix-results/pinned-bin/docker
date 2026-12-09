@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""Use the accepted images for one BenchFlow compose project."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+docker = "/home/ubuntu/experiments/controlled55/shared/cloud-bin/docker"
+args = sys.argv[1:]
+if not args or args[0] != "compose":
+    os.execv(docker, [docker, *args])
+
+evidence = Path(os.environ["PAPER_ATTEMPT_IMAGES"])
+manifest = json.loads(Path(os.environ["PAPER_IMAGE_MANIFEST"]).read_text())
+project = evidence.parent.name
+position = 1
+while position < len(args) and args[position] in ("-f", "--project-name", "-p", "--project-directory"):
+    position += 2
+if position >= len(args) or not any(
+    args[i] in ("--project-name", "-p") and args[i + 1] == project
+    for i in range(1, position - 1, 2)
+):
+    raise SystemExit("Unexpected compose project for pinned paper rollout")
+
+base, action = args[:position], args[position:]
+base += ["-f", os.environ["PAPER_COMPOSE_OVERRIDE"]]
+images = manifest["images"]
+if action[0] == "build":
+    for entry in images.values():
+        actual = subprocess.check_output(
+            [docker, "image", "inspect", "--format", "{{.Id}}", entry["tag"]], text=True
+        ).strip()
+        if actual != entry["id"]:
+            raise SystemExit(f"Accepted image changed: {entry['tag']}")
+    action = ["config", "--quiet"]
+elif action[0] == "up":
+    subprocess.run([docker, *base, *action, "--no-build", "--pull", "never"], check=True)
+    output = subprocess.check_output([docker, "ps", "-aq", "--filter",
+        f"label=com.docker.compose.project={project}"], text=True)
+    captured = {}
+    for container in output.splitlines():
+        template = '{{index .Config.Labels "com.docker.compose.service"}} {{.Image}} {{.Id}}'
+        service, image, identifier = subprocess.check_output(
+            [docker, "inspect", "--format", template, container], text=True
+        ).split()
+        if service in captured or service not in images or image != images[service]["id"]:
+            raise SystemExit(f"Unexpected started image: {service} {image}")
+        captured[service] = {"id": image, "container_id": identifier}
+    if set(captured) != set(images):
+        raise SystemExit("Missing container image evidence")
+    temporary = evidence.with_suffix(".tmp")
+    temporary.write_text(json.dumps(captured, indent=2) + "\n")
+    temporary.replace(evidence)
+    sys.exit(0)
+elif action[0] == "down" and "--rmi" in action:
+    start = action.index("--rmi")
+    del action[start:start + 2]
+
+os.execv(docker, [docker, *base, *action])
