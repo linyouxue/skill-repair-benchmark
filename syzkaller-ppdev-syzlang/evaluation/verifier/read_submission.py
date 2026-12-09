@@ -6,6 +6,9 @@ ARCH = {"x86_64": "amd64", "i386": "386"}
 INTEGER_TYPES = ("int8", "int16", "int32", "int64", "intptr")
 BOOL_ALIASES = {"bool" + t[3:]: t + "[0:1]" for t in INTEGER_TYPES}
 TYPED_FLAGS = {f"flags[{t}]" for t in INTEGER_TYPES}
+ZERO = r"(?:0+|0[xX]0+)"
+INT_TYPE = "(?:" + "|".join(INTEGER_TYPES) + ")"
+FIXED_ZERO = re.compile(rf"(?:const\[{ZERO}\]|{INT_TYPE}\[{ZERO}(?::{ZERO})?\])")
 
 # Parentheses in quoted literals belong to the argument. A trailing attribute
 # list belongs to the declaration, outside the arguments being graded.
@@ -56,6 +59,9 @@ def signature(expr, aliases):
     if expr is None:
         return "none", "none"
     expr = resolve(expr, aliases)
+    # A fixed scalar zero carries no caller data. Check before unwrapping a pointer.
+    if FIXED_ZERO.fullmatch(expr):
+        return "none", "none"
     direction = "value"
     pointer = re.fullmatch(r"ptr\[(.*)\]", expr)
     if pointer:
@@ -112,31 +118,43 @@ def declarations(path):
     return {"interfaces": rows}
 
 
+def architecture_list(header):
+    names = [s.strip() for s in header.split(",")]
+    return [ARCH.get(s, s) for s in names]
+
+
 def constants(path, requested):
-    assignments = []
-    for line in lines(path):
-        key, sep, rhs = line.partition("=")
-        if sep:
-            assignments.append((key.strip(), rhs.strip()))
+    assignments = [tuple(part.strip() for part in line.split("=", 1))
+                   for line in lines(path) if "=" in line]
     headers = [rhs for key, rhs in assignments if key == "arches"]
-    if len(headers) != 1:
-        return []
-    available = [ARCH.get(a.strip(), a.strip()) for a in headers[0].split(",")]
+    # A single file-wide header also covers rows appearing before it.
+    scope = architecture_list(headers[0]) if len(headers) == 1 else None
     rows = []
     for key, rhs in assignments:
         if key == "arches":
+            scope = architecture_list(rhs)
             continue
+        column = re.fullmatch(rf"(?:(\w+)\s+)?({IDENT})(?:\s*\[\s*(\w+)\s*\])?", key)
+        if not column:
+            continue
+        prefix, name, suffix = column.groups()
+        labels = [ARCH.get(label, label) for label in (prefix, suffix) if label]
         defaults, overrides = [], {}
         for term in rhs.split(","):
             *names, value = (part.strip() for part in term.split(":"))
             if names:
-                for name in names:
-                    overrides.setdefault(ARCH.get(name, name), []).append(value)
+                for label in names:
+                    overrides.setdefault(ARCH.get(label, label), []).append(value)
             else:
                 defaults.append(value)
         for arch in requested:
-            if available.count(arch) != 1:
+            if scope is not None and scope.count(arch) != 1:
+                continue
+            if any(label != arch for label in labels):
+                continue
+            if scope is None and not labels and arch not in overrides:
                 continue
             vals = overrides.get(arch, defaults)
-            rows.append({"name": key, "arch": arch, "value": vals[0] if len(vals) == 1 else None})
+            if vals:
+                rows.append({"name": name, "arch": arch, "value": vals[0] if len(vals) == 1 else None})
     return rows

@@ -1,13 +1,13 @@
-# 并口原题的 GPT‑5.2 失败诊断
+# 训练诊断 · group_01 实时时钟
 
-采用 GPT‑5.2 全任务代表运行归档中并口原题的第 2 次运行。OpenHands 正常结束，原 verifier 完成全部 7 项检查，6 项通过。唯一失败项是接口和模式常量的值校验，原题采用整题通过制，实际 reward 为 **0**。原 Skill 条件下的显式调用记录为 **0 次**。历史题面与发布原题正文一致，运行输入中的三份 Skill 已与固定版本逐文件核对。
+选用 GPT-5.2（xhigh）的真实运行 `linux-iface-official-group_01-rtc`。模型正常结束并提交两份文件。三份官方 Skill 已挂载，原生 Skill 调用计数为 0。训练组有三道设备题，这一条运行是指定的诊断样本。
 
-| 材料 | 位置 |
-|---|---|
-| 当时提交给 Agent 的题面 | [原始 prompt](task_prompt.md) |
-| 环境与 Skill 身份 | [运行输入清单](inputs/manifest.json) |
-| 轨迹 | [记录索引](records/index.json)含 ATIF 41 步、ACP 43 条和 LLM 39 条的仓库路径、固定提交和文件摘要。ATIF 步骤表保留角色、工具调用次数及观察记录标记 |
-| 允许反馈 | [官方 7 项检查的名称和对错](outputs/allowed_feedback.json) |
-| 运行身份、选择原因和来源 | [运行索引](index.json) |
+| 评分内容 | 命中项 / 总项 | 答卷表现 |
+|---|---:|---|
+| 参数方向与类型 | 20/20 | 所列接口的参数项全部命中 |
+| 请求编号 | 14/26 | 6 个接口的两个数均未逐个标明架构，各失 2 项 |
+| 合计 | 34/46 | 73.91% |
 
-完整轨迹沿用仓库中已有的代表运行归档。该归档和本地原运行的 artifacts 目录均未收录独立的最终提交文件。现有证据可定位失败的检查类别，无法据此逐项重判当时交付的两份文件。四组新设备的正确率使用各自的静态评分器单独计算。[原运行归档](https://github.com/linyouxue/skill-repair-benchmark/tree/92d3fe4822d3a420dd43594d121809d506ba9d3e/evaluation/results/GPT52-AllTasks-RepresentativeRuns-20260916/tasks/syzkaller-ppdev-syzlang)
+从原始答卷按表头顺序对照，这 6 对值均与对应 GT 一致。题面未约定按位置映射，评分器无法从逐项标记确定归属。诊断聚焦于“数值已给出，架构归属表达不清”这一种失分。一次运行不足以判断它在其他设备上出现的频率。
+
+[运行索引](index.json) · [题目摘要](task_prompt.md) · [运行输入](inputs/manifest.json) · [轨迹元数据与步骤](records/index.json) · [逐项评分反馈](outputs/allowed_feedback.json)。公开记录含真实步骤顺序、工具名和请求状态，轨迹正文及模型答卷留存在原实验归档。

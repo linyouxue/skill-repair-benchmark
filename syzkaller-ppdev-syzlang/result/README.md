@@ -1,5 +1,5 @@
-# 并口原题的运行记录
+# 运行记录
 
-本次发布收录 GPT‑5.2 在原 Skill 条件下的一条真实训练题基线。模型提交后，官方 7 项检查通过 6 项，整题 reward 为 0。运行标识、实际使用的题面、轨迹索引和允许反馈见[失败诊断](../diagnosis/README.md)。
+训练组为 group_01，指定诊断样本为 GPT-5.2 的 rtc 运行，命中 34/46 项。[训练诊断](../diagnosis/README.md) · [三个泛化组的结果](../evaluation/results/README.md)
 
-六种新设备的官方 Skill 基线已完成，每题运行一次，四组合计 245/468（52.35%）。修复后 Skill 的四组成绩待测。[泛化结果与评分复核](../evaluation/results/README.md)
+SkillsBench 并口来源题的历史运行沿用代表运行归档，7 项检查通过 6 项，整题 reward 为 0。[来源题历史记录](https://github.com/linyouxue/skill-repair-benchmark/tree/92d3fe4822d3a420dd43594d121809d506ba9d3e/evaluation/results/GPT52-AllTasks-RepresentativeRuns-20260916/tasks/syzkaller-ppdev-syzlang)

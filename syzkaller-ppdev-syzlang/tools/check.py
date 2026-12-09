@@ -86,6 +86,39 @@ def check_bool_alias():
             "missing_or_duplicate_lost_one_item": 4}
 
 
+def check_static_answer_forms():
+    question = {"interfaces": ["EXAMPLE"], "architectures": ["amd64", "386"]}
+    gt = {"EXAMPLE": {"direction": "none", "type": "none",
+                      "numbers": {"amd64": 17, "386": 23}}}
+
+    def hits(table, expr=None):
+        values = submission.constants(Mock(read_text=lambda **_: table), question["architectures"])
+        direction, kind = submission.signature(expr, {})
+        row = {"name": "EXAMPLE", "direction": direction, "type": kind}
+        items = score.grade_case(gt, question, {"interfaces": [row]}, values)
+        return [item["hit"] for item in items]
+
+    header = "arches = amd64, 386\n"
+    normal = header + "EXAMPLE = 17, 386:23\n"
+    for table in (normal, header + "EXAMPLE[amd64] = 17\ni386 EXAMPLE = 23\n",
+                  "arches = amd64\nEXAMPLE = 17\narches = 386\nEXAMPLE = 23\n",
+                  "amd64 EXAMPLE = 17\nEXAMPLE[i386] = 23\n"):
+        assert hits(table) == [True, True, True]
+    assert hits(normal + "i386 EXAMPLE = 99\n") == [True, True, False]
+    assert hits(header + "EXAMPLE[amd64] = 17\n") == [True, True, False]
+    assert hits(header + "EXAMPLE = 17, 23\n") == [True, False, False]
+    for zero in ("const[0]", "const[0x00]", "intptr[0]", "int32[0:0x0]"):
+        assert hits(normal, zero) == [True, True, True]
+    for other in ("const[1]", "intptr[0:1]", "ptr[in,int32[0:0]]", "0"):
+        assert hits(normal, other) == [False, True, True]
+    gt["EXAMPLE"].update(direction="value", type="word")
+    assert hits(normal, "const[0]") == [False, True, True]
+    assert hits(normal, "intptr[0]") == [False, True, True]
+    gt["EXAMPLE"]["numbers"]["386"] = 17
+    assert hits(header + "EXAMPLE[amd64] = 17\n", "intptr") == [True, False]
+    assert hits(header + "EXAMPLE = 17\n", "intptr") == [True, True]
+
+
 def check_faults(q, ref, descpath, constpath):
     decls = submission.declarations(descpath)["interfaces"]
     values = submission.constants(constpath, q["architectures"])
@@ -263,6 +296,7 @@ def run(opts):
     shell = opts.shell or shutil.which("sh")
     if not shell:
         raise ValueError("Specify a POSIX shell with --shell")
+    check_static_answer_forms()
     for path, data in build.groups():
         assert score.load(path) == data, path
     for path, source in score.load(ROOT / "source/provenance.json").items():
@@ -272,7 +306,15 @@ def run(opts):
     report = {"repair": {}, "upstream_commit": pin["commit"], "boolean_alias": check_bool_alias(), "groups": {}}
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        repair = prepare_task.prepare("repair", tmp / "repair", checkout=opts.skillsbench)
+        diagnostic = prepare_task.prepare("train", tmp / "train")
+        selected = score.load(EVAL / "splits.json")["diagnosis"]
+        assert score.load(diagnostic / "index.json")["rollout_id"] == selected["rollout_id"]
+        records = score.load(diagnostic / "records/index.json")
+        assert (diagnostic / records["source_run"]).is_file()
+        for entry in records["records"].values():
+            assert (diagnostic / entry["archive_path"]).is_file()
+        repair = tmp / "upstream"
+        prepare_task.import_repair(opts.skillsbench, repair)
         repair_pin = score.load(ROOT / "source/repair.json")
         files = {f.relative_to(repair).as_posix() for f in repair.rglob("*") if f.is_file()}
         assert files == set(repair_pin["files"])
