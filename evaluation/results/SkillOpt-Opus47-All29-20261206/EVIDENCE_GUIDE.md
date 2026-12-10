@@ -4,11 +4,11 @@
 
 `summary.csv` and `run_status.json` contain the selected score, health classification, rounds, decisions, and source run for all 29 tasks.
 
-`evidence_index.json` maps every selected task to its immutable raw method directory, repair loop, baseline, source task, terminal logs, and all valid or invalid rollout job directories. Those raw directories contain optimizer inputs and full replies, diagnosis samples, candidate Skill packages, gate results, executor trajectories, verifier stdout/results, and keep/revert reasons.
+`evidence_index.json` maps every selected task to its immutable source method directory, repair loop, baseline, source task, terminal logs, and rollout job directories. Its `repository_evidence` field links to the uploaded original/repaired runs and timelines. The `experiments/...` paths remain source provenance and are not repository links.
 
-The paths in `evidence_index.json` refer to the source experiment workspace.
-This upload is the compact evaluator package and does not duplicate every raw
-job directory.
+`trajectory_evidence_index.json` supplies the exact 29 original/repaired rollout pairs, SHA-256 file checksums, selected-result rollout ID, and whether the repaired candidate was selected or rejected. `TRAJECTORIES.md` is the clickable task-by-task index. Each run folder has raw ACP and losslessly gzipped LLM and training-row JSONL plus score/timing metadata. The 58 Markdown timelines were generated from those ACP files by `tools/export_upload_trajectories.py` and indexed at `trajectory_timelines/trajectory_timeline_index.json`.
+
+The uploaded evidence covers the 29 original runs and one repaired candidate per task. It does not duplicate every intermediate gate attempt, optimizer transcript, or infrastructure-invalid run from the source workspace. For 11 reverted tasks, the `repaired_run` is a rejected candidate and the reported score comes from `original_run`.
 
 The experiment did not create an independent validation split or independent final-test split. Tasks listed in `final_result_run_overrides` use a separate execution of the frozen selected Skill for the reported score, but it still uses the same task inputs and is not held out. This limitation is recorded explicitly rather than inferred as held-out evaluation.
 
