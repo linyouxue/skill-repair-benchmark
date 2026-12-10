@@ -1,6 +1,6 @@
 # 原题与泛化 GT 的来源
 
-SkillsBench 并口任务是数据集的来源题。原题版本、题面、环境和评分程序的 Git 对象编号集中在[修复来源清单](repair.json)。当前训练诊断使用 [group_01 的 rtc 轨迹](../diagnosis/index.json)。
+SkillsBench 并口任务是数据集的来源题。原题版本、题面、环境和评分程序的 Git 对象编号集中在[修复来源清单](repair.json)。当前训练诊断使用 [group_00 的 cdrom 轨迹](../diagnosis/index.json)。
 
 泛化组每台设备选 20 个有公开 Linux 依据的接口。16 项题单是同设备 20 项题单的前 16 项。两套设备分别按 6、3、0 个双架构编号不同的接口配对，追加的 4 个接口均共用编号。
 
