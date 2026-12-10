@@ -311,6 +311,11 @@ def run(opts):
         assert score.load(diagnostic / "index.json")["rollout_id"] == selected["rollout_id"]
         records = score.load(diagnostic / "records/index.json")
         assert (diagnostic / records["source_run"]).is_file()
+        assert (diagnostic / records["transcript"]).is_file()
+        assert score.load(diagnostic / "inputs/question.json")["device"] == selected["device"]
+        excluded = {"verifier", "accuracy.json", "reward.txt", "items.json", "allowed_feedback.json",
+                    "expected_output.json", "reference.json"}
+        assert not any(path.name in excluded for path in diagnostic.rglob("*"))
         for entry in records["records"].values():
             assert (diagnostic / entry["archive_path"]).is_file()
         repair = tmp / "upstream"

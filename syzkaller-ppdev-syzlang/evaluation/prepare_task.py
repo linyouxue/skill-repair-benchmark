@@ -79,12 +79,6 @@ def prepare(split, output, device=None, checkout=None):
         task.mkdir()
         if split == "repair":
             shutil.copytree(ROOT / "diagnosis", task, dirs_exist_ok=True)
-            records = load(task / "records/index.json")
-            run_dir = Path(records["source_run"]).parent
-            shutil.copytree(ROOT / run_dir, task / run_dir)
-            question = Path(load(task / "inputs/manifest.json")["input_reference"])
-            (task / question).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / question, task / question)
         else:
             export_case(split, device, task)
             (task / "verifier/test.sh").chmod(0o755)
