@@ -1,11 +1,11 @@
-# 训练轨迹 · group_00 光驱
+# group_00 三设备修复材料
 
-本包收录 GPT-5.2（xhigh）在 `linux-iface-official-group_00-cdrom` 上的评分前作答记录。先读[实际题面](task_prompt.md)，再读[逐步对话与工具观察](records/transcript.md)。模型运行正常结束并交付两份文件。[运行索引](index.json) · [交付文件清单](outputs/submission_manifest.json)
+一次修复同时读取以下三份记录。历史基线为每个设备单独启动过一次会话，因此这里保留三个原始运行标识。缺交设备也纳入修复。分组、重复次数与成绩在评测目录中记录。
 
-| 轨迹 | 内容 |
-|---|---|
-| [ATIF](records/atif.public.json.xz) | 39 步，包含题面、模型公开回复、工具调用和观察 |
-| [ACP](records/acp_trajectory.public.jsonl.xz) | 43 个会话事件，保留原顺序 |
-| [LLM](records/llm_trajectory.public.jsonl.xz) | 28 次模型请求及响应的公开摘录 |
+| 设备 | 实际题面 | 按步记录 | ATIF 步骤 / ACP 事件 / LLM 请求 | 已交文件 |
+|---|---|---|---:|---:|
+| 实时时钟 rtc | [题面](devices/rtc/task_prompt.md) | [轨迹](devices/rtc/records/transcript.md) | 35 / 37 / 33 | 2 |
+| USB 设备文件系统 usbfs | [题面](devices/usbfs/task_prompt.md) | [轨迹](devices/usbfs/records/transcript.md) | 6 / 8 / 4 | 0 |
+| 光驱 cdrom | [题面](devices/cdrom/task_prompt.md) | [轨迹](devices/cdrom/records/transcript.md) | 39 / 43 / 28 | 2 |
 
-轨迹保留可公开的原文，删节处以标记表示。真实内核模糊测试目标描述与生成命令、内部推理和私有请求信息已省略。包内不含 verifier 的诊断或评分文件。模型在题面中看见的评分规则属于原始输入。
+每台设备的目录还含三种机器可读的公开轨迹摘录和交付文件清单。原有事件顺序和删节标记随包保留。训练材料只收录评分前的公开信息。[整组索引](index.json)
