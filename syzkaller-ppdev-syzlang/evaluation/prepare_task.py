@@ -1,4 +1,4 @@
-"""Export the selected training diagnosis or one device question."""
+"""Export the training records, a three-device question set, or a historical device case."""
 import argparse
 import hashlib
 import json
@@ -60,6 +60,24 @@ def export_case(group, device, target):
     (private / "reference.json").write_text(json.dumps(scoped, indent=2)+"\n", encoding="utf-8")
 
 
+def export_group_questions(group, target):
+    source = EVAL / group / "inputs"
+    inputs = sorted(source.glob("*.json"))
+    if len(inputs) != 3:
+        raise ValueError(f"{group} must contain three device questions")
+    questions = target / "questions"
+    questions.mkdir()
+    devices = []
+    for path in inputs:
+        question = load(path)
+        if question["group"] != group or question["device"] != path.stem:
+            raise ValueError(f"Question identity differs from its input path: {path.name}")
+        shutil.copyfile(path, questions / path.name)
+        devices.append({"device": path.stem, "question": f"questions/{path.name}"})
+    index = {"group": group, "unit": "three_device_group", "devices": devices}
+    (target / "index.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+
+
 def prepare(split, output, device=None, checkout=None):
     if split == "train":
         split = "repair"
@@ -67,11 +85,11 @@ def prepare(split, output, device=None, checkout=None):
     if output.is_relative_to(ROOT) or output.exists():
         raise ValueError("Choose a new output directory outside the dataset")
     if split == "repair":
-        splits = load(EVAL / "splits.json")
-        selected = splits["diagnosis"]
-        if device not in (None, selected["device"]):
-            raise ValueError(f"Training diagnosis is fixed to {selected['device']}")
-    elif split not in GROUPS or device not in {p.stem for p in (EVAL / split / "inputs").glob("*.json")}:
+        if device is not None:
+            raise ValueError("The repair pack includes all three devices in the training group")
+    elif split not in GROUPS:
+        raise ValueError("Unknown evaluation group")
+    elif device is not None and device not in {p.stem for p in (EVAL / split / "inputs").glob("*.json")}:
         raise ValueError("Select a device listed in this group's inputs directory")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as staging:
@@ -79,6 +97,8 @@ def prepare(split, output, device=None, checkout=None):
         task.mkdir()
         if split == "repair":
             shutil.copytree(ROOT / "diagnosis", task, dirs_exist_ok=True)
+        elif device is None:
+            export_group_questions(split, task)
         else:
             export_case(split, device, task)
             (task / "verifier/test.sh").chmod(0o755)

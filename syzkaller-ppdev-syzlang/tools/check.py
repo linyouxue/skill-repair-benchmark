@@ -308,16 +308,28 @@ def run(opts):
         tmp = Path(directory)
         diagnostic = prepare_task.prepare("train", tmp / "train")
         selected = score.load(EVAL / "splits.json")["diagnosis"]
-        assert score.load(diagnostic / "index.json")["rollout_id"] == selected["rollout_id"]
-        records = score.load(diagnostic / "records/index.json")
-        assert (diagnostic / records["source_run"]).is_file()
-        assert (diagnostic / records["transcript"]).is_file()
-        assert score.load(diagnostic / "inputs/question.json")["device"] == selected["device"]
+        components = score.load(diagnostic / "index.json")["devices"]
+        assert [(c["device"], c["rollout_id"]) for c in components] == [
+            (c["device"], c["rollout_id"]) for c in selected]
+        for component in components:
+            index = diagnostic / component["index"]
+            case = index.parent
+            assert score.load(index)["rollout_id"] == component["rollout_id"]
+            assert score.load(case / "inputs/question.json")["device"] == component["device"]
+            records = score.load(case / "records/index.json")
+            assert (case / records["source_run"]).is_file()
+            assert (case / records["transcript"]).is_file()
+            for entry in records["records"].values():
+                assert (case / entry["archive_path"]).is_file()
         excluded = {"verifier", "accuracy.json", "reward.txt", "items.json", "allowed_feedback.json",
                     "expected_output.json", "reference.json"}
         assert not any(path.name in excluded for path in diagnostic.rglob("*"))
-        for entry in records["records"].values():
-            assert (diagnostic / entry["archive_path"]).is_file()
+        for group in score.GROUPS:
+            packet = prepare_task.prepare(group, tmp / f"{group}-questions")
+            components = score.load(packet / "index.json")["devices"]
+            assert len(components) == 3
+            assert all(score.load(packet / c["question"]) == score.load(
+                EVAL / group / "inputs" / (c["device"] + ".json")) for c in components)
         repair = tmp / "upstream"
         prepare_task.import_repair(opts.skillsbench, repair)
         repair_pin = score.load(ROOT / "source/repair.json")
