@@ -14,4 +14,6 @@ The current MAIN GPT-5.2 canonical publication is complete: 25 tasks in [main31_
 
 ## Current Opus47 publication
 
-The existing [opus47_clean_20261016_partial14](opus47_clean_20261016_partial14/README.md) directory remains an immutable 14-task historical partial snapshot. The finalized [opus47_local_recovery_seismic_20261112_v1](opus47_local_recovery_seismic_20261112_v1/README.md) sibling adds the previously excluded `seismic-phase-picking` result, PASS @ S2. Together they define the current Opus47 canonical publication: 15/15 tasks finalized.
+The existing [opus47_clean_20261016_partial14](opus47_clean_20261016_partial14/README.md) directory remains an immutable 14-task historical partial snapshot. The finalized [opus47_local_recovery_seismic_20261112_v1](opus47_local_recovery_seismic_20261112_v1/README.md) sibling adds the previously excluded seismic-phase-picking result, PASS @ S2. Together they preserve the previously published 15-task Opus47 results: 3 PASS and 12 FAIL.
+
+The current complete 29-task entry is [opus47_all29_20261211](opus47_all29_20261211/README.md), combining those frozen 15 results with 14 newly completed tasks (7 PASS, 7 FAIL). The total is 10 PASS and 19 FAIL (34.48%). The package includes complete terminal Skill bundles, canonical before/after evidence, official readable timelines, and the accepted CONDITIONAL_PASS audit limitations. No experiments were rerun for packaging. Both historical directories remain unchanged.
