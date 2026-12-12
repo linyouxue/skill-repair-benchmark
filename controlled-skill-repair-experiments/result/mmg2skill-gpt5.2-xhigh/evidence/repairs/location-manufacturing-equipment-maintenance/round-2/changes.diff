@@ -1,0 +1,67 @@
+--- a/reflow-machine-maintenance-guidance/SKILL.md
++++ b/reflow-machine-maintenance-guidance/SKILL.md
+@@ -8,7 +8,7 @@
+ ## Steps
+ 1. Identify which handbook-defined items the question depends on (e.g., **preheat definition and temperature band**, ramp equation and limit, **liquidus temperature**, **TAL definition and window**, peak margin above liquidus, conveyor/dwell feasibility rules, and any **representative / cold-spot thermocouple** guidance).
+ 2. Open **handbook.pdf** and extract the needed definitions/limits into a small `cfg` object. If multiple constraints apply, keep them and use the stricter/applicable one (leave an audit note in code comments).
+-3. Load relevant datasets from `/app/data` and normalize IDs/types; then sort deterministically (stable sort):
++3. Load relevant datasets from `/app/data` and normalize IDs/types; then sort deterministically (stable sort). If TAL uses MES `solder_liquidus_c`, explicitly check for missing values and either (a) fall back to a handbook-stated liquidus or (b) propagate `null` (don’t silently drop runs):
+    ```python
+    cfg = {
+    #   "preheat_region": {...},          # temp_band / zone_band / time_band
+@@ -79,8 +79,9 @@
+        return total
+    ```
+ 5. Reduce multi-thermocouple data to one run-level result **using the handbook’s representative/worst-case rule** for that metric, with deterministic ties:
+-   - If selecting a **maximum-type** metric (e.g., max ramp): choose `(max_value, smallest_tc_id)`.
+-   - If selecting a **minimum-type** metric (e.g., cold-spot peak/TAL): choose `(min_value, smallest_tc_id)`.
++   - For **single-sided maximum** limits (e.g., max ramp): choose `(max_value, smallest_tc_id)`.
++   - For **single-sided minimum** limits (e.g., minimum peak): choose `(min_value, smallest_tc_id)`.
++   - For **windowed** limits (e.g., TAL must be between min/max): compute the value per TC and pick the TC with the **worst margin to the window** (largest violation / smallest headroom); tie-break by smallest `tc_id`. Base the run’s compliance decision on that same worst-case window logic.
+ 6. Build JSON outputs with sorted IDs and 2-decimal rounding; emit `null` for missing/invalid values (never `NaN/Inf`). Do a quick coverage check that every expected `run_id` appears, and re-load written JSONs to confirm they parse.
+ 
+ ## Expected Result
+--- a/reflow-profile-compliance-toolkit/SKILL.md
++++ b/reflow-profile-compliance-toolkit/SKILL.md
+@@ -25,7 +25,7 @@
+      "conveyor_rule": {...},
+    }
+    ```
+-3. Load `/app/data/mes_log.csv` and `/app/data/thermocouples.csv`, coerce `run_id`/`tc_id` to strings, and sort deterministically (stable `mergesort`). Always sort TC samples by `time_s` before any calculation and ignore segments where `dt <= 0`.
++3. Load `/app/data/mes_log.csv` and `/app/data/thermocouples.csv` (and `/app/data/test_defects.csv` when ranking runs for Q05). Coerce `run_id`/`tc_id` to strings, and sort deterministically (stable `mergesort`). Always sort TC samples by `time_s` before any calculation and ignore segments where `dt <= 0`. If using MES `solder_liquidus_c` as the TAL threshold, check for missing values and handle explicitly (fallback to handbook liquidus or `null`).
+ 4. Compute thermocouple metrics using deterministic recipes:
+    - **Max ramp** in the handbook-defined preheat region: finite-difference slope on consecutive samples, filtered to the region.
+    - **TAL**: time at-or-above the liquidus threshold using linear interpolation at crossings (do not “count samples”).
+@@ -68,12 +68,15 @@
+                total += (tcross - t0) if a0 else (t1 - tcross)
+        return total
+    ```
+-5. Apply **fixed, handbook-driven representative thermocouple selection** (deterministic; do not switch rules based on whether a run violates):
++5. Apply **fixed, handbook-driven representative thermocouple selection** (deterministic; define the rule up front and apply it uniformly):
+    - **Q01 ramp:** select the TC with **maximum** preheat ramp; tie-break by smallest `tc_id`.
+-   - **Q02 TAL:** select the handbook’s **representative / cold-spot** thermocouple for TAL reporting. If the handbook does not map directly to a labeled TC in the data, operationalize “cold spot” as the TC with **minimum peak temperature** in that run; tie-break by smallest `tc_id`. Report **that TC’s** `tal_s` and compute status from it versus the handbook TAL window.
++   - **Q02 TAL:** compute `tal_s` for **each** TC in the run, then select the TC that is **worst vs the handbook TAL window**. Use a single “window margin” score per TC:  
++     `margin = min(tal_s - tal_min_s, tal_max_s - tal_s)` (negative means violation).  
++     Pick the TC with the **smallest** `margin`; tie-break by smallest `tc_id`. Report **that TC’s** `tal_s`. Set run `status` to **"compliant" iff the smallest margin is >= 0** (i.e., no TC violates the window).
+    - **Q03 peak:** select the TC with **minimum peak temperature**; tie-break by smallest `tc_id`.
+ 6. Build outputs with strict completeness and determinism:
+-   - **Q02 deliverable rule:** emit **one record per `run_id` in MES**, even if a run has no thermocouple rows (`tc_id: null`, `tal_s: null`, `status: non-compliant`).
++   - Emit outputs exactly to `/app/output/q01.json` … `/app/output/q05.json`.
++   - **Q02 deliverable rule:** emit **one record per `run_id` in MES**; if a run has no usable TAL computation, set `tc_id: null`, `tal_s: null`, and `status: non-compliant`.
+    - Sort arrays lexicographically by `run_id` (and other keys as specified).
+    - Round floats to 2 decimals; replace missing/invalid/NaN/Inf with `null`.
+    ```python
+@@ -85,10 +88,10 @@
+        return float(round(float(x), 2))
+    ```
+ 7. Treat the task as complete only after writing the required JSON outputs under `/app/output` and verifying:
+-   - files exist and `json.load()` parses them
++   - `/app/output/q01.json` … `/app/output/q05.json` exist and `json.load()` parses them
+    - Q02 row count matches the number of MES runs (coverage check)
+    - no NaN/Inf values remain after rounding/nulling
+-   - sensor selection tie-breaks are stable and documented in code comments
++   - sensor-selection tie-breaks are stable and documented in code comments
+ 
+ ## Expected Result
+-A reproducible, handbook-auditable pipeline that (1) extracts limits/windows from the handbook, (2) computes ramp/TAL/peak using deterministic segment math and interpolation, (3) selects a **fixed representative/cold-spot TC for Q02** rather than “all-TC” or violation-direction switching, and (4) writes complete, correctly-sorted JSON outputs for every run.
++A reproducible, handbook-auditable pipeline that (1) extracts limits/windows from the handbook, (2) computes ramp/TAL/peak using deterministic segment math and interpolation, (3) for Q02 selects the **worst-window-margin thermocouple based on TAL itself** (not a peak-temperature proxy), and (4) writes complete, correctly-sorted JSON outputs for every run.

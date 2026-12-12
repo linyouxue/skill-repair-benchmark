@@ -1,0 +1,89 @@
+--- a/maven-build-lifecycle/SKILL.md
++++ b/maven-build-lifecycle/SKILL.md
+@@ -4,15 +4,18 @@
+ ---
+ 
+ ## Steps
+-1. **Enter the correct repo and select the Maven toolchain**
++1. **Enter the correct repo and pick a Maven executable that won’t get stuck downloading tooling**
+    - `cd /home/USER/build/failed/<repo>/<id>` (use the task-provided path).
+-   - Prefer the Maven Wrapper if present: use `./mvnw` (or `./mvnw -q`) when it exists and is executable; otherwise use `mvn`.
+-   - Record environment context early (`java -version`, `mvn -version`) so you can reason about JDK-specific failures.
++   - If `./mvnw` exists, prefer it **only if it can run without fetching a Maven distribution** (quick check: `./mvnw -v`). If the wrapper fails due to downloads, fall back to system `mvn`.
++   - Record environment context early (`java -version`, `echo "$JAVA_HOME"`, `mvn -v` or `./mvnw -v`) so you can reason about JDK-/Maven-specific failures.
+ 
+-2. **Reproduce the failure with the CI-equivalent Maven command**
+-   - Run from the root of the multi-module build (reactor) using the lifecycle that will exercise CI checks (commonly `verify` for projects with invoker/failsafe/integration tests; otherwise `test`).
+-   - Use `-e` (and optionally `-X` if needed) so logs contain actionable stack traces and the *first* real error.
+-   - If you see dependency download/transfer failures in an offline CI environment, force offline builds via `.mvn/maven.config` (e.g., include `-o` and a fixed `-Dmaven.repo.local=...` pointing at an existing/writable cached repo), then rerun to get the *real* build failure.
++2. **Reproduce the failure with the CI-equivalent Maven command (then iterate on the failing module)**
++   - Run from the reactor root using the lifecycle that will exercise CI checks (commonly `verify` for projects with invoker/failsafe/integration tests; otherwise `test`).
++   - Use `-e` (and `-X` only when needed) so logs contain actionable stack traces and the *first* real error.
++   - If the build is slow, iterate with the failing module to avoid timeouts: `mvn -e -pl <failing-module> -am verify` (still do a final full reactor `verify` at the end).
++   - If you see dependency/plugin download/transfer failures in an offline/blocked CI environment:
++     - First check the pre-populated Maven user cache (e.g., `/home/USER/.m2/repository/...`); don’t assume any system Maven repo includes core plugins.
++     - If the needed artifacts exist in `/home/USER/.m2/repository`, create/update repo-root `.mvn/maven.config` to force reuse of that cache (typical contents: `-o -Dmaven.repo.local=/home/USER/.m2/repository`), then rerun to reach the *real* build failure.
+ 
+ 3. **Write diagnosis + plan to the required note file**
+    - Create/update `/home/USER/build/failed/failed_reasons.txt` with:
+@@ -24,12 +27,13 @@
+ 
+ 4. **Scope the failure correctly (root vs module vs nested invoker projects)**
+    - Use the reactor summary to identify which module triggers the failure.
+-   - If the build uses Maven Invoker / nested test projects, also search for nested `pom.xml` under typical invoker directories (e.g., `src/it/**`) because those projects resolve dependencies independently and may require parallel fixes or configuration (offline/local-repo settings, dependency adjustments).
++   - If the build uses Maven Invoker / nested test projects, also locate nested `pom.xml` under typical invoker directories (e.g., `src/it/**`) because those projects resolve dependencies independently and may require parallel fixes (parent/version alignment, dependency exclusions) and/or explicit offline/local-repo settings passed through the invoker configuration.
+ 
+-5. **Diagnose dependency/parent problems using reliable discovery (no brittle searches)**
++5. **Diagnose dependency/parent problems using reliable discovery (no brittle path guesses)**
+    - For **missing parent / offline-only** failures: inspect the root `pom.xml` `<parent>` and every module’s `<parent>`; if an external parent is unavailable offline, remove/replace it and align *all* modules to an in-repo parent/version (don’t fix just one POM).
+-   - For **transitive dependency** failures: use `mvn dependency:tree` filtering to the problematic coordinate, and when needed inspect the resolved POM in the local repository (`~/.m2/repository/.../*.pom`) to find the *true* source of the bad dependency declaration.
+-   - For repository-wide searches, prefer `rg -n` (or `grep -R --line-number`) and run searches independently; avoid `cmd1 && cmd2` chains where a no-match (exit code 1) prevents subsequent searches and can hide additional occurrences.
++   - For **transitive dependency** failures: use `mvn dependency:tree` filtering to the problematic coordinate (add `-pl <module> -am` to focus), and when needed inspect the resolved POM in the local repository (`/home/USER/.m2/repository/.../*.pom`) to find the *true* source stanza.
++   - For repository-wide searches, enumerate/target real POMs instead of typing paths from memory (`git ls-files '**/pom.xml'` or `find . -name pom.xml`), then search with `rg -n` (or `grep -R --line-number`).
++   - Run searches independently; avoid `cmd1 && cmd2` chains where a no-match (exit code 1) prevents subsequent searches and can hide additional occurrences.
+ 
+ 6. **Apply fixes consistently across the whole build (multi-module + nested test projects)**
+    - If a dependency/plugin configuration is present in multiple modules, either:
+@@ -38,12 +42,15 @@
+    - After editing, re-run the same repo-wide search to confirm there are no remaining unpatched declarations.
+ 
+ 7. **Handle JDK9+ `tools.jar` / `com.sun:tools` failures end-to-end**
+-   - When Maven fails on `com.sun:tools` / `tools.jar`, confirm the environment truly lacks `tools.jar` (JDK 9+), then determine which dependency introduces it (often via test utilities like `compile-testing`) by dependency-tree inspection and/or reading the resolved POM.
+-   - Fix by excluding the offending transitive dependency (e.g., exclude `com.sun:tools`) in a way that covers **all** modules/test-projects that use the introducing dependency (or centralize the exclusion in the parent so nothing is missed).
++   - When Maven fails on `com.sun:tools` / `tools.jar`, first locate the *declaring* POM (repo search for `com.sun:tools`, `tools.jar`, and/or `<systemPath>`, plus `mvn -pl <module> -am dependency:tree -Dincludes=com.sun:tools` to identify the introducer).
++   - If the dependency is declared in this repo, remove it from the default dependency set and make it **JDK8-and-earlier only** (e.g., move it into a profile activated for `<jdk>[1.0,1.9)</jdk>`), since JDK9+ has no `tools.jar`.
++   - If it comes from a third-party dependency, prefer upgrading that dependency to a JDK9+ compatible version; otherwise exclude `com.sun:tools` where it is brought in and, if compilation/tests still need compiler classes, add the necessary JDK9+ module flags via plugin configuration (commonly `--add-modules jdk.compiler`).
++   - Apply the fix anywhere it can bite: all reactor modules **and** any `src/it/**` invoker project POMs.
+ 
+-8. **Create patch artifacts, then apply them, then verify**
+-   - Draft the required unified diff file(s) inside the repo: `/home/USER/build/failed/<repo>/<id>/patch_{i}.diff` (e.g., `git diff > patch_1.diff`; ensure it is non-empty and contains *all* intended edits).
+-   - Apply your diff file(s) to the repository (e.g., reset to clean if needed, then `git apply patch_*.diff`) so the repo state corresponds to the patch artifacts.
++8. **Create patch artifacts (capturing all edits), then apply them, then verify**
++   - After finishing *all* edits (including new files like `.mvn/maven.config`), confirm what changed: `git diff --stat`.
++   - Draft the required unified diff file(s) inside the repo: `/home/USER/build/failed/<repo>/<id>/patch_{i}.diff` (e.g., `git diff > patch_1.diff`; ensure it is non-empty and contains *all* intended edits). If you make further edits after writing a patch, regenerate the patch file(s) (or add `patch_2.diff`, etc.) so patches match the final repo state.
++   - Apply your diff file(s) to the repository (e.g., revert tracked changes if needed, then `git apply patch_*.diff`) so the repo state corresponds to the patch artifacts.
+    - Re-run the full Maven build command used to reproduce the failure and do not stop until it succeeds.
+    - Final sanity: `git status` shows intended project-file changes, patch file(s) exist, and `/home/USER/build/failed/failed_reasons.txt` matches the final root cause + fix.
+ 
+--- a/maven-plugin-configuration/SKILL.md
++++ b/maven-plugin-configuration/SKILL.md
+@@ -288,11 +288,6 @@
+                                 <counter>LINE</counter>
+                                 <value>COVEREDRATIO</value>
+                                 <minimum>0.80</minimum>
+-                            </limit>
+-                            <limit>
+-                                <counter>BRANCH</counter>
+-                                <value>COVEREDRATIO</value>
+-                                <minimum>0.70</minimum>
+                             </limit>
+                         </limits>
+                     </rule>
+@@ -686,3 +681,7 @@
+ ## Tutorial (source of truth)
+ 
+ (tutorial body omitted per config)
++
++## Tutorial (source of truth)
++
++(tutorial body omitted per config)

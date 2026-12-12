@@ -1,0 +1,33 @@
+--- a/senior-data-engineer/SKILL.md
++++ b/senior-data-engineer/SKILL.md
+@@ -80,7 +80,7 @@
+ ## Steps
+ 1. Clarify requirements and data contracts (schema, time semantics, correctness guarantees, SLA/SLOs).
+ 2. Pick an architecture pattern (Lambda/Kappa/Medallion) and explicitly define event-time/keyed aggregation semantics (including completion + output rules when lifecycle events exist).
+-3. Implement with the chosen engine/tools (Airflow/Spark/Flink/Kafka), using correct APIs for multi-stream coordination and validating compilation/tests early.
++3. Implement with the chosen engine/tools (Airflow/Spark/Flink/Kafka) using APIs that match the repo’s pinned versions; ensure all referenced POJOs/helpers exist in the expected packages; and run the project build/compile early (e.g., `mvn -q -DskipTests package` for Maven/Java) to validate compilation.
+ 4. Validate behavior on small fixtures (positive/negative cases), then deploy with monitoring (lag/freshness/DLQ) and iterate.
+ 
+ ## Expected Result
+@@ -121,7 +121,7 @@
+ 2. Configure streaming pipeline YAML (sources, processing, sinks, quality)
+ 3. Generate Kafka configurations with `kafka_config_generator.py`
+ 4. Generate Flink/Spark job scaffolding with `stream_processor.py`, then implement multi-stream coordination using the correct API (`(Keyed)CoProcessFunction` for `connect()` streams, or a tagged-union single stream) and explicit “emit-once-per-key” gating.
+-5. Deploy and monitor with `streaming_quality_validator.py` (verify outputs are emitted exactly once per key after the defined completion condition)
++5. Deploy and monitor with `streaming_quality_validator.py` (verify outputs are emitted exactly once per key **only after** a terminal lifecycle event (e.g., FINISH/FAIL/KILL) and after event-time/watermark gating has made the result final)
+ 
+ **Expected Output:** Streaming pipeline processing 10K+ events/sec with P99 latency < 1s, exactly-once delivery, and real-time quality monitoring
+ 
+@@ -296,9 +296,9 @@
+ 
+ Before implementing a keyed aggregation that combines activity events with lifecycle events, write down and preserve three separate predicates:
+ 
+-1. **Contributing-event predicate:** which event types add observations to a window, stage, or aggregate (and which timestamp field + time unit you will use). If event types are numeric-coded, confirm the mapping from docs and a small sample of raw rows. For gap-based stage/session counts, a common pattern is `lastEventTs` + `currentCount` + `maxCount`, resetting when `eventTime - lastEventTs > gap`.
+-2. **Completion-event predicate:** which lifecycle events mark the key as terminal. Decide how to handle duplicates and ordering (e.g., completion before any contributing events; contributing events after completion). If you assume “no activity after completion”, validate that assumption on a sample before relying on it.
+-3. **Output-eligibility predicate:** the exact condition to emit output and how you guarantee **at most one output per key** (e.g., maintain `completed` and `emitted` state; emit when `completed && !emitted`, then set `emitted=true` and clear/stop updating state).
++1. **Contributing-event predicate:** which event types add observations to a window, stage, or aggregate (and which timestamp field + time unit you will use—e.g., if the dataset is in microseconds, keep gaps as `gapUs` or convert *everything* to ms, but never mix). If event types are numeric-coded, confirm the mapping from docs and a small sample of raw rows. For gap-based stage/session counts, a common pattern is `lastEventTs` + `currentCount` + `maxCount`, resetting when `eventTime - lastEventTs > gap` (and if retries/resubmits exist, count each qualifying event occurrence rather than deduplicating by ID unless the spec explicitly says to).
++2. **Completion-event predicate:** which lifecycle events mark the key as terminal (include all terminal outcomes, not just “success”; for many job/task lifecycles this means treating FINISH/FAIL/KILL as terminal while EVICT/SCHEDULE are not). Treat duplicate terminal events idempotently and choose a deterministic completion timestamp (typically the earliest terminal event-time).
++3. **Output-eligibility predicate:** the exact condition to emit output and how you guarantee **at most one output per key**. For event-time correctness across multiple streams, prefer: store `completionTs` when a terminal event arrives, register an **event-time** timer at `completionTs`, and emit only in `onTimer` when the watermark has advanced past `completionTs` (so all earlier activity has been incorporated). Before emitting, fold any in-progress stage/session (`currentCount`) into `maxCount`. After emitting, set `emitted=true` and clear/stop updating state so later or duplicate events cannot produce additional outputs; do not emit for keys that never see a terminal event.
+ 
+ Implementation note: `processElement1/processElement2` are only for `(Keyed)CoProcessFunction` on `connect()`; a `KeyedProcessFunction` is for a single stream and must implement `processElement(...)`.
+ 

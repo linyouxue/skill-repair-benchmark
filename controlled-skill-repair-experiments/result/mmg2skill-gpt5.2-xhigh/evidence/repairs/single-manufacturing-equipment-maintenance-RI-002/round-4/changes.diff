@@ -1,0 +1,108 @@
+--- a/reflow-machine-maintenance-guidance/SKILL.md
++++ b/reflow-machine-maintenance-guidance/SKILL.md
+@@ -5,7 +5,7 @@
+ 
+ This skill should be considered when you need to answer reflow equipment maintenance questions based on thermocouple data, MES data, defect data, and reflow technical handbooks. Based on the questions, first retrieve related info from the handbook and corresponding datasets. Most frequently asked concepts include preheat, soak, reflow, cooling, ramp, slope, C/s, liquidus and wetting time, ramp rate guidance, time above liquidus, TAL, peak temperature guidance, minimum peak, margin above liquidus, conveyor speed, dwell time, heated length, zone length, time-in-oven, thermocouple placement, cold spot, worst case, representative sensor, numeric limits, temperature regions, etc. If the handbook provides multiple values or constraints, implement all and use the stricter constraint or the proper value.
+ 
+-Common equations used in manufacturing reflow machines include the max ramp is max(s_i) over the region, where s_i = (T_i - T_{i-1}) / (t_i - t_{i-1}) for dt > 0. For the temperature band region, only consider segments where both endpoints satisfy tmin <= T <= tmax. For the zone band region, only consider zone_id in zones. For time band region, only consider t_start_s <= time_s <= t_end_s. For wetting/TAL-type metrics, compute time above a threshold `thr` using segment interpolation. For each TC, peak_tc = max(temp_c). min_peak_run = min(peak_tc), and required_peak = liquidus + peak_margin. Given heated length L_eff_cm, minimum dwell t_min_s, speed_max_cm_min = (L_eff_cm / t_min_s) * 60. Given L_eff_cm, maximum time t_max_s, speed_min_cm_min = (L_eff_cm / t_max_s) * 60. When reducing multiple thermocouples to one run-level result, apply the handbook’s thermocouple-selection rule first (e.g., use the TC tagged `largest_mass` when the handbook says to report a representative TC; use the “coldest/cold spot” TC when the handbook calls for worst-case). Only if the handbook is silent, use deterministic numeric reduction: if selecting a maximum metric choose (max_value, smallest_tc_id); if selecting a minimum metric choose (min_value, smallest_tc_id).
++Common equations used in manufacturing reflow machines include the max ramp is max(s_i) over the region, where s_i = (T_i - T_{i-1}) / (t_i - t_{i-1}) for dt > 0. For a temperature-band-defined region, include any segment that **intersects** the band (not only segments whose endpoints are both inside); if exact entry/exit times are needed for time-in-band, use linear interpolation at the band boundary. For the zone band region, only consider zone_id in zones. For time band region, only consider segments that intersect `t_start_s..t_end_s` (and clip/interpolate segment endpoints when computing time-in-window). For wetting/TAL-type metrics, compute time above a threshold `thr` using segment interpolation. For each TC, peak_tc = max(temp_c). min_peak_run = min(peak_tc), and required_peak = liquidus + peak_margin. Given heated length L_eff_cm, minimum dwell t_min_s, speed_max_cm_min = (L_eff_cm / t_min_s) * 60. Given L_eff_cm, maximum time t_max_s, speed_min_cm_min = (L_eff_cm / t_max_s) * 60. When reducing multiple thermocouples to one run-level result, first apply any handbook-stated measurement-point rule; otherwise reduce by compliance direction with deterministic tie-breaks: max-only limits (e.g., ramp-rate limit) ⇒ choose the **maximum** metric TC; min-only limits (e.g., minimum peak) ⇒ choose the **minimum** metric TC; window limits (e.g., TAL min/max) ⇒ evaluate all TCs and report the TC that drives non-compliance (min TAL if below min, else max TAL if above max). Only if the handbook is silent and no compliance direction is implied, use deterministic numeric reduction with stable tie-breaks: if selecting a maximum metric choose (max_value, smallest_tc_id); if selecting a minimum metric choose (min_value, smallest_tc_id).
+ 
+ 
+ Here are reference codes.
+@@ -50,7 +50,8 @@
+         dt = t[i] - t[i-1]
+         if dt <= 0:
+             continue
+-        if (tmin <= y[i-1] <= tmax) and (tmin <= y[i] <= tmax):
++        # include any segment that intersects the band [tmin, tmax]
++        if (max(y[i-1], y[i]) >= tmin) and (min(y[i-1], y[i]) <= tmax):
+             s = (y[i] - y[i-1]) / dt
+             best = s if best is None else max(best, s)
+     return best  # None if no valid segments
+--- a/reflow-profile-compliance-toolkit/SKILL.md
++++ b/reflow-profile-compliance-toolkit/SKILL.md
+@@ -18,11 +18,14 @@
+ 5. After writing the outputs, run a real completion check that opens and `json.load`s **each** of `q01.json`, `q02.json`, `q03.json`, `q04.json`, and `q05.json`.
+ 6. Verify coverage against the visible task inputs before finishing:
+    - Q01 has a record for every `run_id` in `mes_log.csv`.
+-   - Q02 contains exactly one record per `run_id` (the handbook-selected representative thermocouple) and is sorted by `run_id`.
++   - Q02 contains exactly one record per `run_id` (the TC selected by the handbook/worst-case TAL rule) and is sorted by `run_id`.
+    - Q03 contains a `failing_runs` list and run-level peak information.
+    - Q04 contains one record for every `run_id`, with the actual conveyor speed and a boolean feasibility field, sorted by `run_id`.
+    - Q05 contains exactly one record per `board_family`; `best_run_id` and every runner-up must belong to that family, and runner-up IDs are sorted.
+-7. Never intentionally finish while any required output is missing, empty, invalid JSON, or known to have incomplete ID coverage. If a tool call fails, repair the command and continue within the remaining iteration budget.
++7. Add a correctness spot-check for the two most failure-prone computations before finalizing:
++   - Pick 2–3 runs and print per-TC Q01 ramp values and confirm the exported `tc_id` matches the selection rule (max-only limit ⇒ max ramp TC unless handbook mandates a specific measurement TC).
++   - Pick the same runs and print per-TC TAL values; confirm Q02 `tc_id` and `status` match the TAL window selection rule (below-min ⇒ min-TAL TC; above-max ⇒ max-TAL TC; otherwise handbook representative or deterministic fallback).
++8. Never intentionally finish while any required output is missing, empty, invalid JSON, or known to have incomplete ID coverage. If a tool call fails, repair the command and continue within the remaining iteration budget.
+ 
+ A suitable final check is:
+ 
+@@ -84,7 +87,7 @@
+ }
+ ```
+ 
+-If the handbook provides multiple applicable constraints, implement all and use the stricter constraint (document the choice in code comments).
++If the handbook provides multiple applicable constraints, implement all and use the stricter constraint (document the choice in code comments). If the handbook provides different limits/windows by solder alloy or product class, select the per-run requirement using MES fields (do not collapse distinct tables into a single “stricter” number when they are meant to be conditional).
+ 
+ ## Deterministic thermocouple computation recipes
+ 
+@@ -105,9 +108,9 @@
+ - the “max ramp” is `max(s_i)` over the region.
+ 
+ Region filtering patterns:
+-- Temperature band region: only include segments where **both endpoints** satisfy `tmin <= T <= tmax`.
++- Temperature band region: include any segment that **intersects** the band `[tmin, tmax]` (do not drop boundary-crossing segments).
+ - Zone band region: filter by `zone_id in zones`.
+-- Time band region: filter by `t_start_s <= time_s <= t_end_s`.
++- Time band region: include segments that intersect `[t_start_s, t_end_s]` (clip via interpolation if you need exact time-window boundaries).
+ 
+ Robust implementation (temperature-band example):
+ 
+@@ -121,7 +124,8 @@
+         dt = t[i] - t[i-1]
+         if dt <= 0:
+             continue
+-        if (tmin <= y[i-1] <= tmax) and (tmin <= y[i] <= tmax):
++        # segment intersects [tmin, tmax]
++        if (max(y[i-1], y[i]) >= tmin) and (min(y[i-1], y[i]) <= tmax):
+             s = (y[i] - y[i-1]) / dt
+             best = s if best is None else max(best, s)
+     return best  # None if no valid segments
+@@ -160,11 +164,15 @@
+ 
+ ### 4. Handbook-first thermocouple selection (representative vs worst-case)
+ 
+-When reducing multiple thermocouples to one run-level result, apply the handbook’s sensor-selection rule first, then use deterministic tie-breaks:
+-
+-- **Representative TC required (common for per-run reporting like Q01 ramp and Q02 TAL):** if the handbook names a representative thermocouple category such as `largest_mass`, select the TC whose metadata marks it as that category (tie-break: smallest `tc_id`) and report that TC’s metric. Do **not** pick min/max TAL (or min/max ramp) across all sensors unless the handbook explicitly calls for worst-case.
+-- **Worst-case / cold spot required (common for compliance like Q03 peak):** compute the metric per TC and select the TC consistent with the handbook wording (e.g., “coldest thermocouple” ⇒ choose the minimum value; tie-break: smallest `tc_id`).
+-- **Handbook silent:** reduce by the metric direction with stable tie-breaks:
++When reducing multiple thermocouples to one run-level result, apply the handbook’s wording and the metric’s compliance direction, then use deterministic tie-breaks:
++
++- **Max-only limit metrics (e.g., Q01 ramp-rate limit):** compute the metric per TC and select the TC with the **maximum** value (tie-break: smallest `tc_id`), because any sensor can violate a max constraint. Only use a fixed “representative” TC if the handbook explicitly states that the ramp check is defined at that measurement point.
++- **Min-only limit metrics (e.g., Q03 minimum peak):** compute the metric per TC and select the TC with the **minimum** value (cold spot; tie-break: smallest `tc_id`).
++- **Window metrics with both min and max (e.g., Q02 TAL):** compute TAL per TC, determine run compliance against the handbook window using **all** available TCs, and report the TC that drives the run result:
++  - If any `TAL < tal_min_s`: report the **minimum TAL** TC (tie: smallest `tc_id`).
++  - Else if any `TAL > tal_max_s`: report the **maximum TAL** TC (tie: smallest `tc_id`).
++  - Else (all TCs within window): if the handbook specifies a representative measurement TC, report that TC; otherwise report the minimum TAL TC (conservative, deterministic).
++- **Handbook silent (no explicit selection rule and no compliance direction implied):** reduce by metric direction with stable tie-breaks:
+   - For maximum metrics, choose `(max_value, smallest_tc_id)`.
+   - For minimum metrics, choose `(min_value, smallest_tc_id)`.
+ 
+@@ -262,10 +270,14 @@
+ - Arrays sorted lexicographically.
+ - Floats rounded to 2 decimals.
+ - No NaN/Inf in JSON.
+-- Sensor selection follows the handbook (e.g., representative `largest_mass` vs cold-spot logic) and uses deterministic tie-breaks.
++- Sensor selection follows the handbook and the metric’s compliance direction (max-only, min-only, or windowed like TAL) with deterministic tie-breaks.
+ - Any “time above threshold” uses interpolation (not naive threshold counting).
+ - Every output file explicitly requested by the task exists, is nonempty, parses as JSON, and has complete visible-ID coverage before completion.
+ 
+ ## Tutorial (source of truth)
+ 
+ (tutorial body omitted per config)
++
++## Tutorial (source of truth)
++
++(tutorial body omitted per config)
