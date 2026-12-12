@@ -9,4 +9,4 @@ GPT-5.2 使用原 Skill 完成了三篇原题，旧 verifier 的 6 项测试通�
 | 允许反馈 | [官方测试名称和对错](outputs/allowed_feedback.json) |
 | 原运行索引 | [index.json](index.json) |
 
-这条原 Skill 运行的公开归档和本地 artifacts 目录均缺少当时交付的匿名 PDF。可重放的第五轮 SkillHone 提交单独保存在[训练结果](../result/README.md)。
+这条原 Skill 运行的公开归档和本地 artifacts 目录均缺少当时交付的匿名 PDF。SkillHone 第 3 轮的匿名 PDF、运行轨迹和评分明细见[逐次结果](../result/skillhone-gpt5.2-round3/README.md)。

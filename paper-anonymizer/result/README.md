@@ -1,10 +1,10 @@
 # 论文匿名化训练结果
 
-SkillHone 使用 GPT-5.2 在原题第五轮提交了三篇匿名 PDF。旧 verifier 的 reward 为 0。用本任务的逐项 verifier 复算为 **59/67（88.06%）**，身份字段 14/20、标题和正文保留 42/44、元数据 3/3。原运行记录的显式 Skill 调用数为 0。
+## SkillHone 第 3 轮 · GPT‑5.2
 
-[第五轮冻结 Skill](skillhone-gpt5.2/skills/) · [当轮提交和复算明细](skillhone-gpt5.2/evidence/train/run_01/) · [旧评分及执行记录](https://github.com/linyouxue/skill-repair-benchmark/tree/745816c178cb1bb5c0f0e9900baaf9b698b36c49/evaluation/results/SkillHone-GPT52-31Tasks-20261119/tasks/paper-anonymizer/repaired_run) · [四组泛化评测状态](../evaluation/results/README.md)
+训练组三次得分为 62/67、67/67、64/67，合计 **193/201（96.02%）**。第 1 次复用选版时的提交。冻结 Skill 后，四个泛化组的等权平均正确率为 **97.21%**。
 
-用于泛化评测的是复审后选定的第 3 轮。[选版依据](skillhone-gpt5.2-round3/selection.json) · [第 3 轮完整 Skill](skillhone-gpt5.2-round3/skills/) · [五组逐次运行索引](../evaluation/results/runs.json)
+[逐次成绩与轨迹](skillhone-gpt5.2-round3/README.md) · [选版记录](skillhone-gpt5.2-round3/selection.json) · [冻结 Skill](skillhone-gpt5.2-round3/skills/)
 
 ## WML + GPT-5.2（AIHUBMIX）
 

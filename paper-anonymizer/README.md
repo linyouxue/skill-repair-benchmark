@@ -8,7 +8,7 @@
 | [diagnosis](diagnosis/README.md) | 原题、原输入、GPT-5.2 原 Skill 失败轨迹和允许反馈 |
 | [evaluation](evaluation/README.md) | 四个测试组、隔离导出入口及接入说明 |
 | [verifier](verifier/) | 逐项正确率入口和训练集参考答案 |
-| [result](result/README.md) | 第 3 轮冻结 Skill、第 5 轮历史提交及复算证据 |
+| [result](result/README.md) | 训练成绩、冻结 Skill 与 [SkillHone 第 3 轮逐次结果](result/skillhone-gpt5.2-round3/README.md) |
 | [evaluation/results](evaluation/results/README.md) | 五组的逐次评测成绩、轨迹及评分 |
 | [source](source/README.md) | 逐篇出处、分组和评分项的构造方法 |
 
