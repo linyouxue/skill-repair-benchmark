@@ -7,8 +7,14 @@
 | `repair` | 72.51%、72.51%、72.51%（72.51%） | 72.51%、95.92%、95.77%（88.07%） | 100.00%、100.00%、100.00%（100.00%） |
 | `scale` | 72.39%、71.53%、48.79%（64.24%） | 95.77%、72.39%、95.62%（87.93%） | 100.00%、100.00%、100.00%（100.00%） |
 | `stages` | 72.36%、95.77%、72.66%（80.26%） | 95.92%、72.36%、95.77%（88.02%） | 100.00%、100.00%、100.00%（100.00%） |
-| `combined` | 72.58%、0.00%、0.00%（24.19%） | 72.47%、72.58%、0.00%（48.35%） | 100.00%、100.00%、100.00%（100.00%） |
-| 三组泛化均值 | **56.23%** | **74.77%** | **100.00%** |
+| `combined` | 72.58%、72.47%、0.00%（48.35%） | 72.47%、72.58%、0.00%（48.35%） | 100.00%、100.00%、100.00%（100.00%） |
+| 三组泛化均值 | **64.28%** | **74.77%** | **100.00%** |
+
+原 Skill 的 [`combined` 第 2 次](baseline/combined/flink-full-original-skill-combined-r02-rerun-20261212/run.json) 采用北大服务器的独立重跑结果，答对 1,919/2,648 项（72.47%）。该组均值为 48.35%，三组泛化均值为 64.28%。
+
+本组第 3 次的两个 0 分均计入均值。原 Skill 的 [Flink 作业正常结束](baseline/combined/flink-full-original-skill-combined-r03-checkpoint-01/verifier/flink.stdout)，但[输出文件为空](baseline/combined/flink-full-original-skill-combined-r03-checkpoint-01/verifier/actual-flink.txt)。SkillHone 的 [Java 编译日志](methods/skillhone-gpt5.2/combined/flink-full-skillhone-frozen-combined-r03/verifier/maven.stdout)显示 KeyedCoProcessFunction 的导入路径有误。
+
+两次运行在模型自测时都遇到 Maven Central HTTP 403。主表 36 次运行中，原 Skill 和 SkillHone 各有 11 次出现该错误，人工修复 r2 为 0 次。22 次受影响的运行中有 20 次得分大于零。方法间的成绩也可能受自测条件差异影响。
 
 SkillHone 的 `scale` 第 3 次采用[本地离线 Maven 缓存补测](methods/skillhone-gpt5.2/scale/flink-scale-maven-skillhone-frozen-r03/run.json)，得 2,532/2,648（95.62%）。[原运行](methods/skillhone-gpt5.2/scale/flink-full-skillhone-frozen-scale-r03/run.json) 得 0 分，保留用于追溯，不再计入均值。三组泛化均值按各组未舍入的均值等权计算。
 
