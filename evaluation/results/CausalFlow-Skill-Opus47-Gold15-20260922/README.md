@@ -34,6 +34,17 @@ The override assigns every Gold defect in a valid F→P task to TP and sets that
 - Original-skill runs are reused from [the published Opus 4.7 baseline](../Opus47-OriginalSkill-79Tasks-20260920/README.md); per-task paths are in `task-index.json`. No original-skill run was repeated.
 - Native `n_skill_invocations` totals 1; all 15 tasks have independently audited full-Skill-body exposure. Invocation count and injected content exposure are reported separately.
 
+## Skill adapter requests
+
+The two adapter requests below pair with the responses already archived for these tasks. The public copies omit credentials, private environment details, internal reasoning and hidden grading material. The other 13 tasks have no separate adapter request in the recovered files.
+
+| Task | Adapter request | Recorded response | Final rollout | Score |
+| --- | --- | --- | --- | --- |
+| data-to-d3 | [Request](inputs/data-to-d3/skill_adapter_request.json) | [Response](generation/data-to-d3/adapter-response-1.json) | `data-to-d3-causalflow-opus47-r001` | 1 |
+| seismic-phase-picking | [Request](inputs/seismic-phase-picking/skill_adapter_request.json) | [Response](generation/seismic-phase-picking/adapter-response-1.json) | `seismic-phase-picking-causalflow-opus47-r001` | 0 |
+
+The [execution results](executor-results.json) remain 3/15 PASS. All 15 submitted Skill bundles were unchanged.
+
 ## Configuration and reproduction
 
 Method, adapter and fresh execution use `anthropic/claude-opus-4.7`, with 32768 output tokens and no explicit temperature, reasoning-effort or thinking setting. Fresh iteration limits are 65 for JPG and 60 for other tasks. Gold uses GPT-5.5 medium, 8192 output tokens, temperature omitted, prompt v2.1 and scorer v1.4.

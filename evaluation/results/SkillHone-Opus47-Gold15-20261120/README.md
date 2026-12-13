@@ -15,6 +15,14 @@
 
 服务器侧的 56 轮均通过仓库的 BenchFlow 产物校验，含 ACP、LLM 请求响应轨迹与 rollout 级 `results.jsonl`。本目录沿用既有 SkillHone 提交范围，保存初始与最终的 ACP 轨迹和评分元数据。原始供应商轨迹、训练行和中间轮工作区保留在服务器。
 
+## 修复日志
+
+[逐轮索引](repair_logs/index.csv)按题名、修复轮次和执行编号关联 [56 轮评分](scores.json) 与 56 个原生会话，共 14,235 个事件。最终结果仍为 6/15 满分。
+
+每轮的 `repair_logs/<task_id>/round-<n>/` 包含修复输入 `input.json`、修复结果 `repair.json`、按原顺序导出的会话事件 `session.jsonl`、原生运行日志 `run.log` 和请求审计 `request-audit.jsonl`。会话首行是会话信息，不计入事件数。原会话内的续修保留在同一轮。请求审计中的请求和响应分行记录，行数不代表调用次数。
+
+公开副本省略凭据、私有环境信息、内部推理和隐藏评分内容。执行轨迹和候选保持原样。
+
 ## Final scores
 
 | Task | Baseline | Final | Rounds | Final verifier |
