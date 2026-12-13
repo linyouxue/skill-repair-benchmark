@@ -68,3 +68,9 @@ Organize had no textualized tool call. One ordinary progress announcement contin
 Restored 20 supporting bundle files missing from the previous Git snapshot directly from the authentic rollout inputs; no existing bundle file was modified. The full 136-file bundle matches the frozen source SHA256 map. See [bundle reconciliation](reruns/completion-guard3-two-20261008/bundle-reconciliation.json).
 
 The authentic large snapshot is hosted as a Release asset; `python restore_files.py --download-assets` restores the standard task path and checks size/SHA. See [large-files.json](large-files.json).
+
+## Main31 repair logs
+
+[Task index](repair_logs/index.csv) links the 31 selected executions of `skilltta-repair-gpt52-gold31-20260924` to 93 request and response pairs across synthesis, diagnosis and repair. The published results remain 5 PASS and 26 FAIL. Each task's `repair_logs/<task_id>/calls/` contains the three stages. The corresponding outputs remain in `tasks/<task_id>/method_output/`.
+
+The logs omit credentials, private environment details, internal reasoning and hidden grading content. For the two security-related tasks, only process metadata is included.
