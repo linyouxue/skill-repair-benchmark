@@ -78,6 +78,18 @@ sudo interruption and scoring-only recovery without a model rerun.
 | [single-fix-build-google-auto-RI-001](final/single-fix-build-google-auto-RI-001/skills) | 0 → 0 → 0 → 0 → 0 | Fail | R2: 0, R3: 0, R4: 0, R5: 0 |
 | [single-fix-build-google-auto-RI-002](final/single-fix-build-google-auto-RI-002/skills) | 0 → 1 | Pass | R1: 1 |
 
+## Repair logs (Controlled22)
+
+[Round index](evidence/repairs/rounds.csv) · [Reading guide](evidence/repairs/FORMAT.md)
+
+All 79 SkillHone/DSH rounds on 22 inputs have a shareable event log, a request
+audit, the logged repair outcome, a candidate diff and the official test statuses.
+These include budget stops and unchanged candidates. Start with
+[D3 round 1](evidence/repairs/location-data-to-d3/round-1/).
+The 10/22 primary result is unchanged. The guard3 rerun added no repairs.
+The logs omit credentials, private paths, internal reasoning and provider replay
+state. The original compressed sessions remain local.
+
 ## Evidence and complete candidates
 
 - [FINAL_RESULTS.md](FINAL_RESULTS.md) gives two-group per-round tables, audit

@@ -1,0 +1,831 @@
+--- a/audio-extractor/SKILL.md
++++ b/audio-extractor/SKILL.md
+@@ -1,55 +1,18 @@
+ ---
+ name: audio-extractor
+-description: Extract audio from video files to WAV format. Use when you need to analyze audio from video, prepare audio for energy calculation, or convert video audio to standard format for processing.
++description: Extract mono 16kHz PCM WAV audio from a video for downstream energy/silence
++  analysis.
+ ---
+ 
+-# Audio Extractor
++## Steps
++1. Run the extractor script:
++   ```bash
++   python3 /root/.claude/skills/audio-extractor/scripts/extract_audio.py \
++     --video data/input_video.mp4 \
++     --output /root/audio.wav
++   ```
++   - Optional: `--sample-rate` (default `16000`), `--duration` (seconds, default full video).
++2. Confirm the WAV exists and is non-empty (e.g., `ls -lh /root/audio.wav`).
+ 
+-Extracts audio from video files to WAV format for further analysis. Converts to mono 16kHz PCM format optimized for speech/energy analysis.
+-
+-## Use Cases
+-
+-- Extracting audio for speech analysis
+-- Preparing audio for energy calculation
+-- Converting video audio to standard format
+-
+-## Usage
+-
+-```bash
+-python3 /root/.claude/skills/audio-extractor/scripts/extract_audio.py \
+-    --video /path/to/video.mp4 \
+-    --output /path/to/audio.wav
+-```
+-
+-### Parameters
+-
+-- `--video`: Path to input video file
+-- `--output`: Path to output WAV file
+-- `--sample-rate`: Audio sample rate in Hz (default: 16000)
+-- `--duration`: Optional duration limit in seconds (default: full video)
+-
+-### Output Format
+-
+-- Format: WAV (PCM 16-bit signed)
+-- Channels: Mono
+-- Sample rate: 16000 Hz (default)
+-
+-## Dependencies
+-
+-- ffmpeg
+-
+-## Example
+-
+-```bash
+-# Extract first 10 minutes of audio
+-python3 /root/.claude/skills/audio-extractor/scripts/extract_audio.py \
+-    --video lecture.mp4 \
+-    --duration 600 \
+-    --output audio.wav
+-```
+-
+-## Notes
+-
+-- Output is always mono for consistent analysis
+-- 16kHz sample rate is sufficient for speech analysis and reduces file size
+-- Supports any video format that ffmpeg can read
++## Expected Result
++A readable WAV file at the requested path (mono, 16kHz, PCM s16le) suitable for energy calculation.
+--- a/energy-calculator/SKILL.md
++++ b/energy-calculator/SKILL.md
+@@ -1,72 +1,18 @@
+ ---
+ name: energy-calculator
+-description: Calculate per-second RMS energy from audio files. Use when you need to analyze audio volume patterns, prepare data for silence/pause detection, or create an energy profile for audio analysis tasks.
++description: Compute RMS energy in fixed time windows (typically 1s) from a WAV file
++  and save it as JSON for silence/pause detectors.
+ ---
+ 
+-# Energy Calculator
++## Steps
++1. Run the energy calculator (keep `--window-seconds 1` unless you also update downstream time interpretation):
++   ```bash
++   python3 /root/.claude/skills/energy-calculator/scripts/calc_energy.py \
++     --audio /root/audio.wav \
++     --output /root/energies.json \
++     --window-seconds 1
++   ```
++2. Use the printed stats (`min/max/mean/std`) to sanity-check that energies are non-zero and have dynamic range (helps later threshold tuning).
+ 
+-Calculates per-second RMS (Root Mean Square) energy from audio files. Produces an energy profile that can be used for opening detection, pause detection, or other audio analysis tasks.
+-
+-## Use Cases
+-
+-- Calculating audio energy for silence detection
+-- Preparing data for opening/pause detection
+-- Analyzing audio volume patterns
+-
+-## Usage
+-
+-```bash
+-python3 /root/.claude/skills/energy-calculator/scripts/calc_energy.py \
+-    --audio /path/to/audio.wav \
+-    --output /path/to/energies.json
+-```
+-
+-### Parameters
+-
+-- `--audio`: Path to input WAV file
+-- `--output`: Path to output JSON file
+-- `--window-seconds`: Window size for energy calculation (default: 1 second)
+-
+-### Output Format
+-
+-```json
+-{
+-  "sample_rate": 16000,
+-  "window_seconds": 1,
+-  "total_seconds": 600,
+-  "energies": [123.5, 456.7, 234.2, ...],
+-  "stats": {
+-    "min": 45.2,
+-    "max": 892.3,
+-    "mean": 234.5,
+-    "std": 156.7
+-  }
+-}
+-```
+-
+-## How It Works
+-
+-1. Load audio file
+-2. Split into 1-second windows
+-3. Calculate RMS energy for each window: `sqrt(mean(samples^2))`
+-4. Output array of energy values
+-
+-## Dependencies
+-
+-- Python 3.11+
+-- numpy
+-
+-## Example
+-
+-```bash
+-# Calculate energy from extracted audio
+-python3 /root/.claude/skills/energy-calculator/scripts/calc_energy.py \
+-    --audio audio.wav \
+-    --output energies.json
+-```
+-
+-## Notes
+-
+-- RMS energy correlates with perceived loudness
+-- Higher values = louder audio, lower values = quieter/silence
+-- Output can be used by opening-detector and pause-detector skills
++## Expected Result
++An `energies.json` containing `window_seconds`, `total_seconds`, and an `energies` array whose indices correspond to (approximately) seconds on the video timeline.
+--- a/pause-detector/SKILL.md
++++ b/pause-detector/SKILL.md
+@@ -1,91 +1,28 @@
+ ---
+ name: pause-detector
+-description: Detect pauses and silence in audio using local dynamic thresholds. Use when you need to find natural pauses in lectures, board-writing silences, or breaks between sections. Uses local context comparison to avoid false positives from volume variation.
++description: Detect low-energy pause segments using a local dynamic threshold (energy
++  compared to surrounding context).
+ ---
+ 
+-# Pause Detector
++## Steps
++1. Run pause detection on the energy JSON, starting *after the opening* (use the adjusted opening boundary described in `silence-detector`/`video-processor`):
++   ```bash
++   python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
++     --energies /root/energies.json \
++     --start-time <OPENING_END_SECONDS> \
++     --min-duration 3 \
++     --threshold-ratio 0.5 \
++     --window-size 30 \
++     --output /root/pauses.json
++   ```
++2. Tune for **precision** (reduce false positives / “over-removal”):
++   - `threshold_ratio` is used as: `energy < local_avg * threshold_ratio`
++     - **Lower `threshold_ratio` ⇒ more conservative** (harder to classify as low-energy; fewer segments).
++     - **Higher `threshold_ratio` ⇒ more aggressive** (easier to classify as low-energy; more segments).
++   - Because energies are in 1-second bins and the code uses `duration >= min_duration`, use:
++     - `--min-duration 3` to target pauses “> 2s” and avoid many borderline 2s cuts.
++     - Increase to `4` if you still see many short, natural pauses being removed.
++3. Inspect the number of detected segments and whether many are exactly at the minimum duration; if so, tighten by lowering `threshold_ratio` and/or raising `min_duration`.
+ 
+-Detects pauses and low-energy segments using local dynamic thresholds on pre-computed energy data. Unlike global threshold methods, this compares energy to surrounding context, avoiding false positives when speaker volume varies.
+-
+-## Use Cases
+-
+-- Detecting natural pauses in lectures
+-- Finding board-writing silences
+-- Identifying breaks between sections
+-
+-## Usage
+-
+-```bash
+-python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
+-    --energies /path/to/energies.json \
+-    --output /path/to/pauses.json
+-```
+-
+-### Parameters
+-
+-- `--energies`: Path to energy JSON file (from energy-calculator)
+-- `--output`: Path to output JSON file
+-- `--start-time`: Start analyzing from this second (default: 0)
+-- `--threshold-ratio`: Ratio of local average for low energy (default: 0.5)
+-- `--min-duration`: Minimum pause duration in seconds (default: 2)
+-- `--window-size`: Local average window size (default: 30)
+-
+-### Output Format
+-
+-```json
+-{
+-  "method": "local_dynamic_threshold",
+-  "segments": [
+-    {"start": 610, "end": 613, "duration": 3},
+-    {"start": 720, "end": 724, "duration": 4}
+-  ],
+-  "total_segments": 11,
+-  "total_duration_seconds": 28,
+-  "parameters": {
+-    "threshold_ratio": 0.5,
+-    "window_size": 30,
+-    "min_duration": 2
+-  }
+-}
+-```
+-
+-## How It Works
+-
+-1. Load pre-computed energy data
+-2. Calculate local average using sliding window
+-3. Mark seconds where energy < local_avg × threshold_ratio
+-4. Group consecutive low-energy seconds into segments
+-5. Filter segments by minimum duration
+-
+-## Dependencies
+-
+-- Python 3.11+
+-- numpy
+-- scipy
+-
+-## Example
+-
+-```bash
+-# Detect pauses after opening (start at 221s)
+-python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
+-    --energies energies.json \
+-    --start-time 221 \
+-    --output pauses.json
+-
+-# Result: Found 11 pauses totaling 28 seconds
+-```
+-
+-## Parameters Tuning
+-
+-| Parameter | Lower Value | Higher Value |
+-|-----------|-------------|--------------|
+-| `threshold_ratio` | More aggressive | More conservative |
+-| `min_duration` | Shorter pauses | Longer pauses only |
+-| `window_size` | Local context | Broader context |
+-
+-## Notes
+-
+-- Requires energy data from energy-calculator skill
+-- Use --start-time to skip detected opening
+-- Local threshold adapts to varying speaker volume
+-- Preserve pauses whose duration equals `--min-duration`; the threshold is inclusive
++## Expected Result
++A `pauses.json` with `segments` as `[start, end)` seconds (end-exclusive), each having `duration == end - start`, and fewer borderline 2-second false positives when tuned conservatively.
+--- a/report-generator/SKILL.md
++++ b/report-generator/SKILL.md
+@@ -1,67 +1,21 @@
+ ---
+ name: report-generator
+-description: Generate compression reports for video processing. Use when you need to create structured JSON reports with duration statistics, compression ratios, and segment details after video processing.
++description: Generate the required `compression_report.json` with measured durations
++  (via ffprobe) and the final segment list.
+ ---
+ 
+-# Report Generator
++## Steps
++1. Generate the report from the original video, the processed video, and the **final merged segments** file:
++   ```bash
++   python3 /root/.claude/skills/report-generator/scripts/generate_report.py \
++     --original data/input_video.mp4 \
++     --compressed /root/compressed_video.mp4 \
++     --segments /root/all_segments.json \
++     --output /root/compression_report.json
++   ```
++2. Verify the JSON has the required keys and consistent math:
++   - `original_duration_seconds ≈ compressed_duration_seconds + removed_duration_seconds`
++   - `compression_percentage ≈ removed / original * 100`
+ 
+-Generates compression reports for video processing tasks. Calculates durations, compression ratios, and produces a structured JSON report.
+-
+-## Use Cases
+-
+-- Generating compression statistics
+-- Creating structured output reports
+-- Documenting video processing results
+-
+-## Usage
+-
+-```bash
+-python3 /root/.claude/skills/report-generator/scripts/generate_report.py \
+-    --original /path/to/original.mp4 \
+-    --compressed /path/to/compressed.mp4 \
+-    --segments /path/to/segments.json \
+-    --output /path/to/report.json
+-```
+-
+-### Parameters
+-
+-- `--original`: Path to original video file
+-- `--compressed`: Path to compressed video file
+-- `--segments`: Path to segments JSON (optional, for detailed report)
+-- `--output`: Path to output report JSON
+-
+-### Output Format
+-
+-```json
+-{
+-  "original_duration_seconds": 600.00,
+-  "compressed_duration_seconds": 351.00,
+-  "removed_duration_seconds": 249.00,
+-  "compression_percentage": 41.5,
+-  "segments_removed": [
+-    {"start": 0, "end": 221, "duration": 221, "type": "opening"},
+-    {"start": 610, "end": 613, "duration": 3, "type": "pause"}
+-  ]
+-}
+-```
+-
+-## Dependencies
+-
+-- Python 3.11+
+-- ffprobe (from ffmpeg)
+-
+-## Example
+-
+-```bash
+-# Generate compression report
+-python3 /root/.claude/skills/report-generator/scripts/generate_report.py \
+-    --original data/input_video.mp4 \
+-    --compressed compressed_video.mp4 \
+-    --segments all_segments.json \
+-    --output compression_report.json
+-```
+-
+-## Notes
+-
+-- Uses ffprobe for accurate duration measurement
+-- Compression percentage = (removed / original) × 100
++## Expected Result
++A valid `compression_report.json` matching the task schema, with durations derived from ffprobe and `segments_removed` matching the actual removals.
+--- a/segment-combiner/SKILL.md
++++ b/segment-combiner/SKILL.md
+@@ -1,72 +1,64 @@
+ ---
+ name: segment-combiner
+-description: Combine multiple segment detection results into a unified list. Use when you need to merge segments from different detectors, prepare removal lists for video processing, or consolidate detection outputs.
++description: Combine multiple detector outputs into a single removal list, then merge
++  intervals to reduce fragmentation and avoid precision loss from over-segmentation.
+ ---
+ 
+-# Segment Combiner
++## Steps
++1. Combine detector outputs (this script **concatenates + sorts**; it does not “union-merge” by itself):
++   ```bash
++   python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
++     --segments /root/silence.json /root/pauses.json \
++     --output /root/all_segments_raw.json
++   ```
++2. Merge intervals using the project convention:
++   - Treat segments as **half-open** intervals: `[start, end)` in seconds.
++   - Merge when `next.start <= current.end` (overlap/touch).
++   - To reduce fragmentation from 1-second energy quantization (improves benchmark **precision**), optionally also merge across tiny gaps by using a `gap_tolerance` (commonly `1` second): merge when `next.start <= current.end + gap_tolerance`.
++   - After merging, always recompute `duration = end - start`.
++   Example merge post-process (edit `GAP` as needed):
++   ```bash
++   python3 - <<'PY'
++   import json
++   INP="/root/all_segments_raw.json"
++   OUT="/root/all_segments.json"
++   GAP=1  # 0 = only overlap/touch; 1 = also merge 1s gaps to reduce fragmentation
+ 
+-Combines multiple segment JSON files into a single unified segments file for video processing.
++   data=json.load(open(INP))
++   segs=sorted(data.get("segments", []), key=lambda s: s["start"])
+ 
+-## Use Cases
++   merged=[]
++   for s in segs:
++       a=float(s["start"]); b=float(s["end"])
++       if b <= a:
++           continue
++       if (not merged) or (a > merged[-1]["end"] + GAP):
++           merged.append({"start": a, "end": b})
++       else:
++           merged[-1]["end"] = max(merged[-1]["end"], b)
+ 
+-- Merging segments from multiple detectors
+-- Consolidating detection results
+-- Preparing unified input for video-processor
++   def norm(x):
++       r=round(x)
++       return int(r) if abs(x-r) < 1e-6 else float(x)
+ 
+-## Usage
++   for m in merged:
++       m["start"]=norm(m["start"])
++       m["end"]=norm(m["end"])
++       m["duration"]=m["end"]-m["start"]
+ 
+-```bash
+-python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
+-    --segments /path/to/segments1.json /path/to/segments2.json \
+-    --output /path/to/all_segments.json
+-```
++   out={
++       "segments": merged,
++       "total_segments": len(merged),
++       "total_duration_seconds": sum(m["duration"] for m in merged),
++   }
++   json.dump(out, open(OUT, "w"), indent=2)
++   print(f"Wrote {OUT}: {len(merged)} merged segments")
++   PY
++   ```
++3. Quick validity check before video processing:
++   - sorted by `start`
++   - non-overlapping after merge
++   - each has numeric `start < end` and `duration == end - start`
+ 
+-### Parameters
+-
+-- `--segments`: One or more segment JSON files to combine
+-- `--output`: Path to output combined segments JSON
+-
+-### Input Format
+-
+-Each input file should have a `segments` array:
+-
+-```json
+-{
+-  "segments": [
+-    {"start": 0, "end": 120, "duration": 120},
+-    {"start": 300, "end": 305, "duration": 5}
+-  ]
+-}
+-```
+-
+-### Output Format
+-
+-```json
+-{
+-  "segments": [
+-    {"start": 0, "end": 120, "duration": 120},
+-    {"start": 300, "end": 305, "duration": 5}
+-  ],
+-  "total_segments": 2,
+-  "total_duration_seconds": 125
+-}
+-```
+-
+-## Dependencies
+-
+-- Python 3.11+
+-
+-## Example
+-
+-```bash
+-# Combine segments from multiple detectors
+-python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
+-    --segments initial_silence.json pauses.json \
+-    --output all_segments.json
+-```
+-
+-## Notes
+-
+-- Segments are sorted by start time
+-- Compatible with video-processor --remove-segments input
+-- All input files must have `segments` array
++## Expected Result
++A single `all_segments.json` containing a de-fragmented, merged removal list that is more likely to match ground truth segment granularity (higher precision).
+--- a/silence-detector/SKILL.md
++++ b/silence-detector/SKILL.md
+@@ -1,87 +1,57 @@
+ ---
+ name: silence-detector
+-description: Detect initial silence segments in audio/video using energy-based analysis. Use when you need to find low-energy periods at the start of recordings (title slides, setup time, pre-roll silence).
++description: Detect the initial “opening” low-energy section (pre-roll/title/setup)
++  from energy data, with correct timestamp alignment when smoothing is enabled.
+ ---
+ 
+-# Silence Detector
++## Steps
++1. Run the initial silence detector:
++   ```bash
++   python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
++     --energies /root/energies.json \
++     --output /root/silence_raw.json \
++     --threshold-multiplier 1.5 \
++     --initial-window 60 \
++     --smoothing-window 30
++   ```
++2. **Correct the timestamp alignment when `smoothing-window > 1`:**
++   - The script smooths with `np.convolve(..., mode="valid")`, so `smoothed[i]` summarizes `energies[i : i + smoothing_window]`.
++   - Therefore, the first index `i` where `smoothed[i] > threshold` is aligned to the **start** of that smoothing window, not its center.
++   - Use an adjusted opening boundary for the original per-second timeline:
++     - `opening_end = raw_end + (smoothing_window // 2)` (center-align; clamp to `[0, total_seconds]`).
++   - Rewrite the output to `/root/silence.json` using this adjusted `opening_end` so downstream `--start-time` is consistent and you don’t accidentally detect leftover opening as many small pauses.
++   Example adjustment:
++   ```bash
++   python3 - <<'PY'
++   import json
++   INP="/root/silence_raw.json"
++   OUT="/root/silence.json"
+ 
+-Detects initial silence segments by analyzing pre-computed energy data. Finds the transition point from low-energy silence to higher-energy content.
++   d=json.load(open(INP))
++   segs=d.get("segments", [])
++   if not segs:
++       json.dump(d, open(OUT, "w"), indent=2)
++       print("No opening detected; copied through.")
++       raise SystemExit(0)
+ 
+-## Use Cases
++   raw_end=int(segs[0]["end"])
++   w=int(d.get("parameters", {}).get("smoothing_window", 1))
++   offset = (w // 2) if w > 1 else 0
++   opening_end = raw_end + offset
+ 
+-- Finding initial silence in recordings
+-- Detecting pre-roll silence before content
+-- Identifying setup/title card periods
++   segs=[{"start": 0, "end": opening_end, "duration": opening_end}]
++   d["segments"]=segs
++   d["total_segments"]=1 if opening_end > 0 else 0
++   d["total_duration_seconds"]=opening_end if opening_end > 0 else 0
+ 
+-## Usage
++   json.dump(d, open(OUT, "w"), indent=2)
++   print(f"Adjusted opening end: {raw_end} -> {opening_end} (offset {offset}s)")
++   PY
++   ```
++3. Parameter tuning (opening too long/short):
++   - Lower `threshold_multiplier` ends the opening earlier (removes less).
++   - Higher `threshold_multiplier` ends the opening later (removes more).
++   - Larger `smoothing_window` is steadier but increases alignment sensitivity; if you change it, keep the alignment adjustment consistent.
+ 
+-```bash
+-python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
+-    --energies /path/to/energies.json \
+-    --output /path/to/silence.json
+-```
+-
+-### Parameters
+-
+-- `--energies`: Path to energy JSON file (from energy-calculator)
+-- `--output`: Path to output JSON file
+-- `--threshold-multiplier`: Energy threshold multiplier (default: 1.5)
+-- `--initial-window`: Seconds for baseline calculation (default: 60)
+-- `--smoothing-window`: Moving average window (default: 30)
+-
+-### Output Format
+-
+-```json
+-{
+-  "method": "energy_threshold",
+-  "segments": [
+-    {"start": 0, "end": 120, "duration": 120}
+-  ],
+-  "total_segments": 1,
+-  "total_duration_seconds": 120,
+-  "parameters": {
+-    "threshold_multiplier": 1.5,
+-    "initial_window": 60,
+-    "smoothing_window": 30
+-  }
+-}
+-```
+-
+-## How It Works
+-
+-1. Load pre-computed energy data
+-2. Calculate baseline from first N seconds (likely silent)
+-3. Apply smoothing with moving average
+-4. Find where smoothed energy exceeds baseline x multiplier
+-
+-## Dependencies
+-
+-- Python 3.11+
+-- numpy
+-
+-## Example
+-
+-```bash
+-# Detect initial silence from energy data
+-python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
+-    --energies energies.json \
+-    --threshold-multiplier 1.5 \
+-    --output silence.json
+-
+-# Result: Initial silence detected and saved to silence.json
+-```
+-
+-## Parameters Tuning
+-
+-| Parameter | Lower Value | Higher Value |
+-|-----------|-------------|--------------|
+-| threshold_multiplier | More sensitive | More conservative |
+-| initial_window | Shorter baseline | Longer baseline |
+-| smoothing_window | Less smoothing | More smoothing |
+-
+-## Notes
+-
+-- Requires energy data from energy-calculator skill
+-- Works best when initial period has distinctly lower energy
+-- Returns empty segments list if no clear transition found
+-- Output format compatible with segment-combiner
++## Expected Result
++A `silence.json` with a single opening segment `[0, opening_end)` whose end is correctly aligned for use as the pause detector’s `--start-time` and for later segment merging.
+--- a/video-processor/SKILL.md
++++ b/video-processor/SKILL.md
+@@ -1,148 +1,56 @@
+ ---
+ name: video-processor
+-description: Process videos by removing segments and concatenating remaining parts. Use when you need to remove detected pauses/openings from videos, create highlight reels, or batch process segment removals using ffmpeg filter_complex.
++description: Remove specified segments from a video and concatenate the remainder
++  into `compressed_video.mp4`, then generate the task-format `compression_report.json`
++  from the final merged segment list.
+ ---
+ 
+-# Video Segment Processor
++## Steps
++1. **Blocking terminal-result gate (must-follow in execution runs):**
++   - Execution state is **RED** until terminal tool results confirm both required artifacts and every completion check below.
++   - While state is RED, every assistant response must include an actual `terminal` tool call for the next incomplete pipeline action.
++   - A command written in prose, JSON, or a code block is still pending because it has no terminal result.
++   - Advance a step only after its real tool result returns.
++   - State becomes **GREEN** only after tool results confirm:
++     - `/root/compressed_video.mp4`
++     - `/root/compression_report.json`
++2. **Mandatory end-to-end pipeline (use these skills in order):**
++   1. Extract audio (`audio-extractor`) to `/root/audio.wav`.
++   2. Calculate energy (`energy-calculator`) to `/root/energies.json` (keep 1s windows unless you also change time mapping everywhere).
++   3. Detect opening (`silence-detector`) and **apply the smoothing-window timestamp alignment** to produce `/root/silence.json`.
++      - Use the adjusted `opening_end` as the boundary for pause detection.
++   4. Detect pauses (`pause-detector`) starting at `opening_end` with **precision-oriented settings**:
++      - Prefer `--min-duration 3` (or `4`) to avoid removing borderline natural 2s pauses.
++      - Remember: lower `threshold_ratio` is more conservative; higher is more aggressive.
++   5. Combine + merge removal segments:
++      - Use `segment-combiner` to create `/root/all_segments.json`.
++      - Ensure segments follow `[start, end)` convention, are merged (union), sorted, non-overlapping, and have `duration == end - start`.
++   6. Process the video using the final merged segments list:
++      ```bash
++      python3 /root/.claude/skills/video-processor/scripts/process_video.py \
++        --input data/input_video.mp4 \
++        --output /root/compressed_video.mp4 \
++        --remove-segments /root/all_segments.json
++      ```
++   7. Generate the required task report from the *actual* outputs (do not rely on `process_video.py`’s internal `_report.json` for the task schema):
++      ```bash
++      python3 /root/.claude/skills/report-generator/scripts/generate_report.py \
++        --original data/input_video.mp4 \
++        --compressed /root/compressed_video.mp4 \
++        --segments /root/all_segments.json \
++        --output /root/compression_report.json
++      ```
++   8. Verify outputs and iterate if needed (tighten detection to improve precision before re-rendering):
++      - both files exist and are non-empty
++      - `ffprobe` reads `/root/compressed_video.mp4` and shows valid video+audio streams
++      - JSON parseable and contains:
++        `original_duration_seconds`, `compressed_duration_seconds`,
++        `removed_duration_seconds`, `compression_percentage`, `segments_removed`
++      - `segments_removed` sorted & non-overlapping; each has numeric `start < end` and `duration == end - start`
++      - math consistency: `original ≈ compressed + removed` (using measured durations)
++3. **Segment hygiene expectations for this processor (to avoid invalid edits):**
++   - Provide removal segments that are already merged (no nesting/overlap) and in `[start, end)` seconds.
++   - If you change pause detection parameters, re-run segment merge before processing so the report matches what was actually removed.
+ 
+-## Blocking terminal-result gate
+-
+-For `video-silence-remover`, execution state is **RED** until terminal tool results confirm both required artifacts and every completion check below. While state is RED, every assistant response must include an actual `terminal` function call for the next incomplete pipeline action; status text may accompany that call.
+-
+-A command written in prose, JSON, or a code block is still pending because it has no terminal result. Advance a step only after its real tool result returns. State becomes **GREEN** only after tool results confirm `/root/compressed_video.mp4` and `/root/compression_report.json`; an ordinary final response is valid only in GREEN state.
+-
+-Processes videos by removing specified segments and concatenating the remaining parts. Handles multiple removal segments efficiently using ffmpeg's filter_complex.
+-
+-## Mandatory end-to-end completion gate
+-
+-For a silence-removal task, treat the available audio and video skills as one ordered pipeline. Continue issuing tool calls until both final artifacts pass the completion checks:
+-
+-1. Extract the input video's audio.
+-2. Calculate the audio-energy sequence.
+-3. Detect the non-teaching opening with the silence detector's result, then start long-pause detection at that returned boundary. 
+-4. Combine, sort, clamp, and de-overlap all removal segments.
+-5. Process the original video with the combined segments to create the compressed video.
+-6. Generate the task-format compression report from the actual original video, compressed video, and final segment list.
+-7. Verify both outputs with tools and repair any failed check.
+-
+-For `video-silence-remover`, completion requires both `/root/compressed_video.mp4` and `/root/compression_report.json`. Before finishing, confirm that:
+-
+-- both files exist and are non-empty;
+-- `ffprobe` can read the compressed video and reports valid video and audio streams;
+-- the JSON is parseable and contains `original_duration_seconds`, `compressed_duration_seconds`, `removed_duration_seconds`, `compression_percentage`, and `segments_removed`;
+-- every removed segment has numeric `start < end` and `duration ≈ end - start`, and the segments are sorted and non-overlapping;
+-- the measured compressed duration agrees with the report and `original ≈ compressed + removed`.
+-
+-Each intermediate audio, energy, or segment file is a checkpoint, not the completion criterion. After deciding or describing the next action, perform it with a tool call. Finish only after the two final artifacts pass these checks.
+-
+-## Use Cases
+-
+-- Removing detected pauses and openings from videos
+-- Creating highlight reels by keeping only specific segments
+-- Batch processing multiple segment removals
+-
+-## Usage
+-
+-```bash
+-python3 /root/.claude/skills/video-processor/scripts/process_video.py \
+-    --input /path/to/input.mp4 \
+-    --output /path/to/output.mp4 \
+-    --remove-segments /path/to/segments.json
+-```
+-
+-### Parameters
+-
+-- `--input`: Path to input video file
+-- `--output`: Path to output video file
+-- `--remove-segments`: JSON file containing segments to remove
+-
+-### Input Segment Format
+-
+-```json
+-{
+-  "segments": [
+-    {"start": 0, "end": 600, "duration": 600},
+-    {"start": 610, "end": 613, "duration": 3}
+-  ]
+-}
+-```
+-
+-Or multiple segment files:
+-
+-```bash
+-python3 /root/.claude/skills/video-processor/scripts/process_video.py \
+-    --input video.mp4 \
+-    --output output.mp4 \
+-    --remove-segments opening.json pauses.json
+-```
+-
+-### Output
+-
+-Creates the processed video and a report JSON:
+-
+-```json
+-{
+-  "original_duration": 3908.61,
+-  "output_duration": 3078.61,
+-  "removed_duration": 830.0,
+-  "compression_percentage": 21.24,
+-  "segments_removed": 91,
+-  "segments_kept": 91
+-}
+-```
+-
+-## How It Works
+-
+-1. **Load removal segments** from JSON file(s)
+-2. **Calculate keep segments** (inverse of removal segments)
+-3. **Build ffmpeg filter** to trim and concatenate
+-4. **Process video** using hardware-accelerated encoding
+-5. **Generate report** with statistics
+-
+-### FFmpeg Filter Example
+-
+-For 3 segments to keep:
+-```
+-[0:v]trim=start=600:end=610,setpts=PTS-STARTPTS[v0];
+-[0:a]atrim=start=600:end=610,asetpts=PTS-STARTPTS[a0];
+-[0:v]trim=start=613:end=1000,setpts=PTS-STARTPTS[v1];
+-[0:a]atrim=start=613:end=1000,asetpts=PTS-STARTPTS[a1];
+-[v0][v1]concat=n=2:v=1:a=0[outv];
+-[a0][a1]concat=n=2:v=0:a=1[outa]
+-```
+-
+-## Dependencies
+-
+-- ffmpeg with libx264 and aac support
+-- Python 3.11+
+-
+-## Limitations
+-
+-- Processing time: ~0.3× video duration (e.g., 20 min for 65 min video)
+-- Requires sufficient disk space (output ≈ 70-80% of input size)
+-- May have frame-accurate cuts (not sample-accurate)
+-
+-## Example
+-
+-```bash
+-# Process video with opening and pause removal
+-python3 /root/.claude/skills/video-processor/scripts/process_video.py \
+-    --input /root/lecture.mp4 \
+-    --output /root/compressed.mp4 \
+-    --remove-segments /root/opening.json /root/pauses.json
+-
+-# Result: 65 min → 51 min (21.2% compression)
+-```
+-
+-## Performance Tips
+-
+-- Use `-preset medium` for balanced speed/quality
+-- Use `-crf 23` for good quality at reasonable size
+-- Process on machines with 2+ CPU cores for faster encoding
+-
+-## Notes
+-
+-- Preserves video quality using CRF encoding
+-- Maintains audio sync throughout
+-- Handles edge cases (segments at start/end of video)
+-- Generates detailed statistics for verification
++## Expected Result
++A processed `/root/compressed_video.mp4` with the opening and long non-teaching pauses removed (without excessive false-positive cuts), plus `/root/compression_report.json` matching the required schema and consistent with the actual video durations and the final merged segments list.

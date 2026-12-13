@@ -1,0 +1,274 @@
+--- a/maven-build-lifecycle/SKILL.md
++++ b/maven-build-lifecycle/SKILL.md
+@@ -1,70 +1,142 @@
+ ---
+ name: maven-build-lifecycle
+-description: Use when reproducing and repairing Maven CI build failures, especially legacy multi-module builds and Maven Invoker integration tests.
++description: Use when reproducing and repairing Maven CI build failures (and when the task contract requires failed_reasons.txt + patch_*.diff artifacts).
+ ---
+ 
+ # Maven Build Lifecycle — CI Repair Workflow
+ 
+-## Toolchain selection (Maven + JDK)
+-
+-1. Prefer the Maven Wrapper (`./mvnw`) if present; it pins a Maven version closer to what CI used.
+-2. Otherwise use system Maven (`mvn`).
+-3. Record the toolchain in your diagnosis notes:
+-   - `./mvnw -v` (or `bash ./mvnw -v` if not executable) / `mvn -v`
+-   - `java -version`
+-
+-If you see errors like **"invalid target release"**, **"unsupported major.minor version"**, or bytecode/version mismatches, align the Java version with what the project/CI expects (check the CI config and `maven-compiler-plugin` configuration).
+-
+-## Reproduce the failure the same way CI does
+-
+-- Start from the repository root path provided by the task (commonly `/home/USER/build/failed/<repo>/<id>`).
++## SkillHone artifact contract (do this in every run)
++
++This task family is evaluated on **build success** and on two explicit artifacts. Create them as files (not just as prose in chat).
++
++### Required files
++
++1. **Diagnosis note** (absolute path): `/home/USER/build/failed/failed_reasons.txt`
++2. **One or more patch files** (absolute path, in repo root): `/home/USER/build/failed/<repo>/<id>/patch_1.diff` (and `patch_2.diff`, …)
++
++> Replace `<repo>` and `<id>` with the values from the task prompt. If you are already `cd`’d into the repo root, writing `patch_1.diff` in the current directory satisfies the required path.
++
++### Quick templates (copy/paste)
++
++Create the diagnosis note **early**, and update it as you learn more:
++
++```bash
++mkdir -p /home/USER/build/failed
++cat > /home/USER/build/failed/failed_reasons.txt <<'EOF'
++Toolchain
++- java: <paste `java -version`>
++- maven: <paste `./mvnw -v` or `mvn -v`>
++
++Reproduction
++- repo: /home/USER/build/failed/<repo>/<id>
++- command: <exact mvn command that fails>
++- first failing module/IT project: <module path or src/it/* path>
++
++First real error
++- <first compiler/test error line(s)>
++
++Root cause hypothesis
++- <why it fails>
++
++Planned fix
++- <what file(s) / pom changes you will make>
++EOF
++```
++
++Generate a non-empty patch file from your changes:
++
++```bash
++# From the repo root (pom.xml present)
++git diff --no-color > patch_1.diff
++test -s patch_1.diff
++```
++
++To match the task’s “apply the diff” step, ensure the patch applies cleanly:
++
++```bash
++# Best done on a clean working tree
++git apply --check patch_1.diff
++
++git apply patch_1.diff
++```
++
++If `git apply` fails because you already edited files, either:
++- revert to a clean tree (e.g., `git checkout -- .` or `git reset --hard`) and apply the patch, **or**
++- keep the edits, but still provide a correct `patch_*.diff` that represents the final change.
++
++## 1) Locate the repo root (don’t guess)
++
++- The task prompt typically gives an exact path like `/home/USER/build/failed/<repo>/<id>`.
++- `cd` to that directory and confirm it’s the Maven root:
++  - `test -f pom.xml` should succeed.
++
++If you are unsure where the root POM is, search for it, but avoid picking an unrelated nested `pom.xml` by accident (multi-module repos have many). Prefer the *top-level* one.
++
++## 2) Toolchain selection (Maven + JDK)
++
++### Maven
++
++1. Prefer the Maven Wrapper (`./mvnw`) **if present and usable**; it often matches the project’s expected Maven version.
++2. Fall back to system Maven (`mvn`) if the wrapper is missing **or fails to run** (e.g., wrapper download/network restrictions, missing wrapper JAR, permission issues).
++
++Minimal robust snippet:
++
++```bash
++MVN=mvn
++if [ -f ./mvnw ]; then
++  MVN="./mvnw"
++  [ -x ./mvnw ] || MVN="bash ./mvnw"
++fi
++
++# Validate the chosen Maven command; if wrapper fails, fall back.
++$MVN -v || { MVN=mvn; mvn -v; }
++```
++
++### JDK
++
++Record in your note:
++- `java -version`
++- the project’s expected release level (from `pom.xml` and/or CI config)
++
++If you see errors like **"invalid target release"**, **"unsupported class file major version"**, or bytecode/version mismatches:
++
++- Check `pom.xml` for `maven-compiler-plugin` configuration and properties such as:
++  - `maven.compiler.release`, `maven.compiler.source`, `maven.compiler.target`
++- Check CI configuration (e.g., `.travis.yml`, GitHub Actions) for the JDK version.
++- Prefer switching to the expected JDK (e.g., via `JAVA_HOME` / `PATH`) rather than “papering over” the mismatch.
++- If the project uses Maven Toolchains (`maven-toolchains-plugin`), follow that approach instead of ad-hoc environment changes.
++
++## 3) Reproduce the failure the same way CI does
++
++### Use the CI command first
++
+ - Mirror CI goals/profiles first; then narrow down once you know the first failing module.
+-
+-Suggested baseline reproduction command (use wrapper if present, include stack traces):
+-
+-```bash
+-FAILED_ROOT=/home/USER/build/failed
+-
+-# Prefer: cd to the exact repo path given by the task, e.g.:
+-#   cd /home/USER/build/failed/<repo>/<id>
+-# If you're already in the repo root (pom.xml present), keep using it.
+-if [ -f pom.xml ]; then
+-  REPO="$(pwd)"
+-else
+-  # Auto-detect a two-level repo directory containing a top-level pom.xml.
+-  REPO_POM="$(find "$FAILED_ROOT" -mindepth 2 -maxdepth 2 -type f -name pom.xml -print -quit)"
+-  if [ -z "$REPO_POM" ]; then
+-    echo "Could not auto-detect repo under $FAILED_ROOT; cd to the repo path from the task." >&2
+-    exit 1
+-  fi
+-  REPO="${REPO_POM%/pom.xml}"
+-  cd "$REPO"
+-fi
+-
+-# Prefer Maven Wrapper if present; fall back to system mvn.
+-# Use `bash ./mvnw` if the wrapper script is not executable.
+-if [ -f "./mvnw" ]; then
+-  MVN="./mvnw"
+-  [ -x "./mvnw" ] || MVN="bash ./mvnw"
+-else
+-  MVN="mvn"
+-fi
+-
+-$MVN -v
++- Find the exact Maven goals and profiles from CI config/logs (common examples: `test`, `verify`, `-P...`, `-D...`).
++- Always include stack traces for diagnosis:
++  - `-e -DtrimStackTrace=false`
++
++If the CI command is unknown, start with a reasonable baseline and iterate:
++
++```bash
++# Prefer wrapper if available (see toolchain section)
++$MVN -e -DtrimStackTrace=false clean test
++
++# Near the end, consider a stricter check if CI runs it:
+ $MVN -e -DtrimStackTrace=false clean verify
+ ```
+ 
+-Once you have the first failing module, rerun more narrowly to iterate faster:
++### Narrow down for faster iteration
++
++Once you know the first failing module, rerun narrowly:
+ 
+ ```bash
+ # From the repo root, target a single module by artifactId and build its deps.
+ $MVN -e -DtrimStackTrace=false -pl :<artifactId> -am test
+-
+-# If the failure is in a nested Invoker integration test project (src/it/*),
+-# you may need to cd into that IT directory and run Maven there.
+-```
+-
+-## Maven Invoker failures: debug the nested project, not just the reactor
++```
++
++Tip: `-DskipTests` skips running tests but still compiles them; `-Dmaven.test.skip=true` skips compiling tests too. Use these only for *triage*—final verification should match CI/task expectations.
++
++## 4) Maven Invoker failures: debug the nested project, not just the reactor
+ 
+ `maven-invoker-plugin` can launch independent Maven builds from integration test projects such as `src/it/*/pom.xml`. Those nested builds have their own dependency mediation and can fail even when the parent module's normal unit tests pass.
+ 
+@@ -86,7 +158,7 @@
+ 
+ Do not assume versions declared in the parent reactor automatically govern an Invoker integration-test POM. Some IT POMs are copied or maintained separately and can become stale.
+ 
+-## Dependency-drift signals in nested builds
++## 5) Dependency-drift signals in nested builds
+ 
+ Common symptoms that point to nested-build dependency/version drift:
+ 
+@@ -96,39 +168,36 @@
+ 
+ Prefer aligning versions/configuration in the nested POM (or via a BOM/import that the nested POM actually inherits) rather than rewriting valid source code to avoid an API.
+ 
+-## Build-repair artifact contract (SkillHone tasks)
+-
+-This task family requires both a diagnosis artifact and one or more patch artifacts.
+-
+-Before finishing:
+-
+-1. Write `/home/USER/build/failed/failed_reasons.txt` with:
+-   - the toolchain used (JDK + Maven/wrapper),
+-   - the exact failing command and module or nested IT project path,
+-   - the first real error, and
+-   - the root cause you believe fixes it.
+-2. Create at least one non-empty standard unified diff (path must match the task’s contract):
+-   - `/home/USER/build/failed/<repo>/<id>/patch_1.diff` (and `patch_2.diff`, … if needed).
+-3. Apply your patch file(s) to the repository (e.g., with `git apply`) and verify the intended project files changed.
+-
+-## Minimal diagnostic sequence
+-
+-```bash
+-# Assuming you've already `cd`'d into the repo root:
+-MVN="./mvnw"
+-if [ -f "./mvnw" ]; then
+-  [ -x "./mvnw" ] || MVN="bash ./mvnw"
+-else
+-  MVN="mvn"
++## 6) Minimal diagnostic sequence (end-to-end)
++
++```bash
++# 0) Create/update the diagnosis note first
++#    (see the template in the artifact contract section)
++
++# 1) cd to the repo path from the task prompt
++cd /home/USER/build/failed/<repo>/<id>
++
++# 2) Select toolchain
++MVN=mvn
++if [ -f ./mvnw ]; then
++  MVN="./mvnw"
++  [ -x ./mvnw ] || MVN="bash ./mvnw"
+ fi
+-
+-$MVN -v
+-$MVN -e -DtrimStackTrace=false clean verify
+-
+-# If Invoker is involved, inspect common log locations:
+-find . \( -path "*/target/it/*/build.log" -o -path "*/target/invoker-reports/*" \) -print
++$MVN -v || { MVN=mvn; mvn -v; }
++java -version
++
++# 3) Reproduce
++$MVN -e -DtrimStackTrace=false clean test
++
++# 4) After implementing a fix, write a patch file and (re-)apply it if needed
++git diff --no-color > patch_1.diff
++test -s patch_1.diff
++
++# 5) Verify again (match CI/task expectations)
++$MVN -e -DtrimStackTrace=false clean test
+ ```
+ 
+ ## General Maven lifecycle reminders
+ 
+ - In multi-module projects, use the reactor summary to identify the first genuinely failing module, then inspect that module's own integration steps.
++- Prefer minimal, targeted changes. Fix the root cause (dependency/config/toolchain drift) rather than masking errors by skipping build phases.
