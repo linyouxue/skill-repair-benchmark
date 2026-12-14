@@ -4,8 +4,8 @@
 
 | 课堂 | 题号 | 约 10 分钟的原课时间 | 约 20 分钟的原课时间 |
 |---|---|---|---|
-| 东京大学 [政治思想史与现代社会](https://ch.u-tokyo.ac.jp/content/?id=R8WuV84xb4Rr) | 01 | 21:00–31:00 | 00:10–20:10 |
-| 东京大学 [现代日本的保守主义](https://ch.u-tokyo.ac.jp/content/?id=ivCS2qddRR89) | 02 | 00:40–10:40 | 11:20–31:20 |
+| 东京大学 [政治思想史与现代社会](https://ch.u-tokyo.ac.jp/content/?id=R8WuV84xb4Rr) | 01 | 21:00–31:00（train） | 00:10–20:10 |
+| 东京大学 [现代日本的保守主义](https://ch.u-tokyo.ac.jp/content/?id=ivCS2qddRR89) | 02 | 00:40–10:40（train） | 11:20–31:20 |
 | 东京大学 [3·11 以后的民主主义论](https://ch.u-tokyo.ac.jp/content/?id=i8A5r4ORzOFh) | 03 | 39:20–49:20（train） | 50:00–70:00 |
 | MIT [利用矩阵消元](https://ocw.mit.edu/courses/18-06-linear-algebra-spring-2010/resources/lecture-2-elimination-with-matrices/) | 01 | 35:00–45:00 | 14:10–34:10 |
 | MIT [转置、置换和向量空间](https://ocw.mit.edu/courses/18-06-linear-algebra-spring-2010/resources/lecture-5-transposes-permutations-spaces-r-n/) | 02 | 00:40–10:40 | 11:35–31:35 |
@@ -15,7 +15,7 @@
 
 输入规格统一为 640 × 360、20 fps、24 kHz 单声道。使用 [Silero VAD](https://github.com/snakers4/silero-vad) 6.3 初筛超过 2 秒的停顿，结合课堂转写或字幕、声音和多帧画面判断。保留学生答话、书写、教学指示及演示。每个应删的连续区间计一个 GT。
 
-初版标注经复听后取消 6 段、缩短 5 段，最终为 147 段。尚未经过独立双人标注。[判定记录](decisions/)使用原课毫秒，[评分参考](../verifier/expected_output.json)使用片段内秒数。[原 12 题参考成片验证](reference_validation.json)沿用划分前的题号，其中 group_00/case_03 现为训练题。
+初版标注经复听后取消 6 段、缩短 5 段，最终为 147 段。尚未经过独立双人标注。[判定记录](decisions/)使用原课毫秒，[评分参考](../verifier/expected_output.json)使用片段内秒数。[原 12 题参考成片验证](reference_validation.json)沿用原题号。group_00 三题均用于训练，只有 case_03 的第 3 次运行用于诊断。
 
 ## 署名与许可
 
