@@ -162,6 +162,71 @@ val email = getUserEmail(1).getOrElse("no-email@example.com")
 val emailOrThrow = getUserEmail(1).get  // Throws if None
 ```
 
+## Translating Generators and Dispatch Faithfully
+
+When translating existing Python code (not writing greenfield Scala), the **return shape and error semantics must match** what callers/verifiers observe. Choose the Scala collection type from the Python source, not from "maximum laziness":
+
+| Python source                          | Scala target                        |
+|----------------------------------------|-------------------------------------|
+| `return [...]` / returns a `list`      | `Seq[A]` or `List[A]` (materialized)|
+| `yield` + lazy consumption by callers  | `Iterator[A]`                       |
+| `yield` + memoized/repeat traversal    | `LazyList[A]`                       |
+
+**Rule of thumb**: If the Python function name/body suggests "give me all tokens" (e.g. `tokenize_batch` that returns a list comprehension or `[tokenize(v) for v in values]`), return `Seq[Token]` — NOT `Iterator[Token]`. Verifiers often call `.length`, index, or traverse twice; an `Iterator` would be consumed and fail.
+
+```scala
+// Python: def tokenize_batch(self, values): return [self.tokenize(v) for v in values]
+def tokenizeBatch(values: Iterable[A]): Seq[Token] =
+  values.iterator.map(tokenize).toSeq
+
+// Only when Python uses `yield` and callers consume lazily:
+def tokenizeStream(values: Iterable[A]): Iterator[Token] =
+  values.iterator.map(tokenize)
+```
+
+### Faithful isinstance-chain translation
+
+Translate Python `isinstance` chains to a `match` on `Any` with **type patterns in the exact original order** (most specific first). Preserve the fallback/exception branch — do not swap a raise for an `Option`/`Either`.
+
+```scala
+// Python:
+//   if isinstance(v, str):   ...
+//   elif isinstance(v, (int, float)): ...
+//   elif isinstance(v, datetime): ...
+//   else: raise ValueError(f"Unsupported: {v}")
+def tokenize(value: Any): Token = value match {
+  case s: String                    => Token(s, TokenType.STRING)
+  case n @ (_: Int | _: Long | _: Double | _: Float) =>
+                                       Token(n.toString, TokenType.NUMERIC)
+  case d: java.time.LocalDateTime   => Token(d.toString, TokenType.TEMPORAL)
+  case other =>
+    throw new IllegalArgumentException(s"Unsupported: $other")
+}
+```
+
+### Preserve exception types
+
+| Python raises       | Scala throws                     |
+|---------------------|----------------------------------|
+| `ValueError(msg)`   | `throw new IllegalArgumentException(msg)` |
+| `TypeError(msg)`    | `throw new IllegalArgumentException(msg)` |
+| `KeyError(k)`       | `throw new NoSuchElementException(k.toString)` |
+
+Mirror the message string. Do **not** silently convert to `Option.empty`/`Left(...)`/`Failure(...)` — the verifier likely does `intercept[IllegalArgumentException]`.
+
+### `**kwargs` → varargs with `copy`
+
+```scala
+final case class Token(value: String, tokenType: TokenType,
+                       metadata: Map[String, Any] = Map.empty) {
+  // Python: def with_metadata(self, **kwargs): ...
+  def withMetadata(entries: (String, Any)*): Token =
+    copy(metadata = metadata ++ entries)
+}
+```
+
+Alternative: accept `Map[String, Any]` directly. Do not restructure into a typed config case class unless Python did.
+
 ## Generators → Iterators/LazyList
 
 ```python

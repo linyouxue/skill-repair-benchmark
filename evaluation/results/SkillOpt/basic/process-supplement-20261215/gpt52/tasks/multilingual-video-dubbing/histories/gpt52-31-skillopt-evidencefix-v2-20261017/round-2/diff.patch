@@ -1,0 +1,395 @@
+--- before/ffmpeg-audio-processing/SKILL.md
++++ candidate/ffmpeg-audio-processing/SKILL.md
+@@ -32,19 +32,34 @@
+ ffmpeg -i video.mp4 -map 0:a:1 -c:a copy audio2.aac
+ ```
+ 
+-## Normalize Audio
+-
+-```bash
+-# Normalize loudness (ITU-R BS.1770-4)
+-ffmpeg -i input.mp4 -af "loudnorm=I=-23:TP=-1.5:LRA=11" output.mp4
+-
+-# Simple normalization
+-ffmpeg -i input.mp4 -af "volume=2.0" output.mp4
+-
+-# Peak normalization
+-ffmpeg -i input.mp4 -af "volumedetect" -f null -
+-# Then use the detected peak to normalize
+-ffmpeg -i input.mp4 -af "volume=0.5" output.mp4
++## Normalize Audio (Speech / Dubbing)
++
++For dubbing, prefer **EBU R128 / ITU-R BS.1770-4 loudness normalization** with **true-peak headroom** and *avoid “volume=2.0” style boosting* (often clips and harms naturalness).
++
++```bash
++# Loudness normalize (quick single-pass, good for iteration)
++# TP=-2 dB is a common safer choice before AAC encoding.
++ffmpeg -i input.wav -af "loudnorm=I=-23:TP=-2:LRA=11" -ar 48000 -ac 1 output_norm.wav
++
++# Best practice: two-pass loudnorm (carry measured values into pass 2)
++# Pass 1: measure (copy the JSON fields)
++ffmpeg -i input.wav -af "loudnorm=I=-23:TP=-2:LRA=11:print_format=json" -f null -
++
++# Pass 2: apply using measured_* and offset from pass 1 JSON
++ffmpeg -y -i input.wav -af "loudnorm=I=-23:TP=-2:LRA=11:measured_I=...:measured_TP=...:measured_LRA=...:measured_thresh=...:offset=...:linear=true" \
++  -ar 48000 -ac 1 output_norm.wav
++
++# If you only need a small trim, use dB (less risk than big multipliers)
++ffmpeg -i input.wav -af "volume=+2dB" output_trim.wav
++```
++
++**Clipping/headroom guidance (important for MOS):**
++- Keep peaks below 0 dBFS at all times; leave **~1–2 dBTP** headroom for AAC/MP4.
++- Prefer `loudnorm` (with TP headroom) over stacking multiple `volume` filters.
++- If you must hard-stop peaks, use a gentle limiter as a last resort:
++
++```bash
++ffmpeg -i input.wav -af "alimiter=limit=0.98" limited.wav
+ ```
+ 
+ ## Volume Adjustment
+@@ -76,22 +91,34 @@
+ ffmpeg -i mono.mp3 -ac 2 stereo.mp3
+ ```
+ 
+-## Mix Audio Tracks
+-
+-```bash
+-# Replace audio track
+-ffmpeg -i video.mp4 -i audio.mp3 -c:v copy -map 0:v:0 -map 1:a:0 output.mp4
+-
+-# Mix two audio tracks
+-ffmpeg -i video.mp4 -i audio2.mp3 \
+-  -filter_complex "[0:a][1:a]amix=inputs=2:duration=first" \
+-  -c:v copy output.mp4
+-
+-# Mix with volume control
+-ffmpeg -i video.mp4 -i bgm.mp3 \
+-  -filter_complex "[0:a]volume=1.0[voice];[1:a]volume=0.3[music];[voice][music]amix=inputs=2:duration=first" \
+-  -c:v copy output.mp4
+-```
++## Mix / Replace Audio Tracks (robust mux for dubbing)
++
++Prefer feeding FFmpeg a **mastered 48kHz mono WAV** and encode AAC once at the end.
++
++```bash
++# Replace audio track (preserve video stream, encode compliant AAC audio)
++ffmpeg -y -i video.mp4 -i mastered_48k_mono.wav \
++  -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 1 \
++  -movflags +faststart -shortest output.mp4
++
++# Mix original audio + dubbed audio (duck original lightly; keep speech dominant)
++ffmpeg -y -i video.mp4 -i dubbed.wav \
++  -filter_complex "[0:a]volume=0.25[orig];[1:a]volume=1.0[dub];[orig][dub]amix=inputs=2:duration=first:normalize=0[m]" \
++  -map 0:v:0 -map "[m]" -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 1 \
++  -movflags +faststart -shortest output.mp4
++
++# Replace audio but guarantee exact program length (avoid drift)
++# Use known duration (seconds) and trim the audio to match.
++ffmpeg -y -i video.mp4 -i mastered.wav \
++  -filter_complex "[1:a]aresample=48000:resampler=soxr:precision=28,pan=mono|c0=c0,atrim=0:12.052[a]" \
++  -map 0:v:0 -map "[a]" -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 1 \
++  -movflags +faststart output.mp4
++```
++
++Notes:
++- Use `-shortest` when the audio should never extend past video.
++- Avoid repeated AAC encode/decode during iteration; keep a WAV master until final mux.
++
+ 
+ ## Audio Delay
+ 
+@@ -106,6 +133,60 @@
+ 
+ ## Sample Rate Conversion
+ 
++
++
++## Speech / TTS Dubbing Mastering (MOS-preserving recipes)
++
++### Target delivery (typical dubbing)
++- **48 kHz**, **mono**, keep intermediates **WAV/FLAC** (avoid repeated AAC/MP3 re-encodes).
++
++### High-quality 48 kHz mono conversion (transparent)
++Use `soxr` for best resampling quality and do a safe mono downmix.
++
++```bash
++# Transparent resample + mono downmix
++ffmpeg -y -i in.wav \
++  -af "pan=mono|c0=0.5*c0+0.5*c1,aresample=48000:resampler=soxr:precision=28" \
++  -ar 48000 -ac 1 out_48k_mono.wav
++```
++
++### Gentle cleanup chain (artifact-safe)
++Keep processing minimal; heavy denoise/compression often reduces naturalness.
++
++```bash
++# Typical light cleanup: rumble cut + optional lowpass + micro-fades to avoid clicks
++ffmpeg -y -i in.wav \
++  -af "highpass=f=80,lowpass=f=16000,afade=t=in:st=0:d=0.01,afade=t=out:st=0:d=0.01" \
++  cleaned.wav
++```
++
++### Duration fitting for speech (conservative)
++- Prefer **silence padding** over aggressive time-stretch.
++- If stretching is required, keep within about **0.95–1.08** when possible (avoid robotic artifacts).
++
++```bash
++# Small tempo change (3% faster)
++ffmpeg -y -i in.wav -af "atempo=1.03" faster.wav
++
++# If TTS is shorter than the window: pad with silence to target duration (seconds)
++ffmpeg -y -i in.wav -af "apad=pad_dur=1.60" -t 1.60 padded.wav
++
++# If TTS is slightly longer: trim to window end (avoid cutting phonemes; trim trailing silence if possible)
++ffmpeg -y -i in.wav -af "atrim=0:1.60" trimmed.wav
++```
++
++### Sample-accurate placement / alignment (adelay + apad + atrim)
++Place a segment at an exact start time (ms), then limit total length.
++
++```bash
++# Place segment starting at 500ms, then pad to ensure mix works, then trim final length
++ffmpeg -y -i seg.wav \
++  -af "adelay=500|500,apad" placed.wav
++
++# When building a full-length track, trim to the exact program duration
++ffmpeg -y -i placed.wav -af "atrim=0:12.052" full_len.wav
++```
++
+ ```bash
+ # Resample to 48kHz
+ ffmpeg -i input.mp4 -af "aresample=48000" output.mp4
+@@ -131,6 +212,26 @@
+ ```
+ 
+ ## Audio Analysis
++
++
++
++## Quality Audit & Troubleshooting (dubbing)
++
++### Loudness / compliance checks
++```bash
++# Integrated loudness + true peak (quick audit)
++ffmpeg -i out.wav -af "ebur128=peak=true" -f null -
++
++# Stats for clipping / DC offset / silence
++ffmpeg -i out.wav -af "astats=metadata=1:reset=1" -f null -
++```
++
++### Common failures and fixes
++- **"Clipping" / harsh distortion**: remove extra `volume` boosts; re-run two-pass `loudnorm` with TP headroom (e.g., TP=-2). Consider gentle `alimiter` only if needed.
++- **Robotic/metallic sound (low MOS/UTMOS)**: reduce DSP (especially heavy denoise/EQ), avoid big `atempo` changes, keep resampling high quality (`soxr`), and avoid multiple lossy re-encodes.
++- **Clicks at segment boundaries**: add **micro-fades** (5–20 ms) after trimming/padding; ensure cuts occur on zero crossings when possible.
++- **Sync drift**: prefer `adelay` for start alignment and `atrim` to exact end; avoid forcing large time-stretch to hit end time.
++- **"Non-monotonous DTS" / mux warnings**: keep `-c:v copy`, ensure audio is CFR-aligned via `-shortest` and/or explicit `atrim`, and avoid mixing multiple sources without `apad`.
+ 
+ ```bash
+ # Detect volume levels
+--- before/ffmpeg-format-conversion/SKILL.md
++++ candidate/ffmpeg-format-conversion/SKILL.md
+@@ -59,6 +59,26 @@
+ ffmpeg -i input.wav -c:a flac output.flac
+ ```
+ 
++
++
++### Dubbing Delivery Audio
++
++```bash
++# Professional dubbing delivery target: AAC, 48 kHz, mono
++ffmpeg -i tts.wav \
++  -c:a aac -b:a 192k \
++  -ar 48000 -ac 1 \
++  dubbed_audio.m4a
++```
++
++```bash
++# Normalize and convert in one step (ITU-R BS.1770-4 style loudness target)
++ffmpeg -i tts.wav \
++  -af "loudnorm=I=-23:TP=-2:LRA=11" \
++  -c:a aac -b:a 192k \
++  -ar 48000 -ac 1 \
++  mastered_audio.m4a
++```
+ ## Quality Settings
+ 
+ ```bash
+@@ -98,6 +118,37 @@
+ done
+ ```
+ 
++
++
++## Multilingual Dubbing / Audio Replacement
++
++When delivering dubbed MP4 files, explicitly map streams and force compatible audio settings. This avoids silent outputs, wrong stream selection, or incompatible sample rates.
++
++```bash
++# Replace original audio while preserving the original video stream
++# -map avoids accidental stream selection from the wrong input.
++ffmpeg -y \
++  -i input.mp4 \
++  -i dubbed.wav \
++  -map 0:v:0 -map 1:a:0 \
++  -c:v copy \
++  -c:a aac -b:a 192k \
++  -ar 48000 -ac 1 \
++  -shortest \
++  /outputs/dubbed.mp4
++```
++
++```bash
++# Deterministic output path for scripted workflows
++mkdir -p /outputs/tts_segments
++ffmpeg -y -i segment.wav -ar 48000 -ac 1 /outputs/tts_segments/seg_0.wav
++```
++
++Notes:
++- `-c:v copy` preserves the source video without re-encoding.
++- `-ar 48000 -ac 1` enforces 48 kHz mono output for dubbing deliverables.
++- `-shortest` safely trims excess audio if synthesized speech runs longer than the video.
++- Use WAV/FLAC intermediates during editing; encode AAC only at final MP4 mux.
+ ## Common Codecs
+ 
+ ### Video
+@@ -118,3 +169,38 @@
+ - Re-encoding is slower but allows codec/quality changes
+ - CRF 18-23 is good quality range for H.264
+ - Preset affects encoding speed vs file size tradeoff
++
++
++## Validation with ffprobe
++
++Always validate the final dubbed MP4 before delivery.
++
++```bash
++# Inspect codecs, sample rate, channels, and duration
++ffprobe -v error \
++  -show_entries stream=codec_name,codec_type,sample_rate,channels \
++  -show_entries format=duration \
++  -of json /outputs/dubbed.mp4
++```
++
++Expected dubbing delivery properties commonly include:
++- Video stream preserved from source
++- AAC audio codec
++- 48000 Hz sample rate
++- Mono (`channels=1`)
++- Output duration matching source video closely
++
++
++## Troubleshooting Stream Mapping
++
++```bash
++# List streams to confirm stream indexes before muxing
++ffprobe -v error -show_streams input.mp4
++```
++
++Common mistakes:
++- Forgetting `-map` can cause FFmpeg to keep the original audio instead of the dubbed track.
++- Using `-c copy` on incompatible audio codecs can create MP4 files that fail playback.
++- Omitting `-ar 48000 -ac 1` may leave inconsistent sample rates or channel layouts.
++- Applying `-shortest` without checking durations can truncate intended trailing silence.
++- Writing relative output paths in automation can cause missing deliverables; prefer explicit paths such as `/outputs/dubbed.mp4`.
+--- before/text-to-speech/SKILL.md
++++ candidate/text-to-speech/SKILL.md
+@@ -12,11 +12,24 @@
+ 
+ Choose a TTS engine based on deployment constraints and quality needs:
+ 
+-* **Neural offline** (e.g., Kokoro): stable, high quality, no network dependency.
+-* **Cloud TTS** (e.g., Edge-TTS / OpenAI TTS): convenient, higher naturalness but network-dependent.
+-* **Formant TTS** (e.g., espeak-ng): for prototyping only; often less natural.
++* **Modern neural multilingual TTS** (preferred): use high-MOS neural engines with strong target-language support and expressive prosody.
++  * Cloud options: Edge-TTS neural voices, OpenAI TTS, Azure Neural, Google/Polly neural.
++  * Offline/local options: Kokoro or other current neural checkpoints compatible with the runtime.
++* **Fallback rule:** if a preferred engine fails because of Python/package/runtime mismatch, switch to another neural engine that works in the environment rather than falling back to formant synthesis.
++* **Formant TTS** (e.g., espeak-ng): acceptable for debugging/alignment only; avoid for final delivery because MOS/UTMOS is usually poor.
+ 
+-**Key rule:** Always confirm the **native sample rate** of the generated audio before resampling for video delivery.
++Voice selection matters more than post-processing. Prefer voices with:
++* stable pacing and pitch
++* natural pauses around punctuation
++* clear consonants without metallic/vocoder artifacts
++* native support for the target language/script
++
++Runtime compatibility notes:
++* Verify Python and CUDA/CPU compatibility before installing large TTS packages.
++* Some TTS packages fail on newer Python versions; keep a backup engine available.
++* Network-dependent engines should have an offline-safe fallback workflow.
++
++**Key rule:** Always confirm the **native sample rate** of the generated audio before resampling for video delivery. Keep intermediate renders as WAV/FLAC and resample once at the end.
+ 
+ ---
+ 
+@@ -31,6 +44,22 @@
+ Recommended FFmpeg pattern (example):
+ 
+ * Add filters in a single chain, and keep them consistent across segments.
++
++---
++
++
++### Naturalness preservation rules
++
++* Avoid aggressive denoise, hard compression, strong de-essing, clipping, or repeated lossy transcoding; these commonly reduce perceived naturalness and UTMOS.
++* Use short boundary fades conservatively (typically 5–20 ms). Long fades on short segments can sound unnatural.
++* Normalize loudness after timing edits, not before.
++* Prefer transparent resampling for final delivery:
++
++```bash
++ffmpeg -y -i in.wav -af "aresample=48000:resampler=soxr:precision=28" -ar 48000 -ac 1 out.wav
++```
++
++* Before export, listen for metallic artifacts, robotic pacing, clipped consonants, or unstable pauses. If quality is poor, switch voices/models before adding more DSP.
+ 
+ ---
+ 
+@@ -60,3 +89,45 @@
+ * Always apply boundary fades after padding/trimming to avoid clicks.
+ 
+ **Sync guideline:** keep end-to-end drift small (e.g., **<= 0.2s**) unless the task states otherwise.
++
++
++## 5. Multilingual Dubbing Workflow
++
++For subtitle-window dubbing, shape prosody before mastering:
++
++* Split long lines into shorter clauses to create natural breath groups.
++* Use punctuation intentionally; commas and periods help neural models create realistic pauses.
++* If supported, use light SSML only for modest pacing control:
++
++```xml
++<speak>
++  こんにちは。<break time="250ms"/>
++  次の機能を紹介します。
++</speak>
++```
++
++Duration fitting priority:
++1. Pad silence when speech is shorter than the window.
++2. Use gentle tempo adjustment when slightly long/short.
++3. Rewrite overly dense text instead of extreme time-stretching.
++4. Trim only trailing silence, not phonemes.
++
++Keep tempo changes modest when using `atempo`:
++
++```bash
++# Mild 3% speed-up
++ffmpeg -y -i seg.wav -af "atempo=1.03" seg_fit.wav
++```
++
++Avoid extreme tempo changes (for example >10%) because they often create robotic cadence and reduce MOS/UTMOS.
++
++
++## 6. Final Validation Checklist
++
++Before muxing into the final MP4:
++
++* Verify output audio is 48 kHz mono.
++* Run loudness normalization once at the end of the pipeline.
++* Check that segment placement starts match subtitle windows within 10 ms.
++* Confirm end drift remains within task tolerance.
++* Run a perceptual review on at least one exported segment. If speech still sounds synthetic or buzzy, change the voice or engine rather than stacking more filters.

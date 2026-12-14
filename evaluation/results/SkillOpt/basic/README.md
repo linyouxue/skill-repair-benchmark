@@ -8,9 +8,9 @@
 |---|---|---|
 | GPT‑5.2 原题修复 | 31 题；10 通过、21 未通过 | [结果包](../../SkillOpt-GPT52-31-EvidenceFix-20261018/README.md) |
 | Opus 4.7 原题修复 | 29 题；18 通过、11 未通过 | [结果包](../../SkillOpt-Opus47-All29-20261206/README.md)、[逐题前后轨迹](../../SkillOpt-Opus47-All29-20261206/TRAJECTORIES.md) |
-| GPT‑5.2 控制变量 | 22 条修复条件；原生通过 11/22，严格语义完整修复 4/22 | [远程 skillopt 分支最终报告](https://github.com/linyouxue/skill-repair-benchmark/blob/fdedc4277a67d460db5ef4cf4a82e47b91f3058a/evaluation/results/SkillOpt-GPT52-ControlledLocationSingle-R2L5-20261101/summaries/STATUS-20261101-FINAL.md) |
+| GPT‑5.2 控制变量 | 22 条修复条件；原生通过 11/22，严格语义完整修复 4/22 | [统一控制实验目录](../../../../controlled-skill-repair-experiments/result/skillopt-gpt5.2-controlled22/README.md) |
 
-控制实验链接固定到 commit `fdedc4277a67d460db5ef4cf4a82e47b91f3058a`。当前完整原始包在远程 skillopt 分支，不在 main 的统一 controlled result 目录。交接时以该分支报告中的目录、run ID 和 scorecard 定位，勿将“已远程上传”写成“已合入 main”。
+控制实验完整原档已迁移至统一 controlled 目录的 archive/，并增加了逐条件过程索引；源提交和 Git 树 SHA 记录在迁移清单，原始文件与评分保持原样。
 
 ## 22 条条件具体是什么
 
@@ -37,7 +37,11 @@
 
 - 对齐 31/29 任务集、模型、协议与选版规则，维护逐题结果表。
 - 保留 11 个 Opus 候选回退等选择事实，避免把最后候选分数当作最终选定分数。
-- 将控制实验的原生通过与语义修复指标并列；需要同步 main 时单独准备原包迁移，保留来源。
+- 将控制实验的原生通过与语义修复指标并列；在统一目录中按同一次运行核对加载版本、真实评分产物与选版。
 - 如增加消融、超参或成本比较，分别注明执行模型与修复模型，先确认实际产物覆盖，不能用历史单配置代替完整对比。
 
 历史证据原路径保持可访问。本目录负责分类与导航，未重写原始分数、Skill 或轨迹。各包的复现前提见 [执行器指南](../../../../DELIVERY_GUIDE.md) 和 [评测说明](../../../README.md)。
+
+## 基础实验中间过程补档
+
+[2026-12-15 过程补档](process-supplement-20261215/README.md) 关联 GPT‑5.2 31 题、Opus 29 题的同次运行材料，并登记未保存的诊断或交付物。控制实验的全部原档及逐条件过程证据位于上表统一目录。此次未新增模型调用或改写历史成绩。

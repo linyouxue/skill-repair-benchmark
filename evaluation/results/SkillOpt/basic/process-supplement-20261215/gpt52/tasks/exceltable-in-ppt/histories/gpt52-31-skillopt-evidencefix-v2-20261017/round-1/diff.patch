@@ -1,0 +1,119 @@
+--- before/pptx/SKILL.md
++++ candidate/pptx/SKILL.md
+@@ -38,6 +38,62 @@
+ * `ppt/theme/` - Theme and styling information
+ * `ppt/media/` - Images and other media files
+ 
++
++
++### Embedded Excel workbooks (tables/objects) in PPTX
++Many “Excel tables” in PowerPoint are actually **embedded XLSX workbooks** stored in the package and referenced from shapes via relationships.
++
++#### Where embedded workbooks live
++- Embedded workbook binaries are typically in: `ppt/embeddings/` (e.g., `ppt/embeddings/Microsoft_Excel_Worksheet.xlsx`)
++- The slide that shows the object will have a relationship entry in: `ppt/slides/_rels/slide{N}.xml.rels`
++  - Look for relationships pointing to `../embeddings/...` and note the `Id` (rId) and target filename.
++- Do **not** rename embedded files unless you also update the referring `.rels` targets.
++
++#### Safe modification workflow (preserve relationships and integrity)
++1. **Unpack** the PPTX.
++2. **Identify the exact embedded workbook** used by the target slide:
++   - Inspect `ppt/slides/slide{N}.xml` and its `ppt/slides/_rels/slide{N}.xml.rels`.
++   - Confirm the `Target` points into `ppt/embeddings/`.
++3. **Extract the embedded XLSX** (copy it out of the unpack directory) and edit it with an XLSX-aware library/tool (e.g., openpyxl).
++4. **Edit only the required cells**:
++   - If a cell contains a formula, **do not replace it with a hardcoded value**.
++   - If you must update a value that other cells depend on, update the *input cell* and keep dependent formula cells unchanged.
++5. **Preserve cached results / avoid accidental loss of numeric values**:
++   - Some validators/readers extract values from cached results; naïve saves can leave computed values blank if Excel hasn’t recalculated.
++   - Prefer leaving existing formula cells intact and avoiding operations that drop cached values.
++   - After editing, **re-open the workbook** and verify that:
++     - the changed cell(s) are correct
++     - dependent cells still have formulas
++     - unrelated numeric cells remain numeric (not blank/NaN)
++6. **Replace the original embedded binary in-place**:
++   - Overwrite the same file under `ppt/embeddings/` with the updated XLSX bytes.
++   - Keep the same filename and path to preserve relationships.
++7. **Validate and repack** the PPTX:
++   - Run `validate.py` against the unpacked directory.
++   - Pack back into a `.pptx`.
++
++#### Minimal command checklist
++```bash
++python ooxml/scripts/unpack.py input.pptx workdir
++# Inspect relationships to find the embedding
++ls workdir/ppt/embeddings
++sed -n '1,200p' workdir/ppt/slides/_rels/slide1.xml.rels
++# Edit the XLSX (via Python), then overwrite the same file in workdir/ppt/embeddings/
++python ooxml/scripts/validate.py workdir --original input.pptx
++python ooxml/scripts/pack.py workdir results.pptx
++```
++
++#### End-to-end verification checklist (REQUIRED for embedded Excel edits)
++- [ ] Locate embedded workbook in `ppt/embeddings/` and confirm referencing `.rels` entry
++- [ ] Extract workbook and read current table values
++- [ ] Read slide textbox/annotation value that drives the update (from `ppt/slides/slide{N}.xml`)
++- [ ] Update only the target input cell(s); keep all formulas as formulas
++- [ ] Re-open the updated workbook and confirm:
++  - [ ] updated cell value is correct
++  - [ ] inverse/related cells still have formulas and produce sensible values
++  - [ ] unrelated cells remain unchanged and non-empty
++- [ ] Overwrite the original `ppt/embeddings/<same-name>.xlsx` (do not rename)
++- [ ] Validate OOXML and repack; confirm PPTX structure unchanged except the embedded XLSX
+ #### Typography and color extraction
+ **When given an example design to emulate**: Always analyze the presentation's typography and colors first using the methods below:
+ 1. **Read theme file**: Check `ppt/theme/theme1.xml` for colors (`<a:clrScheme>`) and fonts (`<a:fontScheme>`)
+--- before/xlsx/SKILL.md
++++ candidate/xlsx/SKILL.md
+@@ -176,6 +176,17 @@
+ 
+ ### Editing existing Excel files
+ 
++
++
++#### Preserving Existing Embedded Workbooks and Formula Integrity
++When editing existing `.xlsx` files — especially workbooks embedded inside `.pptx`, `.docx`, or other Office containers — preserve the workbook structure exactly unless the user explicitly requests structural changes.
++
++- Modify only the specific target cells that need updates
++- Preserve formulas, cached formula results, named ranges, sheet order, hidden sheets, table ranges, workbook relationships, number formats, and cell data types
++- Avoid recreating worksheets, copying entire sheets into new workbooks, or rebuilding ranges/dataframes unless absolutely necessary
++- Do not overwrite formula cells with hardcoded values
++- Preserve untouched numeric cells exactly so downstream extractors do not return `NaN` or blank values
++- When updating a workbook embedded in another Office document, replace only the embedded workbook payload and leave all unrelated presentation/document parts unchanged
+ ```python
+ # Using openpyxl to preserve formulas and formatting
+ from openpyxl import load_workbook
+@@ -221,6 +232,10 @@
+ - Returns JSON with detailed error locations and counts
+ - Works on both Linux and macOS
+ 
++
++- Refreshes cached formula results so external readers can access computed numeric values
++
++If formulas depend on edited cells, always perform a recalculation pass before saving deliverables. If LibreOffice recalculation is unavailable, set workbook calculation properties such as `fullCalcOnLoad`/full recalculation flags so Excel recalculates on open.
+ ## Formula Verification Checklist
+ 
+ Quick checks to ensure formulas work correctly:
+@@ -272,6 +287,9 @@
+ - For large files: Use `read_only=True` for reading or `write_only=True` for writing
+ - Formulas are preserved but not evaluated - use recalc.py to update values
+ 
++
++- Some spreadsheet readers and downstream extractors rely on cached formula results instead of recalculating formulas automatically. After modifying formula dependencies, ensure cached values are refreshed before delivery.
++- For embedded workbooks, prefer in-place edits with `load_workbook()` over exporting/importing through pandas when formulas, styles, or workbook metadata must remain intact.
+ ### Working with pandas
+ - Specify data types to avoid inference issues: `pd.read_excel('file.xlsx', dtype={'id': str})`
+ - For large files, read specific columns: `pd.read_excel('file.xlsx', usecols=['A', 'C', 'E'])`
+@@ -287,3 +305,12 @@
+ - Add comments to cells with complex formulas or important assumptions
+ - Document data sources for hardcoded values
+ - Include notes for key calculations and model sections
++
++
++## Post-save Validation for Modified Workbooks
++After saving edited spreadsheets or embedded Excel objects:
++- Reopen the saved workbook with `data_only=True` and confirm expected numeric cells are populated (not `None`/`NaN`)
++- Compare untouched cells against the original workbook to ensure values, formulas, and formats were not unintentionally altered
++- Verify formula cells still contain formulas when opened with `data_only=False`
++- Validate that reciprocal/dependent formulas updated correctly after recalculation
++- For Office documents containing embedded spreadsheets, re-extract the embedded workbook from the saved container and verify it remains readable

@@ -1,0 +1,64 @@
+--- original/rl-post-training/SKILL.md
++++ round-1/rl-post-training/SKILL.md
+@@ -44,6 +44,19 @@
+ - Does every completion shape your model can emit survive the decoding path with non-empty output where a human would expect non-empty output? Include degenerate cases (no formatting markers, only a prefix, only a suffix) in the round-trip test.
+ - Print or log a sample of the actual strings handed to the reward function — mismatches between "what the model generated" and "what the reward saw" are often visible at a glance.
+ 
++
++### Reasoning-model tag stripping: three distinct cases
++
++When decoding completions from a reasoning model that uses `<think>...</think>` (or similar) blocks, the stripping logic must handle three semantically different cases explicitly:
++
++1. **Well-formed reasoning block**: both opening and closing tag present → strip the reasoning, keep the text after `</think>`.
++2. **No reasoning block at all**: neither opening nor closing tag present → the model emitted a direct answer. Preserve the text unchanged so the reward function sees it.
++3. **Unterminated reasoning block**: opening tag present but no closing tag → the model ran out of budget mid-reasoning and never produced an answer. Blanking to `""` (or otherwise marking as unscorable) is appropriate here, since there is no answer content to score.
++
++Cases 2 and 3 are easy to conflate under a single `else` branch. If you discover the branch is over-eager (blanking case 2), the correct fix is to **narrow** the branch to case 3 (check for an unterminated opening tag), not to delete the branch entirely. Deleting it causes unterminated reasoning to be passed to the reward function as if it were a real answer.
++
++Before concluding a fix to tag-stripping logic is complete, write an explicit test for all three cases and confirm each produces the intended output.
++
+ ## Fixing, Not Rewriting
+ 
+ A bug in a branched function is a bug in one branch, not a verdict on the whole function. Before editing:
+@@ -53,6 +66,16 @@
+ - If your diff collapses a multi-branch function to a one-liner, you have almost certainly broken a contract a different caller depends on. Re-read the call sites before committing.
+ 
+ The same principle applies to epsilon values, sign conventions, and clipping bounds — if a constant looks wrong, replace it with a correct constant; don't remove the surrounding numerical-stability logic.
++
++
++
++### Over-correction: deleting a branch when narrowing was the fix
++
++A specific failure mode of "fix, don't rewrite": when a conditional branch is firing on inputs it shouldn't, the fix is usually to **tighten the condition**, not delete the branch. Deleting it silently reclassifies every input that used to hit that branch as belonging to the other branch — which is almost never what the contract requires.
++
++Example: if `else: text = ""` is wrongly blanking inputs with no opening tag, the fix is `elif "<open_tag>" in text: text = ""` (narrow to the unterminated case), not removing the `else` altogether (which would let unterminated reasoning flow through as a valid answer).
++
++After any such edit, enumerate every input class the original branch handled and verify each one lands in the correct output class under the new logic.
+ 
+ ## Key Mathematical Invariants
+ 
+--- original/trl/SKILL.md
++++ round-1/trl/SKILL.md
+@@ -60,7 +60,21 @@
+ - Input: `input_ids [B, T]`, tokenizer
+ - Output: `list[str]` of length `B`
+ - Strips padding and decoder artefacts
+-- Handles any reasoning-block conventions the library supports; the exact policy for complete, incomplete, and absent reasoning markers is defined in the implementation
++- Handles reasoning-block conventions with THREE distinct cases that must be distinguished separately (do NOT collapse into a single if/else on `</think>`):
++  1. **Complete reasoning block** — `</think>` is present: return the text AFTER the last `</think>`, stripped. (Reasoning finished; answer follows.)
++  2. **Unterminated reasoning block** — `<think>` is present but `</think>` is NOT: return the empty string `""`. (Model opened reasoning but never finished; there is no valid answer to score.)
++  3. **No reasoning block at all** — neither `<think>` nor `</think>` is present: return the text UNCHANGED. (Plain direct answer; reward function must see it.)
++
++**Critical:** cases (2) and (3) are both "no `</think>`" but have opposite correct behavior. You must branch on `<think>` and `</think>` independently. A single `if "</think>" in text: ... else: text = ""` is wrong (blanks plain answers); removing the empty-string branch entirely is also wrong (lets unterminated reasoning through). Correct sketch:
++
++```python
++if "</think>" in text:
++    text = text.split("</think>", 1)[-1].strip()
++elif "<think>" in text:
++    # opened reasoning but never closed it — no valid answer
++    text = ""
++# else: no reasoning markers at all — leave text unchanged
++```
+ 
+ ### Other Utilities
+ - `pad` / `pad_to_length` — Pad tensors to equal or specific lengths

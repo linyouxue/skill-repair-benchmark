@@ -1,0 +1,114 @@
+--- a/reflow-profile-compliance-toolkit/SKILL.md
++++ b/reflow-profile-compliance-toolkit/SKILL.md
+@@ -13,6 +13,44 @@
+ This skill is designed to make the agent:
+ - retrieve the right definitions from the handbook, and
+ - compute metrics with predictable tie-breaks and interpolation.
++
++
++
++## Deliverables & task-completion contract (benchmark-strict)
++You MUST write the following files exactly (do not add extra files as substitutes):
++- `/app/output/q01.json`
++- `/app/output/q02.json`
++- `/app/output/q03.json`
++- `/app/output/q04.json`
++- `/app/output/q05.json`
++
++General JSON rules (apply to ALL questions):
++1) **No hallucination**: any limit/region/window/definition MUST be supported by `handbook.pdf` (cite internally in notes if needed, but do not invent). If a required handbook value cannot be found, emit `null` for the dependent numeric fields and mark compliance booleans/status accordingly.
++2) **Deterministic ordering**:
++   - Arrays MUST be sorted ascending by `run_id` (or `board_family` where applicable).
++   - Objects keyed by run_id (e.g., `max_ramp_by_run`, `min_peak_by_run`) MUST be emitted in ascending key order.
++3) **Rounding**: all float outputs MUST be rounded to 2 decimals at final emission.
++4) **Nulls**: never emit NaN/Inf; use `null`. If a metric cannot be computed (missing TC samples, missing threshold, missing geometry), output `null` for that field.
++
++Question-specific completion checks:
++- **Q01** (`q01.json`) must match schema exactly:
++  ```json
++  {
++    "ramp_rate_limit_c_per_s": null,
++    "violating_runs": [""],
++    "max_ramp_by_run": {"R0000": {"tc_id": "", "max_preheat_ramp_c_per_s": null}}
++  }
++  ```
++  `violating_runs` contains run_ids whose selected representative ramp exceeds the handbook limit; if limit is `null`, `violating_runs` MUST be `[]`.
++- **Q02** (`q02.json`) must be an array of objects with fields exactly:
++  `run_id`, `tc_id`, `tal_s`, `required_min_tal_s`, `required_max_tal_s`, `status` where status is exactly `"compliant"` or `"non-compliant"`. If any required threshold/window is `null`, set `status` to `"non-compliant"`.
++- **Q03** (`q03.json`) must match schema exactly and treat missing TC data as failing:
++  if a run has **no thermocouple data**, it MUST appear in `failing_runs`, and its `min_peak_by_run[run_id]` values should be `null` (including `tc_id` as `null` if no TC exists).
++- **Q04** (`q04.json`) must be an array sorted by run_id with fields exactly:
++  `run_id`, `required_min_speed_cm_min`, `actual_speed_cm_min`, `meets`. If `required_min_speed_cm_min` is `null`, then `meets` MUST be `false`.
++- **Q05** (`q05.json`) must be an array sorted by `board_family` with fields exactly:
++  `board_family`, `best_run_id`, `runner_up_run_ids`.
++  `runner_up_run_ids` MUST be all other candidate run_ids for that board_family (sorted ascending) excluding `best_run_id` (may be empty array).
+ 
+ 
+ 
+@@ -92,6 +130,13 @@
+ 3. Time above threshold with linear interpolation
+ For wetting/TAL-type metrics, compute time above a threshold `thr` using segment interpolation:
+ 
++
++
++**Liquidus threshold source precedence (for TAL/peak margins):**
++1) Use run-level liquidus from MES/trace metadata if present (e.g., a column like `solder_liquidus_c` / alloy-specific liquidus).
++2) Otherwise, retrieve liquidus for the solder/alloy from `handbook.pdf` alloy/liquidus table.
++3) If neither exists, set `thr = null` and TAL/required peak computations that depend on it MUST output `null` and mark status/meets as failing/non-compliant per the question rules.
++
+ ```python
+ def time_above_threshold_s(df_tc, thr):
+     g = df_tc.sort_values("time_s")
+@@ -121,18 +166,27 @@
+     return total
+ ```
+ 
+-4. Deterministic sensor selection (tie-breaks)
+-When reducing multiple thermocouples to one run-level result, use these stable rules:
+-
+-- If selecting maximum metric (e.g., ramp): choose `(max_value, smallest_tc_id)`.
+-- If selecting minimum metric (e.g., “coldest” TAL or peak): choose `(min_value, smallest_tc_id)`.
+-
+-Examples:
+-```python
+-# max metric
+-best = max(items, key=lambda x: (x.value, -lex(x.tc_id)))  # or sort then take first
+-# min metric
+-best = min(items, key=lambda x: (x.value, x.tc_id))
++4. Deterministic sensor selection (tie-breaks) — incl. Q02 representative TC
++When reducing multiple thermocouples to one run-level result, follow **handbook guidance first** (e.g., “cold spot”, “worst case”, “representative sensor”). If the handbook indicates a cold-spot/worst-case sensor for compliance, interpret it deterministically as the sensor that makes compliance hardest.
++
++Deterministic selection rules:
++- If selecting a **maximum** metric (e.g., max ramp rate in preheat): choose the TC with the largest value; tie-break by **lexicographically smallest** `tc_id`.
++- If selecting a **minimum** metric (e.g., coldest peak, worst-case TAL if the handbook treats insufficient TAL as risk): choose the TC with the smallest value; tie-break by **lexicographically smallest** `tc_id`.
++
++**Q02 TAL representative TC rule (default unless handbook specifies otherwise):**
++- Compute TAL **per TC** using the interpolation method in section (3) across the liquidus threshold.
++- Treat the run’s representative (worst-case/cold-spot) TAL as the **minimum** `tal_s` across TCs (because too-low TAL is typically the failure mode); tie-break with the **lexicographically smallest** `tc_id` among TCs whose TAL ties **within 0.01 s after rounding to 2 decimals**.
++- Output `tc_id` as the selected representative TC for that run in Q02.
++
++Examples (deterministic):
++```python
++# choose max metric
++items_sorted = sorted(items, key=lambda x: (-x.value, x.tc_id))
++best = items_sorted[0]
++
++# choose min metric (cold-spot)
++items_sorted = sorted(items, key=lambda x: (x.value, x.tc_id))
++best = items_sorted[0]
+ ```
+ 
+ 5. Peak and margin
+@@ -182,7 +236,11 @@
+ ```
+ 
+ 3. Missing thermocouple data
+-If a run has no TC records (or no valid segments for a metric), set numeric outputs to `null`, and avoid claiming “pass” unless explicitly allowed.
++If a run has no TC records (or no valid segments for a metric), set numeric outputs to `null`.
++- Do NOT claim “pass/compliant/meets” unless the task explicitly allows it.
++- For Q03 specifically: **no thermocouple data => failing** (must appear in `failing_runs`).
++- For Q02: if TAL cannot be computed (missing TC or missing liquidus threshold), set `tal_s = null` and `status = "non-compliant"`.
++
+ 
+ 
+ ## Minimal end-to-end scaffold

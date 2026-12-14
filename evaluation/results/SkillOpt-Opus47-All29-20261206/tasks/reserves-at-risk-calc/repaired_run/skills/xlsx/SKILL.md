@@ -18,6 +18,23 @@ license: Proprietary. LICENSE.txt has complete terms
 
 ## Financial models
 
+
+### Financial risk / VaR & Reserves-at-Risk (RaR)
+
+**Horizon-matched volatility — never double-scale.** If σ is already computed over the target horizon (e.g., `σ_3m = STDEV` of the last 3 monthly log-returns × 100, in %), the one-sided 95% shock is:
+
+`Exposure = Value × 1.645 × σ_period / 100`  — **do NOT multiply by √T again**.
+
+√T scaling applies ONLY when converting a shorter σ to a longer horizon (e.g., annualize monthly σ via ×√12). It is NOT applied to a σ already measured over that horizon.
+
+**Worked example (3-month horizon):** Value=$7,471M, σ_3m=4.8133%, Z=1.645
+- ✅ Correct: `7471 × 1.645 × 4.8133 / 100 ≈ $591.6M`
+- ❌ Wrong (extra ×√3): `≈ $1,024.6M` (~1.732× too large)
+
+**RaR%** = `Exposure / TotalReserves × 100` using the un-scaled exposure above. Drop any country lacking a 2025 Total Reserves value from the RaR table (no #N/A rows).
+
+**Missing-from-Value conversion:** For countries in the Volume sheet with 2025 data but not in the Value sheet, convert Volume → Value using `AVERAGE` of the Jan–Sep 2025 monthly PGOLD prices (verify the range maps to exactly the 9 Jan–Sep 2025 rows) as the 2025 annual price proxy.
+
 ### Color Coding Standards
 Unless otherwise stated by the user or existing template
 

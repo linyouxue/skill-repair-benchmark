@@ -54,13 +54,50 @@ for job in jobs:
 
 ## Optional And Connected Service
 
-- First decide whether each optional job is independent or belongs to a connected request set. Independent jobs may be skipped on their own; connected request sets should be optimized as a group.
-- For connected request sets, prefer the CP-style grouped disjunction pattern below when search quality matters. Treat it as a search-friendly relaxation: local search may keep partial groups, and postprocessing enforces the final all-or-none business rule.
-- Some domains connect multiple pickup-delivery pairs for one passenger, order, shipment, or care plan. This is a special case: apply all-or-none handling only when the problem says a connected set must be fully served or fully rejected.
-- For CP-style optional connected sets, put the set's pickup nodes in one disjunction with `max_cardinality=len(request_set)` and a very large group penalty, such as `len(request_set) * request_penalty`. This makes pickup service drive the served-job objective for the connected set.
-- Add each corresponding dropoff node as optional with zero penalty. The pickup-delivery constraints still tie feasible served pairs together, while zero-penalty dropoff optionality avoids forcing orphan dropoffs when a pickup or connected set is skipped.
-- Use this grouped-disjunction-plus-postprocessing pattern instead of hard equality constraints across the connected set when local search quality matters. Hard all-or-none constraints can make insertion and local search much harder on large optional pickup-delivery instances.
-- This grouped-disjunction pattern may allow partial connected sets during search. If the domain treats partial connected sets as unserved, do not count partial sets as served; remove their service nodes and rebuild the route order, or reject the candidate if rebuilding breaks feasibility.
+Use a **two-phase solve-then-repair-then-reinsert** recipe. Do not use in-model hard group-atomicity (ActiveVar equality across every trip in a group) on large instances — empirically it collapses served counts drastically (observed 27/466 on a 515-trip paratransit instance) because it destroys local-search mobility. Do not use a single-pass "drop partial groups" postprocessor either — it leaves freed capacity unused and typically costs 30+ served trips.
+
+### Phase 1 — Solve with independent per-pair disjunctions
+
+- Create one disjunction per pickup node (not per group) with `max_cardinality=1`. Penalty per unserved pickup must be **much larger** than any plausible total route travel cost so the objective is dominated by served count. A safe calibration when travel is in minutes and routes are bounded by an 8-hour shift: `penalty = 10_000_000`. Rule of thumb: `penalty >> max_route_cost_per_vehicle * num_vehicles`.
+- Link each pickup and its own dropoff with `routing.ActiveVar(pickup) == routing.ActiveVar(dropoff)` so a dropoff can never be orphaned. Do **not** create zero-penalty dropoff disjunctions — the ActiveVar link already makes the dropoff optional exactly when its pickup is unrouted.
+- Treat connected passenger groups as *independent pairs during the solve*. Group-atomicity is enforced later by the repair loop, not by the solver.
+
+```python
+PENALTY = 10_000_000  # >> max plausible route cost
+
+for job in jobs:
+    p = manager.NodeToIndex(job.pickup_node)
+    d = manager.NodeToIndex(job.dropoff_node)
+    routing.AddPickupAndDelivery(p, d)
+    solver.Add(routing.VehicleVar(p) == routing.VehicleVar(d))
+    solver.Add(time_dimension.CumulVar(p) <= time_dimension.CumulVar(d))
+    solver.Add(routing.ActiveVar(p) == routing.ActiveVar(d))
+    routing.AddDisjunction([p], PENALTY, 1)
+```
+
+### Phase 2 — Iterative repair-and-reinsert loop
+
+After the first solve, groups may be only partially served. Repair iteratively:
+
+1. Identify connected groups with at least one served and at least one unserved trip (partial groups).
+2. If none, stop.
+3. Drop the partially-served trips from their routes (free their capacity and time).
+4. Re-solve (or warm-start from the current assignment) with all currently-unserved trips available for insertion. Keep already-served complete groups locked if the framework supports it, or just let the solver re-optimize the whole model with the dropped trips now unassigned.
+5. Repeat until no partial groups remain or the served count stops improving.
+
+The key insight: dropping partial-group trips frees capacity/time that can absorb *other* trips whose groups then become complete. A single-pass drop is strictly worse than looping to a fixpoint.
+
+### In-model atomicity (small groups only)
+
+For instances with few small groups (e.g., mostly singletons, max group size 2), you may replace Phase 2 with hard atomicity: `solver.Add(routing.ActiveVar(pickup_i) == routing.ActiveVar(pickup_j))` for every pair in a group. This is cleaner but degrades local-search mobility on large instances with many groups or group sizes ≥ 3 — benchmark both before committing.
+
+### Pickup-window derivation
+
+When the problem gives dropoff arrival windows `[EA, LA]` and no explicit max-ride constraint:
+
+- Use a **wide** pickup window: `[shift_start, LA - direct_travel - pickup_service]`.
+- Do **not** artificially tighten to `[EA - 30, EA - direct_travel]` or similar — overly tight pickup windows block feasible insertions and sharply reduce served trips.
+- Rely on the precedence constraint plus the dropoff window to enforce timing. Only tighten the pickup lower bound if the problem explicitly imposes a maximum ride time or earliest-pickup rule.
 
 The complete modeling shape for connected optional pickup-delivery service is:
 
@@ -86,35 +123,33 @@ for job in jobs:
     routing.AddDisjunction([manager.NodeToIndex(job.dropoff_node)], 0)
 ```
 
-## Postprocessing Connected Sets
+## Postprocessing And Iterative Repair
 
-For all-or-none grouped service, perform the following post-processing steps after extracting raw route order:
+After each solve, extract routes and:
 
-1. Identify connected groups whose pickup and dropoff nodes all appear in the extracted routes.
-2. Keep only service stops belonging to complete groups.
-3. Rebuild each remaining route by reconnecting kept stops in their original order between the route's original start and end depot.
-4. Recompute arrival times, service starts, departures, and load along the rebuilt route.
-5. Reject the rebuilt route if a shortcut arc is invalid, a service window is missed, the vehicle cannot return to the depot in time, or final load is nonzero.
+1. Identify connected groups that are **partially served** (some but not all trips routed).
+2. Remove the served trips of each partial group from their routes (delete both pickup and dropoff nodes), freeing capacity and time.
+3. Rebuild each affected route sequence: reconnect remaining stops in order between start and end depot, recompute arrival times, service starts, departures, and load. Reject rebuilt routes that violate arcs, windows, span, or depot return.
+4. Collect the set of currently-unserved trips (originally unserved + just-dropped) and re-solve with those trips available for insertion. Warm-start from the current assignment if your framework supports `ReadAssignmentFromRoutes`; otherwise re-solve from scratch with the current served-complete routes locked via `CloseModelWithParameters` + `routing.SetAllowedVehiclesForIndex` is also acceptable.
+5. Repeat steps 1–4 until no partial groups remain **or** two consecutive iterations give the same served count.
 
 ```python
-def complete_group_job_ids(groups, visited_nodes):
-    complete = set()
+def partial_group_trip_ids(groups, served_trip_ids):
+    partial = set()
     for group in groups:
-        # group jobs expose job_id, pickup_node, and dropoff_node.
-        if all(job.pickup_node in visited_nodes and job.dropoff_node in visited_nodes for job in group):
-            complete.update(str(job.job_id) for job in group)
-    return complete
-
-
-def kept_service_nodes(route, complete_job_ids):
-    return [
-        stop.node
-        for stop in route.stops
-        if stop.kind in {"pickup", "dropoff"} and str(stop.job_id) in complete_job_ids
-    ]
+        served = {t.id for t in group if t.id in served_trip_ids}
+        if served and len(served) < len(group):
+            partial.update(served)
+    return partial
 ```
 
-After filtering, audit the rebuilt sequence from scratch; do not reuse arrival times, loads, shortcut feasibility, depot-return feasibility, or served counts from the unfiltered route.
+Final pass: audit every route from scratch (arcs, windows, capacity, span, depot return), confirm zero partial groups, and only then count served trips.
+
+### Worked example — paratransit, ~500 trips
+
+- 515 trips, 252 passenger groups (group sizes 1–3), hourly shift starts from a vehicle pool, 480-min span cap.
+- Phase 1: independent per-pair disjunctions, `PENALTY=10_000_000`, ActiveVar pickup/dropoff link, wide pickup windows `[shift_start, dropoff_LA - direct - service]`, `PARALLEL_CHEAPEST_INSERTION` + `GUIDED_LOCAL_SEARCH`, 400–600 s.
+- Phase 2: drop partial-group trips (typically 20–40 trips the first iteration), re-solve 120 s; repeat 2–3 times until fixpoint. Expect +30–60 served trips vs. a single-pass drop.
 
 ## Final Checks
 
