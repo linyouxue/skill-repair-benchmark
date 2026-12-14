@@ -1,0 +1,9 @@
+# 结果交付
+
+每种方法提交一份完整冻结的 `skills/`、修复依据、选版说明和训练运行证据。每次保留 rollout ID、轨迹、实际交付与评分。冻结后在所有留出题上使用同一版本。
+
+| 方法 | Skill 和训练证据 | 留出测试 |
+|---|---|---|
+| 原 Skill Baseline | [原始 Skill 和三次训练记录](baseline/README.md) | [逐次记录](../evaluation/results/baseline/) |
+
+[成绩和运行索引](../evaluation/results/README.md)
