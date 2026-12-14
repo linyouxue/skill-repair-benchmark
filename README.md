@@ -131,3 +131,8 @@ BenchFlow 上游及本交付代码遵循仓库中的 Apache-2.0 License。
 JPG 图片、第三方 Skill 及其他来源材料的条款分别见
 [数据来源与许可记录](./jpg-ocr-skill-repair-dataset/SOURCE_PROVENANCE.md)，
 不因位于本仓库而统一改为 Apache-2.0。
+
+## SkillOpt 实验负责人入口
+
+- [基础实验：主实验、控制变量与历史版本](evaluation/results/SkillOpt/basic/README.md)
+- [泛化实验：JPG 与三任务十组测试](evaluation/results/SkillOpt/generalization/README.md)
