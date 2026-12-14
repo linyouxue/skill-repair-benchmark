@@ -18,9 +18,9 @@ controls, model calls or verifier calls were added for publication.
 
 ## Results
 
-[Execution archive by round](FINAL_RESULTS.md#分组与逐轮结果) · [Public run files](https://huggingface.co/datasets/linyouxue07/SkillRepairBench/tree/main/controlled22/skillhone-gpt5.2-xhigh) · [Missing or partial records](archive-gaps.md)
+[Execution archive by round](FINAL_RESULTS.md#分组与逐轮结果) · [GitHub run files and selections](evidence/executions/) · [Missing or partial records](archive-gaps.md)
 
-The original 79 rounds and 21 guard3 reruns are indexed separately. Public copies omit credentials, private reasoning, environment secrets and hidden scoring content. Scores are unchanged.
+The 79 repair rounds and 21 guard3 reruns have separate entries. Each condition has a selection.json. Each run links the loaded Skill, visible actions, available outputs and official scores. The final result remains 10/22. Dialogue and financial report RI-001 passed on the second execution of the unchanged original bundle. Public copies omit credentials, private reasoning, environment secrets and hidden scoring content. Full workspaces remain on the experiment machines.
 
 | Condition | Inputs | Full-score stops | Valid rounds |
 |---|---:|---:|---:|

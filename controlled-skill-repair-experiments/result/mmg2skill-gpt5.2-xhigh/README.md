@@ -2,9 +2,9 @@
 
 [实验结果](FINAL_RESULTS.md) · [逐轮修复索引](evidence/repairs/rounds.csv) · [日志说明](evidence/repairs/FORMAT.md)
 
-[公开执行归档](https://huggingface.co/datasets/linyouxue07/SkillRepairBench/tree/main/controlled22/mmg2skill-gpt5.2-xhigh) · [缺失及不完整记录](archive-gaps.md)
+[GitHub 逐次执行与选版](evidence/executions/) · [缺失及不完整记录](archive-gaps.md)
 
-成绩表分列原执行与复测入口。复测不改变修复时使用的反馈或最终选版。公开副本移除凭据、私密推理、环境秘密和隐藏评分内容。
+归档覆盖 69 个修复轮、15 次单独执行的 R0、22 次北大复测和 3 次被替换的历史执行。另有 7 条 R0 引用已有记录。每个条件的 selection.json 记录选中的运行编号、候选、分数与选版依据。复测不改变后续轮次采用的反馈或最终选版，末轮满分仍为 12/22。公开轨迹移除凭据、私密推理、环境秘密和隐藏评分内容，完整工作区留在实验机。
 
 本批 22 条输入共 69 个修复轮，末轮满分 12 条。此次补充修复过程，成绩不变。
 每轮保留实际使用的反馈、轨迹观测、Analyzer 和 Refiner 的可用请求与回复、
