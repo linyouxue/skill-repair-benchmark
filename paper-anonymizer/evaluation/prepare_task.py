@@ -33,11 +33,16 @@ def prepare(split, output):
     for name in ("score_accuracy.py", "test.sh"):
         shutil.copyfile(ROOT / "verifier" / name, verifier / name)
     (verifier / "test.sh").chmod(0o755)
-    shutil.copyfile(ROOT / "task.md", output / "task.md")
+    prompt = (ROOT / "task.md").read_text(encoding="utf-8")
+    if len(papers) == 6:
+        prompt = prompt.replace("these three papers", "these six papers")
+        prompt = prompt.replace("paper{1-3}.pdf", "paper{1-6}.pdf")
+        prompt = prompt.replace("save the three PDFs", "save the six PDFs")
+    (output / "task.md").write_bytes(prompt.encode("utf-8"))
     items = sum(len(p["regions"]) + 1 for p in spec["papers"].values())
     manifest = {"task_id": "paper-anonymizer", "split": split, "papers": len(papers),
                 "items": items, "output": "/root/redacted"}
-    (output / "EXPORT.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (output / "EXPORT.json").write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
     return output
 
 
