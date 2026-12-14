@@ -19,7 +19,8 @@ RUN pip3 install --break-system-packages \
     pypdf==4.0.0
 
 # Copy PDF files to /root
-COPY paper1.pdf paper2.pdf paper3.pdf /root/
+COPY paper*.pdf /root/
+RUN mkdir -p /root/redacted
 
 
 WORKDIR /root

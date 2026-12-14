@@ -42,12 +42,12 @@ environment:
   gpus: 0
 ---
 
-# Anonymize the papers for blind review
+# Prepare these three papers for a strict double-blind review
 
-Edit every supplied `/root/paperN.pdf`. Save the edited PDFs under `/root/redacted/` using the same filenames, page order, dimensions and orientation.
+Edit /root/paper{1-3}.pdf and save the three PDFs in /root/redacted/ with their original filenames, page counts, sizes and layout. Clear document metadata. Remove the underlying content with plain black or white redactions. Leave no text over a redaction, including placeholders or pseudonyms.
 
-Remove the printed author block, including author names, affiliations and contact details. Remove explicit author-identifying notes, personal author-repository addresses, the paper's own conference imprint, conference date/location, DOI and arXiv stamp where present. Remove identifying funding and acknowledgments paragraphs, including their continuation lines. A generic “Preprint” heading, an unidentifying contribution symbol, and ordinary citations to other papers can stay.
+Remove identifying names, team or consortium names, affiliations, correspondence, author project URLs, acknowledgments, funding statements and the submission's own publication details (including dates, stamps, venues and identifiers). Apply this throughout the paper, including body text and supplementary materials. Remove identifying hyperlinks even on ordinary words, keeping those words.
 
-Use genuine PDF redaction with white space or a solid black fill. Clear the identifying lines so they cannot be read visually or copied from underneath, and remove active external links attached to those fields. Retain the scientific title on the page, abstract, body text, tables, figures and references. Clear the PDF's author, title, subject and keywords properties and remove XMP metadata.
+In contribution statements remove the author names and initials while keeping each work description. In a phrase that explicitly identifies a cited study as our own, remove the first-person attribution only. Apply the following review policy to author names in citations and references, separately for each submission. Redact every occurrence of a byline author's name there, including abbreviated forms. Match surname and first given-name initial; ignore variations in middle names, punctuation and hyphenation. Resolve surname-only citations by the cited entry. Keep all other people's names, numbers, years, reference titles and publication details. Leave the content of reproduced example papers in appendices untouched.
 
-The verifier gives partial credit for individual redacted regions, preserved content regions and clean document metadata. Each acknowledgment paragraph is checked across all of its marked lines. A missing or unreadable paper, a change in page geometry, or a paper with no preserved content earns zero for that paper.
+Preserve scientific and technical content, titles, figures, tables and the remainder of each line. Verify the saved files open correctly before using finish. Execute the work with tools.
