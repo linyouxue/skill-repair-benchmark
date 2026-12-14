@@ -18,6 +18,10 @@ controls, model calls or verifier calls were added for publication.
 
 ## Results
 
+[Execution archive by round](FINAL_RESULTS.md#分组与逐轮结果) · [Public run files](https://huggingface.co/datasets/linyouxue07/SkillRepairBench/tree/main/controlled22/skillhone-gpt5.2-xhigh) · [Missing or partial records](archive-gaps.md)
+
+The original 79 rounds and 21 guard3 reruns are indexed separately. Public copies omit credentials, private reasoning, environment secrets and hidden scoring content. Scores are unchanged.
+
 | Condition | Inputs | Full-score stops | Valid rounds |
 |---|---:|---:|---:|
 | Known error location | 5 | 3 | 14 |
@@ -113,7 +117,7 @@ state. The original compressed sessions remain local.
   missing products were reconstructed. Google `failed_reasons.txt` is the
   agent's required public diagnosis note, not a hidden verifier answer.
 - All 79 real workspace archives remain local: 13,144,476,938 compressed bytes.
-  The existing full-archive validation inventory is published. Full execution
+  The existing full-archive validation inventory is published. Unfiltered
   ACP/LLM trajectories, training rows and native repair sessions stay local.
 
 ## Interpretation and usage
