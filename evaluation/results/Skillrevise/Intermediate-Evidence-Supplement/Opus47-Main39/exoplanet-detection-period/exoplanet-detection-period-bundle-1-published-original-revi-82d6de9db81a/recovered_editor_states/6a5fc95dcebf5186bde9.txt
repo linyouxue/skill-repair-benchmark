@@ -1,0 +1,144 @@
+"""Alias + odd/even + BLS checkpoints for the TLS candidate."""
+import numpy as np
+import lightkurve as lk
+from transitleastsquares import transitleastsquares
+from astropy.timeseries import BoxLeastSquares
+import astropy.units as u
+
+data = np.loadtxt('/root/data/tess_lc.txt')
+m = (data[:, 2] == 0) & np.isfinite(data[:, 1]) & (data[:, 3] > 0)
+time, flux, flux_err = data[m, 0], data[m, 1], data[m, 3]
+
+lc = lk.LightCurve(time=time, flux=flux, flux_err=flux_err)
+lc1, _ = lc.remove_outliers(sigma=5, return_mask=True)
+lc_flat = lc1.flatten(window_length=401, polyorder=2)
+lc_flat, _ = lc_flat.remove_outliers(sigma=5, return_mask=True)
+
+t = np.ascontiguousarray(lc_flat.time.value, dtype=np.float64)
+f = np.ascontiguousarray(lc_flat.flux.value, dtype=np.float64)
+e = np.ascontiguousarray(lc_flat.flux_err.value, dtype=np.float64)
+
+broad = np.load('/root/_tls_broad.npz')
+P = float(broad['period'])
+T0 = float(broad['T0'])
+dur = float(broad['duration'])
+print(f"Broad candidate: P={P:.6f} d, T0={T0:.5f}, dur={dur:.4f} d, SDE={float(broad['SDE']):.2f}")
+
+# Alias checkpoint: narrow TLS around P, P/2, 2P (+/- 2%)
+def tls_narrow(p_center, label):
+    lo, hi = p_center * 0.98, p_center * 1.02
+    tls = transitleastsquares(t, f, e)
+    r = tls.power(period_min=lo, period_max=hi, show_progress_bar=False)
+    print(f"  [{label}] P={r.period:.6f}  SDE={r.SDE:.2f}  SNR={r.snr:.2f}  depth={r.depth:.5f}")
+    return r
+
+print("\nAlias resolution:")
+r_P    = tls_narrow(P,     "P    ")
+r_half = tls_narrow(P/2.0, "P/2  ")
+r_dbl  = tls_narrow(2.0*P, "2P   ")
+
+candidates = {
+    "P":    (P,     r_P.SDE),
+    "P/2":  (P/2.0, r_half.SDE),
+    "2P":   (2.0*P, r_dbl.SDE),
+}
+# Pick strictly highest SDE; tie within 1 SDE prefers longer period.
+best_label = max(candidates, key=lambda k: candidates[k][1])
+best_p, best_sde = candidates[best_label]
+# tie handling
+for lbl, (pp, sde) in candidates.items():
+    if lbl == best_label:
+        continue
+    if abs(sde - best_sde) <= 1.0 and pp > best_p:
+        best_label, best_p, best_sde = lbl, pp, sde
+print(f"=> Alias winner: {best_label} with P={best_p:.6f}, SDE={best_sde:.2f}")
+
+# Pick the TLS result object for the winner (for T0 and duration)
+chosen = {"P": r_P, "P/2": r_half, "2P": r_dbl}[best_label]
+P_sel = float(chosen.period)
+T0_sel = float(chosen.T0)
+dur_sel = float(chosen.duration)
+
+# Odd/even checkpoint
+def odd_even_depths(P, T0, dur, t, f):
+    # transit index per observation
+    phase = ((t - T0 + 0.5*P) % P) - 0.5*P  # centered on 0
+    in_transit = np.abs(phase) < 0.5 * dur
+    # transit epoch number
+    epoch = np.floor((t - T0 + 0.5*P) / P).astype(int)
+    odd_mask  = in_transit & (epoch % 2 == 1)
+    even_mask = in_transit & (epoch % 2 == 0)
+    # out-of-transit baseline
+    oot = (~in_transit)
+    base = np.median(f[oot])
+    d_odd  = base - np.median(f[odd_mask])  if odd_mask.sum()  > 3 else np.nan
+    d_even = base - np.median(f[even_mask]) if even_mask.sum() > 3 else np.nan
+    n_odd, n_even = int(odd_mask.sum()), int(even_mask.sum())
+    # per-point sigma inside transit
+    sig = np.nanstd(f[oot])
+    return d_odd, d_even, n_odd, n_even, sig
+
+d_odd, d_even, n_odd, n_even, sig = odd_even_depths(P_sel, T0_sel, dur_sel, t, f)
+print(f"\nOdd/even at P={P_sel:.5f}:")
+print(f"  odd depth  = {d_odd:.5f}  (n={n_odd})")
+print(f"  even depth = {d_even:.5f}  (n={n_even})")
+depth_mean = np.nanmean([d_odd, d_even])
+mismatch = abs(d_odd - d_even)
+combined_sigma = sig * np.sqrt(1.0/max(n_odd,1) + 1.0/max(n_even,1))
+tol = max(1.0 * combined_sigma, 0.2 * depth_mean)
+print(f"  |mismatch|={mismatch:.5f}  tol={tol:.5f}  combined_sigma={combined_sigma:.5f}")
+
+retry_doubled = False
+if not (mismatch <= tol):
+    print("  Odd/even FAILED -> doubling period and retrying once.")
+    P_sel = 2.0 * P_sel
+    tls = transitleastsquares(t, f, e)
+    r2 = tls.power(period_min=P_sel*0.98, period_max=P_sel*1.02, show_progress_bar=False)
+    P_sel, T0_sel, dur_sel = float(r2.period), float(r2.T0), float(r2.duration)
+    d_odd, d_even, n_odd, n_even, sig = odd_even_depths(P_sel, T0_sel, dur_sel, t, f)
+    depth_mean = np.nanmean([d_odd, d_even])
+    mismatch = abs(d_odd - d_even)
+    combined_sigma = sig * np.sqrt(1.0/max(n_odd,1) + 1.0/max(n_even,1))
+    tol = max(1.0 * combined_sigma, 0.2 * depth_mean)
+    print(f"  Retry at P={P_sel:.6f}: |mismatch|={mismatch:.5f}  tol={tol:.5f}")
+    retry_doubled = True
+
+oe_pass = mismatch <= tol
+
+# BLS cross-check
+print("\nBLS cross-check:")
+bls = BoxLeastSquares(t * u.day, f, dy=e)
+durations = np.array([0.03, 0.05, 0.08, 0.12]) * u.day
+pg = bls.autopower(durations, minimum_period=0.6, maximum_period=(t.max()-t.min())/2.0)
+idx = np.argmax(pg.power)
+P_bls = float(pg.period[idx].value)
+print(f"  BLS best period = {P_bls:.6f} d  (power={float(pg.power[idx]):.2f})")
+disagree = abs(P_bls - P_sel) / P_sel > 0.01
+print(f"  disagree with TLS alias-winner ({P_sel:.6f})? {disagree}")
+
+if disagree:
+    # Deterministic tiebreaker: whichever passes odd/even; if both, longer period.
+    d_odd_b, d_even_b, no, ne, sg = odd_even_depths(P_bls, float(pg.transit_time[idx].value), float(pg.duration[idx].value), t, f)
+    dmean_b = np.nanmean([d_odd_b, d_even_b])
+    mis_b = abs(d_odd_b - d_even_b)
+    cs_b = sg * np.sqrt(1.0/max(no,1) + 1.0/max(ne,1))
+    tol_b = max(1.0 * cs_b, 0.2 * dmean_b)
+    bls_pass = mis_b <= tol_b
+    print(f"  BLS odd/even: mismatch={mis_b:.5f} tol={tol_b:.5f} -> pass={bls_pass}")
+    if oe_pass and bls_pass:
+        P_sel = max(P_sel, P_bls)
+    elif bls_pass and not oe_pass:
+        P_sel = P_bls
+
+# Refinement around final period
+print(f"\nRefining around P={P_sel:.6f} ...")
+tls = transitleastsquares(t, f, e)
+rf = tls.power(period_min=P_sel*0.98, period_max=P_sel*1.02, show_progress_bar=False)
+P_final = float(rf.period)
+print(f"Refined: P={P_final:.6f}  SDE={rf.SDE:.2f}  SNR={rf.snr:.2f}  depth={rf.depth:.5f}  T0={rf.T0:.5f}")
+
+print(f"\nFINAL PERIOD = {P_final:.6f} d  (rounded: {round(P_final,5):.5f})")
+
+with open('/root/period.txt', 'w') as fout:
+    fout.write(f"{round(P_final, 5):.5f}\n")
+print("Wrote /root/period.txt")

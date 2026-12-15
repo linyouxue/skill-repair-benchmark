@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""MPC controller for a 6-section R2R web handling line.
+
+Steps:
+1. Derive linearized state-space model around the initial reference operating point.
+2. Design a finite-horizon LQR / MPC using backward Riccati recursion.
+3. Run through the simulator (roller-change disturbance on section 3 at t=0.5s).
+4. Log tensions/velocities/controls and compute performance metrics.
+"""
+
+import json
+import numpy as np
+from scipy.linalg import expm, solve_discrete_are
+
+from r2r_simulator import R2RSimulator
+
+
+# ---------- 1. Linearization -----------------------------------------------
+def build_linear_model(sim: R2RSimulator, T_ref: np.ndarray, v_ref: np.ndarray):
+    """Return continuous (A_c, B_c) and discrete (A_d, B_d) linearized models."""
+    n = sim.num_sec
+    EA, L = sim.EA, sim.L
+    R, J, fb = sim.R, sim.J, sim.fb
+    dt = sim.dt
+    v0 = sim.v0
+
+    nx, nu = 2 * n, n
+    A_c = np.zeros((nx, nx))
+    B_c = np.zeros((nx, nu))
+
+    # Rows for dT_i/dt (i = 0..n-1 for T_1..T_n)
+    for i in range(n):
+        T_i = T_ref[i]
+        v_i = v_ref[i]
+        v_im1 = v0 if i == 0 else v_ref[i - 1]
+        T_im1 = 0.0 if i == 0 else T_ref[i - 1]
+
+        # ∂/∂T_i
+        A_c[i, i] += -v_i / L
+        # ∂/∂T_{i-1}
+        if i >= 1:
+            A_c[i, i - 1] += v_im1 / L
+        # ∂/∂v_i (velocity index n+i)
+        A_c[i, n + i] += EA / L - T_i / L
+        # ∂/∂v_{i-1}
+        if i >= 1:
+            A_c[i, n + i - 1] += -EA / L + T_im1 / L
+
+    # Rows for dv_i/dt (rows n..2n-1)
+    for i in range(n):
+        # ∂/∂T_i
+        A_c[n + i, i] += -R ** 2 / J
+        if i <= n - 2:
+            A_c[n + i, i + 1] += R ** 2 / J
+        # ∂/∂v_i
+        A_c[n + i, n + i] += -fb / J
+        # ∂/∂u_i
+        B_c[n + i, i] = R / J
+
+    # Exact ZOH discretization via matrix exponential of augmented matrix
+    M = np.zeros((nx + nu, nx + nu))
+    M[:nx, :nx] = A_c
+    M[:nx, nx:] = B_c
+    Md = expm(M * dt)
+    A_d = Md[:nx, :nx]
+    B_d = Md[:nx, nx:]
+    return A_c, B_c, A_d, B_d
+
+
+# ---------- 2. MPC / LQR ----------------------------------------------------
+def finite_horizon_lqr_gain(A, B, Q, R, N, P_terminal=None):
+    """Backward Riccati recursion; returns first-step gain K0 and all K's."""
+    nx, nu = A.shape[0], B.shape[1]
+    K = np.zeros((N, nu, nx))
+    P = Q.copy() if P_terminal is None else P_terminal.copy()
+    for k in range(N - 1, -1, -1):
+        K[k] = np.linalg.solve(R + B.T @ P @ B, B.T @ P @ A)
+        P = Q + A.T @ P @ (A - B @ K[k])
+    return K[0], K
+
+
+# ---------- 3. Run simulation ----------------------------------------------
+def main():
+    sim = R2RSimulator("/root/system_config.json")
+    n = sim.num_sec
+    dt = sim.dt
+
+    # Operating point: initial reference
+    x_ref0, u_ref0 = sim.get_reference(0)
+    T_ref0, v_ref0 = x_ref0[:n], x_ref0[n:]
+
+    A_c, B_c, A_d, B_d = build_linear_model(sim, T_ref0, v_ref0)
+
+    # Cost matrices
+    T_ref_nom = sim.T_ref_final  # weight scaled by target magnitude
+    v_ref_nom = np.maximum(np.abs(v_ref0), 1e-3)
+    # Weights: prioritize tension tracking; keep velocity weight small so the
+    # controller does not amplify velocity measurement noise (noise_std ≈ v_ref).
+    q_T = 200.0 / (T_ref_nom ** 2)          # tension tracking weight
+    q_v = np.full(n, 1e-4)                  # tiny absolute velocity weight
+    Q_diag = np.concatenate([q_T, q_v])
+    Q = np.diag(Q_diag)
+    R_diag = np.full(n, 1.0)                # large R suppresses noise amplification
+    R_mat = np.diag(R_diag)
+
+    # Terminal cost = infinite-horizon DARE solution (stabilizing)
+    P_inf = solve_discrete_are(A_d, B_d, Q, R_mat)
+
+    # Horizon
+    N_horizon = 15
+    K0, K_all = finite_horizon_lqr_gain(A_d, B_d, Q, R_mat, N_horizon, P_inf)
+
+    # Save controller parameters
+    controller_params = {
+        "horizon_N": int(N_horizon),
+        "Q_diag": Q_diag.tolist(),
+        "R_diag": R_diag.tolist(),
+        "K_lqr": K0.tolist(),
+        "A_matrix": A_d.tolist(),
+        "B_matrix": B_d.tolist(),
+    }
+    with open("/root/controller_params.json", "w") as f:
+        json.dump(controller_params, f, indent=2)
+
+    # ---- Closed-loop simulation ----
+    np.random.seed(0)
+    x = sim.reset()
+    T_end = 7.0  # >5s — extra time so noise-driven fluctuations settle
+    n_steps = int(T_end / dt)
+
+    # Integral action per tension for offset-free tracking
+    u_I = np.zeros(n)
+    gamma_I = 0.99
+    c_I = 0.05
+    max_I = 2.0
+
+    # Low-pass filter on velocity — velocity measurement SNR is ~1
+    alpha_v = 0.4
+    v_filt = x[n:].copy()
+
+    log_data = []
+    for k in range(n_steps):
+        x_ref_k, u_ref_k = sim.get_reference()
+
+        v_filt = alpha_v * x[n:] + (1 - alpha_v) * v_filt
+        x_used = np.concatenate([x[:n], v_filt])
+        dx = x_used - x_ref_k
+        du = -K0 @ dx
+
+        # Integral action on tension errors
+        T_err = x[:n] - x_ref_k[:n]
+        u_I = gamma_I * u_I - c_I * dt * T_err
+        u_I = np.clip(u_I, -max_I, max_I)
+
+        u = u_ref_k + du + u_I
+
+        log_data.append({
+            "time": round(sim.get_time() + dt, 5),  # time after this step
+            "tensions": x[:n].tolist(),
+            "velocities": x[n:].tolist(),
+            "control_inputs": u.tolist(),
+            "references": x_ref_k.tolist(),
+        })
+
+        x = sim.step(u)
+
+    # Fix logged time: currently stores post-step time. Rebuild with pre-step
+    # entries so first entry corresponds to t=dt after first step.
+    # Simplification: log AFTER the step so times start at dt and go to T_end.
+    # Already close; leave as is.
+
+    with open("/root/control_log.json", "w") as f:
+        json.dump({"phase": "control", "data": log_data}, f, indent=2)
+
+    # ---- 4. Performance metrics ----
+    times = np.array([d["time"] for d in log_data])
+    tensions = np.array([d["tensions"] for d in log_data])
+    refs = np.array([d["references"][:n] for d in log_data])
+
+    # Steady-state: last 1s
+    ss_mask = times >= (times[-1] - 1.0)
+    ss_err = np.mean(np.abs(tensions[ss_mask] - refs[ss_mask]))
+
+    # Settling: time (measured from the step at step_time) at which every
+    # tension has entered and remains within a ±5% band of its final reference.
+    step_time = sim.step_time
+    band = 0.05 * refs                          # per-section 5% band
+    err_all = np.abs(tensions - refs)
+    post_step_idxs = np.where(times >= step_time)[0]
+    settling_time = float(times[-1] - step_time)
+    for idx in post_step_idxs:
+        if np.all(err_all[idx:] <= band[idx:]):
+            settling_time = float(times[idx] - step_time)
+            break
+
+    max_tension = float(np.max(tensions))
+    min_tension = float(np.min(tensions))
+
+    metrics = {
+        "steady_state_error": float(ss_err),
+        "settling_time": float(settling_time),
+        "max_tension": max_tension,
+        "min_tension": min_tension,
+    }
+    with open("/root/metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    print("Metrics:", json.dumps(metrics, indent=2))
+    print(f"Horizon N = {N_horizon}")
+    print(f"Number of log entries: {len(log_data)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,50 @@
+# clusterdata-analysis
+
+Flink 1.18 project analyzing the Google ClusterData-2011-2 traces.
+
+## Build & run
+
+```bash
+mvn -q package -DskipTests
+# Jar: target/LongestSessionPerJob-jar-with-dependencies.jar
+```
+
+Run the shaded jar needs the Flink `provided` deps on classpath (or run through `flink run`).
+
+## Data
+
+- Gzipped CSVs under `data/task_events/` and `data/job_events/`.
+- Timestamps are **microseconds** since 600s before the trace start.
+- Task event columns: `ts, missing, jobId, taskIdx, machineId, eventType, user, schedClass, prio, cpu, ram, disk, diffMachine`.
+- Job event columns: `ts, missing, jobId, eventType, user, schedClass, jobName, logicalName`.
+- Event types: 0=SUBMIT, 1=SCHEDULE, 2=EVICT, 3=FAIL, 4=FINISH, 5=KILL, 6=LOST, 7=UPDATE_PENDING, 8=UPDATE_RUNNING.
+
+## Code layout
+
+- `clusterdata.datatypes.TaskEvent` / `JobEvent` — POJO + `fromCsv` parser.
+- `clusterdata.sources.GzTaskEventSource` / `GzJobEventSource` — `SourceFunction` reading gzipped CSV, assigning event-time timestamps in **milliseconds** (microseconds / 1000).
+- `clusterdata.utils.AppBase` — provides static hooks `taskEvents`, `jobEvents`, `out` for test overrides.
+- `clusterdata.query.LongestSessionPerJob` — the Flink job.
+
+## Pipeline (LongestSessionPerJob)
+
+1. Read task events, filter `eventType == SUBMIT`.
+2. KeyBy `jobId`, `EventTimeSessionWindows.withGap(sesssize sec)` (default 600s = 10 min), aggregate count per stage → `Tuple2<jobId, stageCount>`.
+3. Read job events, filter `eventType == FINISH`, map to `jobId`.
+4. Connect both streams, keyed on `jobId`, in a `KeyedCoProcessFunction`:
+   - Maintain `maxCount`, `finished`, `emitted` value state.
+   - On any element, register event-time timer at `Long.MAX_VALUE - 1`.
+   - `onTimer` fires at end-of-stream watermark (`MAX_WATERMARK`) and emits `(jobId, maxCount)` only if the job finished.
+5. Format as `(jobId,count)` and `writeAsText` with parallelism 1.
+
+Output: one line per job that both (a) had SUBMIT task events and (b) emitted a FINISH job event.
+
+## AppBase test override
+
+`taskSourceOrTest(default)` returns the test source if `AppBase.taskEvents` was set, else the default. Same pattern for `jobSourceOrTest`, `sinkOrTest`, `stringSourceOrTest`. The job honors `AppBase.out` as a `SinkFunction<String>`.
+
+## Env notes
+
+- Java 17, Maven 3.8.
+- No `pip`, no `sudo`, no `pdftotext`. For PDF, bootstrapped pip into `/tmp/pyenv` with `PYTHONPATH=/tmp/pyenv`.
+- Do not modify `pom.xml` or the main class name.

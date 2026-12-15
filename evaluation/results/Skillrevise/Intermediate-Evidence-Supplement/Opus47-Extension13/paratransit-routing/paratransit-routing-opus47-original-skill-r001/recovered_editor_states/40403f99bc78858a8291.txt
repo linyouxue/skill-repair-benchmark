@@ -1,0 +1,445 @@
+"""Full-day paratransit routing solver.
+
+Reads /root/requests.json, /root/t_matrix.csv, /root/instance_config.json
+and writes a feasible route plan to /root/report.json.
+"""
+import csv
+import json
+import sys
+import time
+from collections import defaultdict
+
+import numpy as np
+from ortools.constraint_solver import pywrapcp, routing_enums_pb2
+
+
+ROOT = "/root"
+SEARCH_SECONDS = 300
+
+
+def load_data():
+    with open(f"{ROOT}/instance_config.json") as f:
+        cfg = json.load(f)
+    with open(f"{ROOT}/requests.json") as f:
+        passengers = json.load(f)
+    with open(f"{ROOT}/t_matrix.csv") as f:
+        matrix = np.array([[int(c) for c in row] for row in csv.reader(f)])
+    return cfg, passengers, matrix
+
+
+def flatten_trips(passengers):
+    """Return trip list in file order plus passenger group indices.
+
+    Each trip dict includes: trip_index (0-based), passenger_index, trip_id,
+    passenger_id, expected_arrival_time, pickup_service_time,
+    dropoff_service_time, passenger_count.
+    """
+    trips = []
+    passenger_groups = []
+    for p_idx, p in enumerate(passengers):
+        group = []
+        for t in p["trips"]:
+            i = len(trips)
+            trips.append({
+                "trip_index": i,
+                "passenger_index": p_idx,
+                "trip_id": t["trip_id"],
+                "passenger_id": p["passenger_id"],
+                "expected_arrival_time": t["expected_arrival_time"],
+                "pickup_service_time": t["pickup_service_time"],
+                "dropoff_service_time": t["dropoff_service_time"],
+                "passenger_count": t["passenger_count"],
+            })
+            group.append(i)
+        passenger_groups.append(group)
+    return trips, passenger_groups
+
+
+def build_model(cfg, trips, passenger_groups, matrix):
+    n = len(trips)
+    V = cfg["nb_vehicles"]
+    cap = cfg["vehicle_capacity"]
+    tww = cfg["time_window_width"]
+
+    # Solver node layout.
+    # 0..n-1: pickups; n..2n-1: dropoffs; 2n..2n+V-1: vehicle starts;
+    # 2n+V..2n+2V-1: vehicle ends.
+    num_solver_nodes = 2 * n + 2 * V
+    start_nodes = list(range(2 * n, 2 * n + V))
+    end_nodes = list(range(2 * n + V, 2 * n + 2 * V))
+
+    # External node id for each solver node.
+    external = [0] * num_solver_nodes
+    for i in range(n):
+        external[i] = 1 + i               # pickup external node
+        external[n + i] = 1 + n + i       # dropoff external node
+    for v in range(V):
+        external[start_nodes[v]] = 0
+        external[end_nodes[v]] = 2 * n + 1
+
+    # Service time per solver node.
+    service_time = [0] * num_solver_nodes
+    for i in range(n):
+        service_time[i] = trips[i]["pickup_service_time"]
+        service_time[n + i] = trips[i]["dropoff_service_time"]
+
+    # Build integer time transit matrix: time[i][j] = travel(external_i, external_j)
+    # + service_time[i]. Negative arcs (only col 0 / row 2n+1 of the external
+    # matrix, or the [0,0]/[2n+1,2n+1] diagonals) are unreachable in this
+    # cloned-depot layout, so replace them with 0 to keep the matrix consistent.
+    ext = np.asarray(matrix, dtype=int)
+    time_mat = [[0] * num_solver_nodes for _ in range(num_solver_nodes)]
+    for i in range(num_solver_nodes):
+        ei = external[i]
+        s_i = service_time[i]
+        row = time_mat[i]
+        for j in range(num_solver_nodes):
+            ej = external[j]
+            t = ext[ei, ej]
+            if t < 0:
+                t = 0
+            row[j] = int(t + s_i)
+
+    # Cost matrix: pure travel time (secondary objective).
+    cost_mat = [[0] * num_solver_nodes for _ in range(num_solver_nodes)]
+    for i in range(num_solver_nodes):
+        ei = external[i]
+        for j in range(num_solver_nodes):
+            ej = external[j]
+            t = ext[ei, ej]
+            if t < 0:
+                t = 0
+            cost_mat[i][j] = int(t)
+
+    manager = pywrapcp.RoutingIndexManager(num_solver_nodes, V, start_nodes, end_nodes)
+    routing = pywrapcp.RoutingModel(manager)
+
+    time_cb = routing.RegisterTransitMatrix(time_mat)
+    cost_cb = routing.RegisterTransitMatrix(cost_mat)
+    routing.SetArcCostEvaluatorOfAllVehicles(cost_cb)
+
+    # Time dimension.
+    HORIZON = 1320
+    routing.AddDimension(time_cb, HORIZON, HORIZON, False, "Time")
+    time_dim = routing.GetDimensionOrDie("Time")
+
+    # Capacity dimension.
+    demand_vec = [0] * num_solver_nodes
+    for i in range(n):
+        demand_vec[i] = trips[i]["passenger_count"]
+        demand_vec[n + i] = -trips[i]["passenger_count"]
+    demand_cb = routing.RegisterUnaryTransitVector(demand_vec)
+    routing.AddDimensionWithVehicleCapacity(demand_cb, 0, [cap] * V, True, "Capacity")
+
+    # Vehicle shift constraints.
+    ALLOWED_STARTS = list(range(300, 841, 60))  # 300..840 hourly
+    for v in range(V):
+        s_index = routing.Start(v)
+        e_index = routing.End(v)
+        time_dim.CumulVar(s_index).SetRange(300, 840)
+        time_dim.CumulVar(s_index).SetValues(ALLOWED_STARTS)
+        time_dim.CumulVar(e_index).SetRange(300, HORIZON)
+        time_dim.SetSpanUpperBoundForVehicle(480, v)
+        # Encourage tight starts and ends.
+        routing.AddVariableMinimizedByFinalizer(time_dim.CumulVar(s_index))
+        routing.AddVariableMinimizedByFinalizer(time_dim.CumulVar(e_index))
+
+    # Pickup and delivery pairs + time windows.
+    solver = routing.solver()
+    for i in range(n):
+        p_solver = i
+        d_solver = n + i
+        p_idx = manager.NodeToIndex(p_solver)
+        d_idx = manager.NodeToIndex(d_solver)
+        routing.AddPickupAndDelivery(p_idx, d_idx)
+        solver.Add(routing.VehicleVar(p_idx) == routing.VehicleVar(d_idx))
+        solver.Add(time_dim.CumulVar(p_idx) <= time_dim.CumulVar(d_idx))
+
+        ea = trips[i]["expected_arrival_time"]
+        # Dropoff window on cumul (which is arrival/service start).
+        d_low = max(0, ea - tww)
+        d_high = min(HORIZON, ea)
+        if d_low > d_high:
+            # Trip cannot fit within the working horizon; will be skipped
+            # via disjunction.
+            d_low = 0
+            d_high = HORIZON
+        time_dim.CumulVar(d_idx).SetRange(d_low, d_high)
+
+        direct = int(ext[1 + i, 1 + n + i])
+        if direct < 0:
+            direct = 0
+        p_low = max(0, ea - tww - direct)
+        p_high = min(HORIZON, ea - direct)
+        if p_low > p_high:
+            p_low, p_high = 0, HORIZON
+        time_dim.CumulVar(p_idx).SetRange(p_low, p_high)
+
+    # Optional visits: per-passenger connected request sets.
+    REQUEST_PENALTY = 1_000_000
+    for group in passenger_groups:
+        pickup_indices = [manager.NodeToIndex(i) for i in group]
+        routing.AddDisjunction(
+            pickup_indices,
+            len(group) * REQUEST_PENALTY,
+            len(group),
+        )
+    # Dropoffs are independently optional with zero penalty so unpicked
+    # trips don't drag orphan dropoffs into a route.
+    for i in range(n):
+        d_idx = manager.NodeToIndex(n + i)
+        routing.AddDisjunction([d_idx], 0)
+
+    return manager, routing, time_dim, external, service_time, start_nodes, end_nodes
+
+
+def solve_model(routing, seconds):
+    params = pywrapcp.DefaultRoutingSearchParameters()
+    params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PARALLEL_CHEAPEST_INSERTION
+    params.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GENERIC_TABU_SEARCH
+    params.time_limit.seconds = int(seconds)
+    params.log_search = True
+    return routing.SolveWithParameters(params)
+
+
+def extract_routes(manager, routing, solution, time_dim, external, n, V):
+    """Return list of routes; each is dict with vehicle idx, start_time,
+    node_sequence (solver nodes), and stops (list of (solver_node, arrival)).
+    """
+    routes = []
+    for v in range(V):
+        idx = routing.Start(v)
+        start_time = solution.Value(time_dim.CumulVar(idx))
+        seq = []
+        while not routing.IsEnd(idx):
+            node = manager.IndexToNode(idx)
+            arrival = solution.Value(time_dim.CumulVar(idx))
+            seq.append((node, arrival))
+            idx = solution.Value(routing.NextVar(idx))
+        # End node
+        node = manager.IndexToNode(idx)
+        arrival = solution.Value(time_dim.CumulVar(idx))
+        seq.append((node, arrival))
+        # Skip empty routes (start -> end only).
+        if len(seq) <= 2:
+            continue
+        routes.append({
+            "vehicle_index": v,
+            "start_time": start_time,
+            "stops": seq,
+        })
+    return routes
+
+
+def postprocess_and_audit(routes, trips, passenger_groups, matrix, cfg, external, service_time):
+    """Filter to complete passenger groups, rebuild sequences, audit
+    feasibility. Returns list of route dicts with vehicle_id, start_time,
+    node_sequence (external ids)."""
+    n = len(trips)
+    cap = cfg["vehicle_capacity"]
+    tww = cfg["time_window_width"]
+    ext = np.asarray(matrix, dtype=int)
+    HORIZON = 1320
+
+    # Which trips (by index) appear as both pickup and dropoff on same route.
+    served_trips = set()
+    trip_to_route = {}
+    for r_idx, r in enumerate(routes):
+        picked = set()
+        dropped = set()
+        for node, _ in r["stops"]:
+            if 0 <= node < n:
+                picked.add(node)
+            elif n <= node < 2 * n:
+                dropped.add(node - n)
+        both = picked & dropped
+        for t in both:
+            served_trips.add(t)
+            trip_to_route[t] = r_idx
+
+    # Complete passenger groups.
+    complete_trips = set()
+    for group in passenger_groups:
+        if all(t in served_trips for t in group):
+            complete_trips.update(group)
+
+    final_routes = []
+    for r_idx, r in enumerate(routes):
+        v = r["vehicle_index"]
+        # Keep only service stops belonging to complete groups; keep depot ends.
+        kept = []
+        for node, _ in r["stops"]:
+            if 0 <= node < n:
+                t = node
+                if t in complete_trips:
+                    kept.append(node)
+            elif n <= node < 2 * n:
+                t = node - n
+                if t in complete_trips:
+                    kept.append(node)
+            # depots handled separately
+        if not kept:
+            continue
+
+        # Rebuild sequence: external 0 -> kept service -> external 2n+1
+        # Audit timing, capacity, windows, span.
+        # Start time: choose latest allowed shift start still permitting first arrival feasibility;
+        # we'll compute based on original start_time but must ensure hourly + fits.
+        # Use the original start_time (already hourly). If needed, adjust to
+        # satisfy earliest pickup window and latest end.
+
+        # Compute earliest feasible start time.
+        # First service arrival = max(pickup_low_window, start_time + travel(0, first_ext))
+        first_solver = kept[0]
+        first_ext = external[first_solver]
+        travel0 = int(ext[0, first_ext])
+        if travel0 < 0:
+            travel0 = 0
+
+        # Compute schedule for a candidate start.
+        def try_schedule(start_time):
+            t = start_time
+            load = 0
+            svc_starts = []
+            prev_ext = 0
+            prev_svc = 0  # service time at start depot = 0
+            for node in kept:
+                ext_node = external[node]
+                travel = int(ext[prev_ext, ext_node])
+                if travel < 0:
+                    return None, "invalid arc"
+                arrival = t + prev_svc + travel  # arrival at this node
+                # window
+                if 0 <= node < n:
+                    trip = trips[node]
+                    ea = trip["expected_arrival_time"]
+                    direct = int(ext[1 + node, 1 + n + node])
+                    if direct < 0:
+                        direct = 0
+                    lo = max(0, ea - tww - direct)
+                    hi = ea - direct
+                elif n <= node < 2 * n:
+                    trip = trips[node - n]
+                    ea = trip["expected_arrival_time"]
+                    lo = max(0, ea - tww)
+                    hi = ea
+                else:
+                    return None, "unexpected node"
+                if arrival > hi:
+                    return None, f"late at {node}: {arrival}>{hi}"
+                if arrival < lo:
+                    arrival = lo  # wait
+                # Update load
+                if 0 <= node < n:
+                    load += trips[node]["passenger_count"]
+                else:
+                    load -= trips[node - n]["passenger_count"]
+                if load < 0 or load > cap:
+                    return None, f"cap violation load={load}"
+                svc_starts.append((node, arrival))
+                t = arrival
+                prev_svc = service_time[node]
+                prev_ext = ext_node
+            # Return to end depot
+            travel = int(ext[prev_ext, 2 * n + 1])
+            if travel < 0:
+                return None, "invalid arc to depot"
+            end_arrival = t + prev_svc + travel
+            if end_arrival > HORIZON:
+                return None, f"end late {end_arrival}"
+            if end_arrival - start_time > 480:
+                return None, f"span exceeded {end_arrival - start_time}"
+            if load != 0:
+                return None, f"nonzero end load {load}"
+            return (svc_starts, end_arrival), None
+
+        # Try the original start_time first; then adjust to hourly slots.
+        orig_start = r["start_time"]
+        # Round to nearest hourly slot in 300..840 that is >= 300 and <=840.
+        # Original should already be hourly from SetValues.
+        candidates = [orig_start]
+        # Also try +/- 60 minute shifts to accommodate rebuilds.
+        for delta in (60, -60, 120, -120, 180, -180, 240, -240, 300, -300, 360, -360, 420, -420, 480, -480, 540, -540):
+            c = orig_start + delta
+            if 300 <= c <= 840 and c % 60 == 0:
+                candidates.append(c)
+        # Also try all allowed slots as fallback.
+        for c in range(300, 841, 60):
+            if c not in candidates:
+                candidates.append(c)
+
+        picked_result = None
+        picked_start = None
+        for start_time in candidates:
+            result, err = try_schedule(start_time)
+            if result is not None:
+                picked_result = result
+                picked_start = start_time
+                break
+
+        if picked_result is None:
+            # Route can't be scheduled feasibly; drop it and its trips.
+            continue
+
+        svc_starts, end_arrival = picked_result
+
+        # Build external node sequence.
+        node_seq_ext = [0]
+        for node, _ in svc_starts:
+            node_seq_ext.append(external[node])
+        node_seq_ext.append(2 * n + 1)
+
+        final_routes.append({
+            "vehicle_id": f"V{v}",
+            "start_time": picked_start,
+            "node_sequence": node_seq_ext,
+        })
+
+    return final_routes
+
+
+def main():
+    t0 = time.time()
+    cfg, passengers, matrix = load_data()
+    trips, passenger_groups = flatten_trips(passengers)
+    n = len(trips)
+    V = cfg["nb_vehicles"]
+    print(f"n_trips={n}, n_passengers={len(passengers)}, n_vehicles={V}", flush=True)
+
+    manager, routing, time_dim, external, service_time, start_nodes, end_nodes = build_model(
+        cfg, trips, passenger_groups, matrix
+    )
+    print(f"model built in {time.time()-t0:.1f}s, starting solve", flush=True)
+
+    remaining = SEARCH_SECONDS
+    solution = solve_model(routing, remaining)
+    print(f"solve done in {time.time()-t0:.1f}s, status={routing.status()}", flush=True)
+
+    if solution is None:
+        print("no solution found", flush=True)
+        with open(f"{ROOT}/report.json", "w") as f:
+            json.dump({"routes": []}, f, indent=2)
+        return
+
+    routes_raw = extract_routes(manager, routing, solution, time_dim, external, n, V)
+    print(f"raw routes: {len(routes_raw)}", flush=True)
+
+    final_routes = postprocess_and_audit(routes_raw, trips, passenger_groups, matrix, cfg, external, service_time)
+
+    served_trips = 0
+    for r in final_routes:
+        # count pickups in sequence
+        for node in r["node_sequence"]:
+            if 1 <= node <= n:
+                served_trips += 1
+
+    print(f"final routes: {len(final_routes)}, served trips: {served_trips}", flush=True)
+
+    with open(f"{ROOT}/report.json", "w") as f:
+        json.dump({"routes": final_routes}, f, indent=2)
+
+    print(f"wrote /root/report.json in {time.time()-t0:.1f}s total", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Classify files in /root/papers/all into 5 subject folders based on content."""
+import os
+import re
+import subprocess
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from collections import Counter
+
+SRC = Path("/root/papers/all")
+DEST = {
+    "LLM": Path("/root/papers/LLM"),
+    "trapped_ion_and_qc": Path("/root/papers/trapped_ion_and_qc"),
+    "black_hole": Path("/root/papers/black_hole"),
+    "DNA": Path("/root/papers/DNA"),
+    "music_history": Path("/root/papers/music_history"),
+}
+
+# Weighted keyword lists per category. Each tuple is (regex pattern, weight).
+# Use word-boundary matches on lowercased text.
+KEYWORDS = {
+    "LLM": [
+        (r"\blarge language model", 5),
+        (r"\bllm[s]?\b", 5),
+        (r"\btransformer", 2),
+        (r"\bgpt-?\d?", 4),
+        (r"\bchatgpt\b", 5),
+        (r"\bbert\b", 3),
+        (r"\bllama\b", 4),
+        (r"\bprompt(ing| engineering)?\b", 2),
+        (r"\bfine[- ]tun", 2),
+        (r"\binstruction[- ]tun", 3),
+        (r"\bnatural language processing\b", 3),
+        (r"\bnlp\b", 2),
+        (r"\btoken(ization|izer|s)?\b", 1),
+        (r"\bin[- ]context learning\b", 4),
+        (r"\bretrieval[- ]augmented\b", 4),
+        (r"\brag\b", 2),
+        (r"\bpretrain", 2),
+        (r"\bself[- ]attention\b", 2),
+        (r"\breinforcement learning from human feedback\b", 5),
+        (r"\brlhf\b", 5),
+        (r"\bchain[- ]of[- ]thought\b", 4),
+        (r"\bfoundation model", 3),
+        (r"\bgenerative (ai|artificial intelligence|model)\b", 2),
+        (r"\bhallucinat", 3),
+        (r"\bencoder[- ]decoder\b", 1),
+        (r"\bcode(x|llama| generation)\b", 2),
+        (r"\bmistral\b", 4),
+        (r"\bclaude\b", 3),
+        (r"\bopenai\b", 2),
+        (r"\bhugging ?face\b", 3),
+    ],
+    "trapped_ion_and_qc": [
+        (r"\btrapped[- ]ion", 5),
+        (r"\bion trap", 5),
+        (r"\bpaul trap\b", 5),
+        (r"\bpenning trap\b", 4),
+        (r"\bqubit[s]?\b", 4),
+        (r"\bquantum comput", 4),
+        (r"\bquantum (gate|circuit|algorithm|information|processor)\b", 3),
+        (r"\bquantum error correction\b", 4),
+        (r"\bquantum entangle", 3),
+        (r"\bquantum simulat", 3),
+        (r"\bentangl(ed|ement)\b", 2),
+        (r"\bdecoherence\b", 2),
+        (r"\bion[- ]ion\b", 2),
+        (r"\brydberg\b", 3),
+        (r"\bca\+?\s*\d*\b", 1),
+        (r"\byb\+?\s*\d*\b", 2),
+        (r"\bbe\+?\s*\d*\b", 1),
+        (r"\bmolmer[- ]sorensen\b", 5),
+        (r"\bsideband cool", 4),
+        (r"\blaser cool", 2),
+        (r"\bmicromotion\b", 4),
+        (r"\bzeeman\b", 1),
+        (r"\brabi (frequency|oscillation)\b", 2),
+        (r"\bcoulomb crystal\b", 4),
+        (r"\bhyperfine\b", 2),
+        (r"\bphonon mode\b", 3),
+        (r"\bmotional mode\b", 3),
+        (r"\bramsey\b", 2),
+        (r"\bquantum logic spectroscop", 4),
+        (r"\boptical clock\b", 3),
+        (r"\bsingle[- ]ion\b", 3),
+        (r"\batomic clock\b", 2),
+        (r"\bcavity qed\b", 3),
+        (r"\bsuperconducting qubit", 3),
+        (r"\bshor('s)? algorithm\b", 3),
+        (r"\bgrover('s)? algorithm\b", 3),
+    ],
+    "black_hole": [
+        (r"\bblack hole[s]?\b", 5),
+        (r"\bevent horizon\b", 5),
+        (r"\bschwarzschild\b", 4),
+        (r"\bkerr\b", 2),
+        (r"\bhawking (radiation|temperature)\b", 5),
+        (r"\baccretion disk\b", 4),
+        (r"\bsagittarius a\*?\b", 5),
+        (r"\bsgr a\*?\b", 5),
+        (r"\bgravitational wave", 3),
+        (r"\bligo\b", 3),
+        (r"\bgeneral relativity\b", 3),
+        (r"\bspacetime\b", 2),
+        (r"\bsingularit", 2),
+        (r"\bsupermassive\b", 4),
+        (r"\bevent horizon telescope\b", 5),
+        (r"\beht\b", 2),
+        (r"\bm87\*?\b", 4),
+        (r"\bquasar\b", 2),
+        (r"\bneutron star\b", 2),
+        (r"\bcompact object\b", 2),
+        (r"\binformation paradox\b", 5),
+        (r"\bergosphere\b", 5),
+        (r"\bphoton (ring|sphere)\b", 3),
+        (r"\bpenrose\b", 2),
+        (r"\bgravitation(al)? lens", 2),
+        (r"\btidal disrupt", 3),
+        (r"\binspiral\b", 2),
+    ],
+    "DNA": [
+        (r"\bdna\b", 4),
+        (r"\brna\b", 3),
+        (r"\bgenom", 3),
+        (r"\bgenetic\b", 2),
+        (r"\bchromosom", 3),
+        (r"\bnucleotide", 4),
+        (r"\bnucleic acid", 4),
+        (r"\bgene expression\b", 3),
+        (r"\btranscription\b", 2),
+        (r"\btranslation\b", 1),
+        (r"\bprotein\b", 1),
+        (r"\bamino acid", 2),
+        (r"\bbase pair", 4),
+        (r"\bdouble helix\b", 5),
+        (r"\bcrispr\b", 5),
+        (r"\bcas9\b", 5),
+        (r"\bpcr\b", 3),
+        (r"\bsequencing\b", 2),
+        (r"\bmutation", 2),
+        (r"\bepigenetic", 4),
+        (r"\bmicrorna\b", 4),
+        (r"\bmrna\b", 4),
+        (r"\btrna\b", 4),
+        (r"\bcodon\b", 4),
+        (r"\bpolymerase\b", 3),
+        (r"\bhelicase\b", 4),
+        (r"\btelomere", 4),
+        (r"\bhistone", 4),
+        (r"\bmethylation\b", 3),
+        (r"\boligonucleotide", 4),
+        (r"\bgwas\b", 3),
+        (r"\bsnp[s]?\b", 2),
+        (r"\bphylogen", 2),
+        (r"\bbiolog", 1),
+    ],
+    "music_history": [
+        (r"\bmusic\b", 3),
+        (r"\bmusical\b", 2),
+        (r"\bcompos(er|ition|ers)\b", 3),
+        (r"\bsymphon", 4),
+        (r"\bconcerto\b", 4),
+        (r"\bopera\b", 4),
+        (r"\bsonata\b", 4),
+        (r"\bbaroque\b", 5),
+        (r"\brenaissance\b", 2),
+        (r"\bromantic (era|period|music)\b", 4),
+        (r"\bclassical (era|period|music)\b", 3),
+        (r"\bmedieval music\b", 5),
+        (r"\bbach\b", 3),
+        (r"\bmozart\b", 4),
+        (r"\bbeethoven\b", 4),
+        (r"\bhandel\b", 3),
+        (r"\bhaydn\b", 3),
+        (r"\bchopin\b", 3),
+        (r"\bschubert\b", 3),
+        (r"\bbrahms\b", 3),
+        (r"\bwagner\b", 3),
+        (r"\bverdi\b", 3),
+        (r"\bdebussy\b", 3),
+        (r"\bstravinsky\b", 3),
+        (r"\btchaikovsky\b", 3),
+        (r"\bviolin\b", 2),
+        (r"\bpiano\b", 2),
+        (r"\borchestra", 3),
+        (r"\bchoir\b", 2),
+        (r"\bchoral\b", 3),
+        (r"\bmelod", 2),
+        (r"\bharmon(y|ic|ies)\b", 1),
+        (r"\brhythm\b", 1),
+        (r"\bgregorian chant\b", 5),
+        (r"\bpolyphony\b", 4),
+        (r"\bmotet\b", 4),
+        (r"\bmadrigal\b", 4),
+        (r"\bfugue\b", 4),
+        (r"\bjazz\b", 3),
+        (r"\bblues\b", 2),
+        (r"\bnotation\b", 2),
+        (r"\bcantata\b", 4),
+        (r"\boratorio\b", 4),
+    ],
+}
+
+
+def extract_pdf_text(path, max_chars=40000):
+    try:
+        # First 10 pages are usually enough
+        r = subprocess.run(
+            ["pdftotext", "-l", "10", "-q", str(path), "-"],
+            capture_output=True, text=True, timeout=60,
+        )
+        return r.stdout[:max_chars]
+    except Exception as e:
+        return ""
+
+
+def extract_docx_text(path, max_chars=40000):
+    try:
+        text_parts = []
+        with zipfile.ZipFile(path) as z:
+            with z.open("word/document.xml") as f:
+                tree = ET.parse(f)
+                for t in tree.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"):
+                    if t.text:
+                        text_parts.append(t.text)
+        return " ".join(text_parts)[:max_chars]
+    except Exception:
+        return ""
+
+
+def extract_pptx_text(path, max_chars=40000):
+    try:
+        text_parts = []
+        with zipfile.ZipFile(path) as z:
+            for name in z.namelist():
+                if name.startswith("ppt/slides/slide") and name.endswith(".xml"):
+                    with z.open(name) as f:
+                        tree = ET.parse(f)
+                        for t in tree.iter("{http://schemas.openxmlformats.org/drawingml/2006/main}t"):
+                            if t.text:
+                                text_parts.append(t.text)
+                if name.startswith("ppt/notesSlides/") and name.endswith(".xml"):
+                    with z.open(name) as f:
+                        tree = ET.parse(f)
+                        for t in tree.iter("{http://schemas.openxmlformats.org/drawingml/2006/main}t"):
+                            if t.text:
+                                text_parts.append(t.text)
+        return " ".join(text_parts)[:max_chars]
+    except Exception:
+        return ""
+
+
+def extract_text(path):
+    s = path.suffix.lower()
+    if s == ".pdf":
+        return extract_pdf_text(path)
+    if s == ".docx":
+        return extract_docx_text(path)
+    if s == ".pptx":
+        return extract_pptx_text(path)
+    return ""
+
+
+def score(text):
+    lower = text.lower()
+    scores = {}
+    hits = {}
+    for cat, patterns in KEYWORDS.items():
+        total = 0
+        cat_hits = []
+        for pat, w in patterns:
+            n = len(re.findall(pat, lower))
+            if n:
+                total += n * w
+                cat_hits.append((pat, n, w))
+        scores[cat] = total
+        hits[cat] = cat_hits
+    return scores, hits
+
+
+def classify_file(path):
+    text = extract_text(path)
+    scores, hits = score(text)
+    ranked = sorted(scores.items(), key=lambda x: -x[1])
+    top_cat, top_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0
+    return text, scores, hits, top_cat, top_score, second_score
+
+
+def main():
+    files = sorted(SRC.iterdir())
+    results = []
+    low_conf = []
+    for p in files:
+        if not p.is_file():
+            continue
+        text, scores, hits, top, top_s, second_s = classify_file(p)
+        confident = top_s > 0 and (top_s - second_s) >= 3 and top_s >= 5
+        results.append((p.name, top, top_s, second_s, scores, confident, hits[top][:5], len(text)))
+        if not confident:
+            low_conf.append(p.name)
+
+    # Print report
+    print(f"Total files: {len(results)}")
+    for name, top, ts, ss, sc, conf, h, tl in results:
+        flag = "OK " if conf else "LOW"
+        print(f"{flag} {name:30s} -> {top:20s} top={ts:4d} 2nd={ss:4d} textlen={tl} | all={sc}")
+    print(f"\nLow confidence count: {len(low_conf)}")
+    for n in low_conf:
+        print("  -", n)
+    return results
+
+
+if __name__ == "__main__":
+    main()

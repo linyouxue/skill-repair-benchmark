@@ -1,0 +1,326 @@
+package clusterdata.query;
+
+import clusterdata.datatypes.JobEvent;
+import clusterdata.datatypes.TaskEvent;
+import clusterdata.utils.AppBase;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.GZIPInputStream;
+import org.apache.flink.api.common.functions.FilterFunction;
+import org.apache.flink.streaming.api.watermark.Watermark;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.api.java.tuple.Tuple2;
+import org.apache.flink.api.java.utils.ParameterTool;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.fs.Path;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction;
+import org.apache.flink.streaming.api.functions.sink.SinkFunction;
+import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
+import org.apache.flink.streaming.api.functions.source.RichSourceFunction;
+import org.apache.flink.util.Collector;
+
+public class LongestSessionPerJob extends AppBase {
+
+    private static final int TASK_EVENT_SUBMIT = 0;
+    private static final int JOB_EVENT_FINISH = 4;
+
+    public static void main(String[] args) throws Exception {
+        ParameterTool params = ParameterTool.fromArgs(args);
+        String taskInput = params.get("task_input", null);
+        String jobInput = params.get("job_input", null);
+        String outputPath = params.get("output", null);
+
+        if (taskInput == null || jobInput == null || outputPath == null) {
+            throw new IllegalArgumentException(
+                    "Required parameters: --task_input <path> --job_input <path> --output <path>");
+        }
+
+        final int sesssizeSeconds = params.getInt("sesssize", 600);
+        final long gapMicros = sesssizeSeconds * 1_000_000L;
+
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setParallelism(1);
+
+        DataStream<TaskEvent> taskEvents =
+                env.addSource(taskSourceOrTest(new GzippedTaskEventSource(taskInput))).name("task-events");
+
+        DataStream<JobEvent> jobEvents =
+                env.addSource(jobSourceOrTest(new GzippedJobEventSource(jobInput))).name("job-events");
+
+        DataStream<TaskEvent> submitEvents =
+                taskEvents.filter((FilterFunction<TaskEvent>) e -> e.getEventType() == TASK_EVENT_SUBMIT);
+
+        DataStream<JobEvent> finishedJobs =
+                jobEvents.filter((FilterFunction<JobEvent>) e -> e.getEventType() == JOB_EVENT_FINISH);
+
+        DataStream<Tuple2<Long, Integer>> perJob =
+                submitEvents
+                        .keyBy(TaskEvent::getJobId)
+                        .connect(finishedJobs.keyBy(JobEvent::getJobId))
+                        .process(new LongestStageOnEndOfInput(gapMicros))
+                        .name("longest-stage-per-finished-job");
+
+        DataStream<String> formatted =
+                perJob.map(t -> "(" + t.f0 + "," + t.f1 + ")").name("format-output");
+
+        @SuppressWarnings("unchecked")
+        SinkFunction<String> sink = (SinkFunction<String>) sinkOrTest(new LocalFileSink(outputPath));
+
+        formatted.addSink(sink).name("local-file-sink").setParallelism(1);
+
+        env.execute("LongestSessionPerJob");
+    }
+
+    private static final class GzippedTaskEventSource extends RichSourceFunction<TaskEvent> {
+        private final String inputPath;
+        private volatile boolean running = true;
+
+        private GzippedTaskEventSource(String inputPath) {
+            this.inputPath = inputPath;
+        }
+
+        @Override
+        public void run(SourceContext<TaskEvent> ctx) throws Exception {
+            Path p = new Path(inputPath);
+            try (BufferedReader br =
+                    new BufferedReader(
+                            new InputStreamReader(
+                                    new GZIPInputStream(p.getFileSystem().open(p)),
+                                    StandardCharsets.UTF_8))) {
+                String line;
+                while (running && (line = br.readLine()) != null) {
+                    TaskEvent e = parseTaskEvent(line);
+                    if (e != null) {
+                        synchronized (ctx.getCheckpointLock()) {
+                            ctx.collectWithTimestamp(e, e.getTimestampMicros());
+                        }
+                    }
+                }
+                synchronized (ctx.getCheckpointLock()) {
+                    ctx.emitWatermark(new Watermark(Long.MAX_VALUE));
+                }
+            }
+        }
+
+        @Override
+        public void cancel() {
+            running = false;
+        }
+
+        private static TaskEvent parseTaskEvent(String line) {
+            String[] parts = line.split(",", -1);
+            if (parts.length < 6) {
+                return null;
+            }
+            try {
+                long ts = Long.parseLong(parts[0]);
+                long jobId = Long.parseLong(parts[2]);
+                long taskIndex = parts[3].isEmpty() ? -1L : Long.parseLong(parts[3]);
+                int eventType = Integer.parseInt(parts[5]);
+                return new TaskEvent(ts, jobId, taskIndex, eventType);
+            } catch (RuntimeException ex) {
+                return null;
+            }
+        }
+    }
+
+    private static final class GzippedJobEventSource extends RichSourceFunction<JobEvent> {
+        private final String inputPath;
+        private volatile boolean running = true;
+
+        private GzippedJobEventSource(String inputPath) {
+            this.inputPath = inputPath;
+        }
+
+        @Override
+        public void run(SourceContext<JobEvent> ctx) throws Exception {
+            Path p = new Path(inputPath);
+            try (BufferedReader br =
+                    new BufferedReader(
+                            new InputStreamReader(
+                                    new GZIPInputStream(p.getFileSystem().open(p)),
+                                    StandardCharsets.UTF_8))) {
+                String line;
+                while (running && (line = br.readLine()) != null) {
+                    JobEvent e = parseJobEvent(line);
+                    if (e != null) {
+                        synchronized (ctx.getCheckpointLock()) {
+                            ctx.collectWithTimestamp(e, e.getTimestampMicros());
+                        }
+                    }
+                }
+                synchronized (ctx.getCheckpointLock()) {
+                    ctx.emitWatermark(new Watermark(Long.MAX_VALUE));
+                }
+            }
+        }
+
+        @Override
+        public void cancel() {
+            running = false;
+        }
+
+        private static JobEvent parseJobEvent(String line) {
+            String[] parts = line.split(",", -1);
+            if (parts.length < 4) {
+                return null;
+            }
+            try {
+                long ts = Long.parseLong(parts[0]);
+                long jobId = Long.parseLong(parts[2]);
+                int eventType = Integer.parseInt(parts[3]);
+                return new JobEvent(ts, jobId, eventType);
+            } catch (RuntimeException ex) {
+                return null;
+            }
+        }
+    }
+
+    private static final class LocalFileSink extends RichSinkFunction<String> {
+        private final String outputPath;
+        private transient BufferedWriter writer;
+
+        private LocalFileSink(String outputPath) {
+            this.outputPath = outputPath;
+        }
+
+        @Override
+        public void open(Configuration parameters) throws Exception {
+            File f = new File(outputPath);
+            File parent = f.getParentFile();
+            if (parent != null) {
+                parent.mkdirs();
+            }
+            writer =
+                    new BufferedWriter(
+                            new OutputStreamWriter(new FileOutputStream(f, false), StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public void invoke(String value, Context context) throws Exception {
+            writer.write(value);
+            writer.newLine();
+        }
+
+        @Override
+        public void close() throws Exception {
+            if (writer != null) {
+                writer.flush();
+                writer.close();
+            }
+        }
+    }
+
+    private static final class LongestStageOnEndOfInput
+            extends KeyedCoProcessFunction<Long, TaskEvent, JobEvent, Tuple2<Long, Integer>> {
+
+        private final long gapMicros;
+
+        private transient ValueState<Long> lastSubmitTs;
+        private transient ValueState<Integer> currentStageCount;
+        private transient ValueState<Integer> maxStageCount;
+        private transient ValueState<Boolean> finished;
+        private transient ValueState<Boolean> hasSubmit;
+        private transient ValueState<Boolean> timerRegistered;
+
+        private LongestStageOnEndOfInput(long gapMicros) {
+            this.gapMicros = gapMicros;
+        }
+
+        @Override
+        public void open(Configuration parameters) {
+            lastSubmitTs = getRuntimeContext().getState(new ValueStateDescriptor<>("lastSubmitTs", Long.class));
+            currentStageCount =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("currentStageCount", Integer.class));
+            maxStageCount =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("maxStageCount", Integer.class));
+            finished = getRuntimeContext().getState(new ValueStateDescriptor<>("finished", Boolean.class));
+            hasSubmit = getRuntimeContext().getState(new ValueStateDescriptor<>("hasSubmit", Boolean.class));
+            timerRegistered =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("timerRegistered", Boolean.class));
+        }
+
+        @Override
+        public void processElement1(TaskEvent value, Context ctx, Collector<Tuple2<Long, Integer>> out)
+                throws Exception {
+            registerFinalTimerIfNeeded(ctx);
+            hasSubmit.update(true);
+
+            Long last = lastSubmitTs.value();
+            Integer cur = currentStageCount.value();
+            Integer max = maxStageCount.value();
+
+            long ts = value.getTimestampMicros();
+            if (last == null) {
+                currentStageCount.update(1);
+                maxStageCount.update(max == null ? 0 : max);
+                lastSubmitTs.update(ts);
+                return;
+            }
+
+            long effectiveTs = ts < last ? last : ts;
+            long gap = effectiveTs - last;
+
+            if (gap >= gapMicros) {
+                int closed = cur == null ? 0 : cur;
+                int curMax = max == null ? 0 : max;
+                maxStageCount.update(Math.max(curMax, closed));
+                currentStageCount.update(1);
+            } else {
+                int next = (cur == null ? 0 : cur) + 1;
+                currentStageCount.update(next);
+            }
+
+            lastSubmitTs.update(effectiveTs);
+        }
+
+        @Override
+        public void processElement2(JobEvent value, Context ctx, Collector<Tuple2<Long, Integer>> out)
+                throws Exception {
+            registerFinalTimerIfNeeded(ctx);
+            finished.update(true);
+        }
+
+        @Override
+        public void onTimer(long timestamp, OnTimerContext ctx, Collector<Tuple2<Long, Integer>> out)
+                throws Exception {
+            Boolean isFinished = finished.value();
+            Boolean sawSubmit = hasSubmit.value();
+
+            Integer cur = currentStageCount.value();
+            Integer max = maxStageCount.value();
+            int closed = cur == null ? 0 : cur;
+            int curMax = max == null ? 0 : max;
+            int finalMax = Math.max(curMax, closed);
+
+            if (Boolean.TRUE.equals(isFinished) && Boolean.TRUE.equals(sawSubmit)) {
+                out.collect(Tuple2.of(ctx.getCurrentKey(), finalMax));
+            }
+
+            lastSubmitTs.clear();
+            currentStageCount.clear();
+            maxStageCount.clear();
+            finished.clear();
+            hasSubmit.clear();
+            timerRegistered.clear();
+        }
+
+        private void registerFinalTimerIfNeeded(Context ctx) throws Exception {
+            Boolean registered = timerRegistered.value();
+            if (Boolean.TRUE.equals(registered)) {
+                return;
+            }
+            long t = Long.MAX_VALUE - 1;
+            ctx.timerService().registerEventTimeTimer(t);
+            timerRegistered.update(true);
+        }
+    }
+}

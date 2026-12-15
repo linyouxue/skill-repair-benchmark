@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Expected-vs-actual check for the Flink job output."""
+import gzip
+import collections
+
+TASK = "/app/workspace/data/task_events/part-00001-of-00500.csv.gz"
+JOB = "/app/workspace/data/job_events/part-00001-of-00500.csv.gz"
+OUT = "/tmp/out.txt"
+GAP_US = 600 * 1_000_000  # 10 minutes in microseconds
+
+# Load submits grouped by jobId, sorted by time
+submits = collections.defaultdict(list)
+with gzip.open(TASK, "rt") as f:
+    for line in f:
+        p = line.rstrip("\n").split(",")
+        if len(p) < 6:
+            continue
+        if int(p[5]) != 0:  # SUBMIT only
+            continue
+        submits[int(p[2])].append(int(p[0]))
+
+# Terminal jobs
+terminal_jobs = set()
+with gzip.open(JOB, "rt") as f:
+    for line in f:
+        p = line.rstrip("\n").split(",")
+        if len(p) < 4:
+            continue
+        et = int(p[3])
+        if et in (3, 4, 5, 6):
+            terminal_jobs.add(int(p[2]))
+
+# Compute expected max per job
+expected = {}
+for jid, ts_list in submits.items():
+    if jid not in terminal_jobs:
+        continue
+    ts_list.sort()
+    best = 0
+    cur = 0
+    prev = None
+    for t in ts_list:
+        if prev is None or t - prev <= GAP_US:
+            cur += 1
+        else:
+            cur = 1
+        if cur > best:
+            best = cur
+        prev = t
+    expected[jid] = best
+
+# Load actual output
+actual = {}
+with open(OUT) as f:
+    for line in f:
+        line = line.strip().strip("()")
+        if not line:
+            continue
+        a, b = line.split(",")
+        actual[int(a)] = int(b)
+
+print(f"expected count: {len(expected)}, actual count: {len(actual)}")
+only_expected = set(expected) - set(actual)
+only_actual = set(actual) - set(expected)
+diffs = {jid: (expected[jid], actual[jid]) for jid in expected.keys() & actual.keys() if expected[jid] != actual[jid]}
+print(f"only in expected: {len(only_expected)}, only in actual: {len(only_actual)}, value diffs: {len(diffs)}")
+for jid in list(only_expected)[:5]:
+    print(f"  only expected: job {jid} -> {expected[jid]}")
+for jid in list(only_actual)[:5]:
+    print(f"  only actual: job {jid} -> {actual[jid]}")
+for jid, (e, a) in list(diffs.items())[:10]:
+    print(f"  diff job {jid}: expected={e} actual={a}")

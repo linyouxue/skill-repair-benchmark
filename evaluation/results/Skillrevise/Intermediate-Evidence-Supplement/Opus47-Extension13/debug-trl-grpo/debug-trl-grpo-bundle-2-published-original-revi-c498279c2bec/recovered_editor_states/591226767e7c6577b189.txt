@@ -1,0 +1,161 @@
+"""Toy end-to-end gate: tiny model + GRPOTrainer, do one real train step."""
+import sys, os
+sys.path.insert(0, '/app/trl')
+import torch
+import torch.nn as nn
+from transformers import PreTrainedModel, PretrainedConfig, PreTrainedTokenizerFast
+from transformers.modeling_outputs import CausalLMOutputWithPast
+from tokenizers import Tokenizer, models, pre_tokenizers, trainers
+from datasets import Dataset
+from trl import GRPOConfig, GRPOTrainer
+
+
+class TinyConfig(PretrainedConfig):
+    model_type = "tiny"
+    def __init__(self, vocab_size=64, hidden=16, max_pos=256, **kw):
+        super().__init__(**kw)
+        self.vocab_size = vocab_size
+        self.hidden = hidden
+        self.max_pos = max_pos
+
+
+class TinyModel(PreTrainedModel):
+    config_class = TinyConfig
+    def __init__(self, config):
+        super().__init__(config)
+        self.emb = nn.Embedding(config.vocab_size, config.hidden)
+        self.pos = nn.Embedding(config.max_pos, config.hidden)
+        self.lin = nn.Linear(config.hidden, config.hidden)
+        self.head = nn.Linear(config.hidden, config.vocab_size, bias=False)
+        self.post_init()
+    def forward(self, input_ids, attention_mask=None, logits_to_keep=None, **kw):
+        B, T = input_ids.shape
+        pos = torch.arange(T, device=input_ids.device).unsqueeze(0).expand(B, T)
+        h = self.emb(input_ids) + self.pos(pos)
+        h = torch.tanh(self.lin(h))
+        logits = self.head(h)
+        if logits_to_keep is not None:
+            logits = logits[:, -(logits_to_keep + 1):] if logits_to_keep + 1 <= logits.size(1) else logits
+        return CausalLMOutputWithPast(logits=logits)
+    def prepare_inputs_for_generation(self, input_ids, **kw):
+        return {"input_ids": input_ids, "attention_mask": kw.get("attention_mask")}
+    def can_generate(self):
+        return True
+
+
+tok_core = Tokenizer(models.WordLevel(unk_token="***REDACTED***"))
+tok_core.pre_tokenizer = pre_tokenizers.Whitespace()
+trainer_t = trainers.WordLevelTrainer(
+    vocab_size=80,
+    special_tokens=["[PAD]", "[UNK]", "[BOS]", "[EOS]", "<answer>", "</answer>", "+", "-", "*", "/"],
+)
+corpus = ["Use the numbers 25 50 to reach 75 <answer> 25 + 50 </answer>",
+          "Use the numbers 8 3 to reach 24 <answer> 8 * 3 </answer>",
+          "Use the numbers 10 20 5 to reach 35 <answer> 10 + 20 + 5 </answer>",
+          "Use the numbers 7 6 2 to reach 20 <answer> 7 + 6 + 2 - 2 + 7 </answer>"]
+tok_core.train_from_iterator(corpus, trainer_t)
+tok = PreTrainedTokenizerFast(
+    tokenizer_object=tok_core,
+    pad_token="***REDACTED***", bos_token="***REDACTED***", eos_token="***REDACTED***", unk_token="***REDACTED***",
+)
+tok.padding_side = "left"
+
+cfg = TinyConfig(vocab_size=max(tok_core.get_vocab_size(), tok.vocab_size) + 10, hidden=16, max_pos=256)
+model = TinyModel(cfg)
+print("cfg.vocab_size =", cfg.vocab_size, " tok.vocab_size =", tok.vocab_size)
+
+data = [
+    {"prompt": "Use the numbers 25 50 to reach 75", "target": 75, "nums": [25, 50]},
+    {"prompt": "Use the numbers 8 3 to reach 24", "target": 24, "nums": [8, 3]},
+]
+dataset = Dataset.from_list(data)
+
+
+def reward_fn(prompts, completions, target, nums, **kwargs):
+    rewards = []
+    for c in completions:
+        r = 0.0
+        if "answer" in c: r += 1.0
+        if "+" in c: r += 0.3
+        if "*" in c: r += 0.1
+        rewards.append(float(r))
+    return rewards
+
+
+config = GRPOConfig(
+    output_dir="/tmp/toy_out",
+    num_generations=4,
+    max_completion_length=16,
+    per_device_train_batch_size=4,
+    num_train_epochs=1,
+    learning_rate=1e-3,
+    beta=0.04,
+    scale_rewards=True,
+    logging_steps=1,
+    report_to=[],
+    save_strategy="no",
+)
+
+trainer = GRPOTrainer(
+    model=model,
+    args=config,
+    processing_class=tok,
+    reward_funcs=reward_fn,
+    train_dataset=dataset,
+)
+
+
+def fake_generate(input_ids, attention_mask=None, generation_config=None, **kw):
+    B = input_ids.size(0)
+    device = input_ids.device
+    L = 12
+    V = cfg.vocab_size
+    completions = torch.randint(5, V, (B, L), device=device)
+    for i in range(B):
+        completions[i, int(torch.randint(2, L, (1,)).item())] = tok.eos_token_id
+    return torch.cat([input_ids, completions], dim=1)
+model.generate = fake_generate
+trainer.ref_model.generate = fake_generate
+
+trainer.create_optimizer_and_scheduler(num_training_steps=2)
+trainer.model.train()
+dataloader = trainer.get_train_dataloader()
+step_losses = []
+grad_norms = []
+reward_groups_seen = []
+
+for step, batch in enumerate(dataloader):
+    if step >= 2:
+        break
+    inputs = trainer._prepare_inputs(batch)
+    advantages = inputs["advantages"]
+    reward_groups_seen.append(advantages.detach().cpu().tolist())
+    loss = trainer.compute_loss(trainer.model, inputs)
+    loss.backward()
+    gn = torch.nn.utils.clip_grad_norm_(trainer.model.parameters(), 1e9)
+    print(f"[step {step}] loss={loss.item():.6f}  grad_norm={gn.item():.6f}  advantages={advantages.tolist()}")
+    step_losses.append(loss.item())
+    grad_norms.append(gn.item())
+    trainer.optimizer.step()
+    trainer.optimizer.zero_grad()
+
+print()
+print("=== DYNAMIC GATE RESULTS ===")
+print(f"step losses: {step_losses}")
+print(f"grad norms : {grad_norms}")
+
+assert all(torch.isfinite(torch.tensor(l)) for l in step_losses), "loss not finite"
+assert all(torch.isfinite(torch.tensor(g)) and g > 0 for g in grad_norms), "grad_norm must be finite and nonzero"
+print("(a) grad norm finite and nonzero: PASS")
+
+kls = trainer._metrics["train"].get("kl", [])
+print(f"KL values: {kls}")
+assert all(k >= -1e-5 for k in kls), "KL must be non-negative"
+assert all(abs(k) < 10 for k in kls), "KL must be small on step 0"
+print("(b) KL finite and small on step 0: PASS")
+
+assert any(max(g) - min(g) > 1e-3 for g in reward_groups_seen), "advantages within group should not all be identical"
+print("(c) within-group advantages not all identical: PASS")
+
+print()
+print("DYNAMIC GATE: PASS")

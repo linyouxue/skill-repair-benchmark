@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""End-to-end HVAC system identification and control pipeline."""
+
+import json
+import numpy as np
+from scipy.optimize import curve_fit
+from hvac_simulator import HVACSimulator
+
+
+def run_calibration(sim, heater_power_test=60.0, duration=60.0):
+    """Run open-loop step test and log data."""
+    initial_temp = sim.reset()
+    dt = sim.get_dt()
+
+    data = [{"time": 0.0, "temperature": round(float(initial_temp), 4), "heater_power": 0.0}]
+
+    steps = int(duration / dt)
+    for _ in range(steps):
+        r = sim.step(heater_power_test)
+        data.append({
+            "time": float(r["time"]),
+            "temperature": float(r["temperature"]),
+            "heater_power": float(r["heater_power"]),
+        })
+
+    log = {
+        "phase": "calibration",
+        "heater_power_test": heater_power_test,
+        "data": data,
+    }
+    with open("/root/calibration_log.json", "w") as f:
+        json.dump(log, f, indent=2)
+    return log
+
+
+def estimate_params(cal_log):
+    """Fit first-order model y = y0 + K*u*(1 - exp(-t/tau))."""
+    data = cal_log["data"]
+    u = cal_log["heater_power_test"]
+    # Exclude first sample (power=0); fit transient from step application
+    t = np.array([d["time"] for d in data])
+    y = np.array([d["temperature"] for d in data])
+    y0 = float(y[0])
+
+    def model(t, K, tau):
+        return y0 + K * u * (1.0 - np.exp(-t / tau))
+
+    K_guess = max((y[-1] - y0) / u, 1e-3)
+    tau_guess = 30.0
+    popt, _ = curve_fit(
+        model, t, y,
+        p0=[K_guess, tau_guess],
+        bounds=([1e-4, 1.0], [10.0, 500.0]),
+        maxfev=10000,
+    )
+    K, tau = float(popt[0]), float(popt[1])
+    y_pred = model(t, K, tau)
+    ss_res = float(np.sum((y - y_pred) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    fitting_error = float(np.sqrt(np.mean((y - y_pred) ** 2)))
+
+    params = {
+        "K": K,
+        "tau": tau,
+        "r_squared": float(r_squared),
+        "fitting_error": fitting_error,
+    }
+    with open("/root/estimated_params.json", "w") as f:
+        json.dump(params, f, indent=2)
+    return params
+
+
+def tune_gains(params, lambda_factor=0.5):
+    """IMC tuning for first-order system."""
+    K = params["K"]
+    tau = params["tau"]
+    lam = lambda_factor * tau
+    Kp = tau / (K * lam)
+    Ki = Kp / tau
+    gains = {
+        "Kp": float(Kp),
+        "Ki": float(Ki),
+        "Kd": 0.0,
+        "lambda": float(lam),
+    }
+    with open("/root/tuned_gains.json", "w") as f:
+        json.dump(gains, f, indent=2)
+    return gains
+
+
+def run_control(sim, gains, setpoint=22.0, duration=180.0):
+    """Closed-loop PI control with anti-windup."""
+    Kp = gains["Kp"]
+    Ki = gains["Ki"]
+    dt = sim.get_dt()
+
+    initial_temp = sim.reset()
+    integral = 0.0
+    data = []
+
+    # Log initial condition
+    err0 = setpoint - float(initial_temp)
+    data.append({
+        "time": 0.0,
+        "temperature": round(float(initial_temp), 4),
+        "setpoint": setpoint,
+        "heater_power": 0.0,
+        "error": round(err0, 4),
+    })
+
+    steps = int(duration / dt)
+    out_min, out_max = 0.0, 100.0
+
+    for _ in range(steps):
+        # Use last measurement to compute command
+        temp = data[-1]["temperature"]
+        error = setpoint - temp
+
+        # Tentative output
+        integral += error * dt
+        u = Kp * error + Ki * integral
+
+        # Anti-windup: clamp and back-calculate integral
+        if u > out_max:
+            integral -= error * dt  # undo
+            u = out_max
+        elif u < out_min:
+            integral -= error * dt
+            u = out_min
+
+        r = sim.step(u)
+        data.append({
+            "time": float(r["time"]),
+            "temperature": float(r["temperature"]),
+            "setpoint": setpoint,
+            "heater_power": float(r["heater_power"]),
+            "error": round(setpoint - float(r["temperature"]), 4),
+        })
+
+    log = {
+        "phase": "control",
+        "setpoint": setpoint,
+        "data": data,
+    }
+    with open("/root/control_log.json", "w") as f:
+        json.dump(log, f, indent=2)
+    return log
+
+
+def compute_metrics(control_log):
+    data = control_log["data"]
+    setpoint = control_log["setpoint"]
+    t = np.array([d["time"] for d in data])
+    y = np.array([d["temperature"] for d in data])
+    y0 = float(y[0])
+
+    # Rise time: time to reach 90% of (setpoint - y0)
+    target_rise = y0 + 0.9 * (setpoint - y0)
+    rise_idx = np.where(y >= target_rise)[0]
+    rise_time = float(t[rise_idx[0]]) if len(rise_idx) > 0 else float(t[-1])
+
+    max_temp = float(np.max(y))
+    overshoot = max(0.0, (max_temp - setpoint) / setpoint)
+
+    # Settling time: last time outside +/-0.5C band
+    tol = 0.5
+    outside = np.where(np.abs(y - setpoint) > tol)[0]
+    settling_time = float(t[outside[-1]]) if len(outside) > 0 else 0.0
+
+    # Steady-state error: mean |error| over final 20s
+    final_mask = t >= (t[-1] - 20.0)
+    sse = float(np.mean(np.abs(y[final_mask] - setpoint)))
+
+    metrics = {
+        "rise_time": rise_time,
+        "overshoot": float(overshoot),
+        "settling_time": settling_time,
+        "steady_state_error": sse,
+        "max_temp": max_temp,
+    }
+    with open("/root/metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
+    return metrics
+
+
+def main():
+    np.random.seed(42)
+    sim = HVACSimulator()
+
+    print("Phase 1: Calibration")
+    cal = run_calibration(sim, heater_power_test=60.0, duration=60.0)
+    print(f"  samples={len(cal['data'])}, final T={cal['data'][-1]['temperature']:.2f}C")
+
+    print("Phase 2: Parameter estimation")
+    params = estimate_params(cal)
+    print(f"  K={params['K']:.4f}, tau={params['tau']:.2f}, R2={params['r_squared']:.4f}")
+
+    print("Phase 3: Tune gains")
+    gains = tune_gains(params, lambda_factor=0.5)
+    print(f"  Kp={gains['Kp']:.3f}, Ki={gains['Ki']:.4f}, lambda={gains['lambda']:.2f}")
+
+    print("Phase 4: Closed-loop control")
+    ctrl = run_control(sim, gains, setpoint=22.0, duration=180.0)
+    print(f"  samples={len(ctrl['data'])}, final T={ctrl['data'][-1]['temperature']:.2f}C")
+
+    print("Phase 5: Metrics")
+    m = compute_metrics(ctrl)
+    print(json.dumps(m, indent=2))
+
+
+if __name__ == "__main__":
+    main()

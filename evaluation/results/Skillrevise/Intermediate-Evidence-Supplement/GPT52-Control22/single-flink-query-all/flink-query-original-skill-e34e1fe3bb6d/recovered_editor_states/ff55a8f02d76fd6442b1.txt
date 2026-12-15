@@ -1,0 +1,209 @@
+package clusterdata.query;
+
+import clusterdata.datatypes.JobEvent;
+import clusterdata.datatypes.TaskEvent;
+import clusterdata.utils.AppBase;
+import clusterdata.utils.GzipJobEventSource;
+import clusterdata.utils.GzipTaskEventSource;
+import clusterdata.utils.LocalTextFileSink;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.common.functions.FilterFunction;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.api.java.tuple.Tuple2;
+import org.apache.flink.api.java.utils.ParameterTool;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction;
+import org.apache.flink.streaming.api.functions.sink.SinkFunction;
+import org.apache.flink.util.Collector;
+
+public class LongestSessionPerJob extends AppBase {
+
+    private static final int TASK_EVENT_SUBMIT = 0;
+    private static final int JOB_EVENT_FINISH = 4;
+
+    public static void main(String[] args) throws Exception {
+
+        ParameterTool params = ParameterTool.fromArgs(args);
+        String taskInput = params.get("task_input", null);
+        String jobInput = params.get("job_input", null);
+        String outputPath = params.get("output", null);
+        final int sesssize = params.getInt("sesssize", 600);
+
+        if (taskInput == null || jobInput == null || outputPath == null) {
+            throw new IllegalArgumentException("Required parameters: task_input, job_input, output");
+        }
+
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        DataStream<TaskEvent> taskEventsStream =
+                env.addSource(taskSourceOrTest(new GzipTaskEventSource(taskInput)))
+                        .name("task-events")
+                        .setParallelism(1)
+                        .assignTimestampsAndWatermarks(
+                                WatermarkStrategy.<TaskEvent>forMonotonousTimestamps()
+                                        .withTimestampAssigner((e, ts) -> e.getTimestamp()));
+
+        DataStream<JobEvent> jobEventsStream =
+                env.addSource(jobSourceOrTest(new GzipJobEventSource(jobInput)))
+                        .name("job-events")
+                        .setParallelism(1)
+                        .assignTimestampsAndWatermarks(
+                                WatermarkStrategy.<JobEvent>forMonotonousTimestamps()
+                                        .withTimestampAssigner((e, ts) -> e.getTimestamp()));
+
+        DataStream<TaskEvent> taskSubmits =
+                taskEventsStream.filter((FilterFunction<TaskEvent>) e -> e.getEventType() == TASK_EVENT_SUBMIT);
+
+        DataStream<JobEvent> finishedJobs =
+                jobEventsStream.filter((FilterFunction<JobEvent>) e -> isTerminalJobEvent(e.getEventType()));
+
+        SingleOutputStreamOperator<Tuple2<Long, Long>> longestStagePerJob =
+                taskSubmits
+                        .keyBy(TaskEvent::getJobId)
+                        .connect(finishedJobs.keyBy(JobEvent::getJobId))
+                        .process(new LongestStageAfterJobEnd(sesssize))
+                        .name("longest-stage-after-job-end");
+
+        DataStream<String> formatted =
+                longestStagePerJob.map(v -> "(" + v.f0 + "," + v.f1 + ")").name("format-output");
+
+        formatted
+                .addSink((SinkFunction<String>) sinkOrTest(new LocalTextFileSink(outputPath)))
+                .name("file-sink")
+                .setParallelism(1);
+
+        env.execute("LongestSessionPerJob");
+    }
+
+    private static boolean isTerminalJobEvent(int eventType) {
+        return eventType == JOB_EVENT_FINISH;
+    }
+
+    private static class LongestStageAfterJobEnd
+            extends KeyedCoProcessFunction<Long, TaskEvent, JobEvent, Tuple2<Long, Long>> {
+
+        private final long sessionGapMicros;
+
+        private transient ValueState<Long> currentStageCount;
+        private transient ValueState<Long> maxStageCount;
+        private transient ValueState<Long> lastSubmitMicros;
+
+        private transient ValueState<Long> jobEndMicros;
+        private transient ValueState<Long> jobEndTimerMicros;
+        private transient ValueState<Boolean> emitted;
+
+        private LongestStageAfterJobEnd(long sessionGapSeconds) {
+            this.sessionGapMicros = sessionGapSeconds * 1_000_000L;
+        }
+
+        @Override
+        public void open(Configuration parameters) {
+            currentStageCount =
+                    getRuntimeContext()
+                            .getState(new ValueStateDescriptor<>("currentStageCount", Long.class));
+            maxStageCount =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("maxStageCount", Long.class));
+            lastSubmitMicros =
+                    getRuntimeContext()
+                            .getState(new ValueStateDescriptor<>("lastSubmitMicros", Long.class));
+
+            jobEndMicros =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("jobEndMicros", Long.class));
+            jobEndTimerMicros =
+                    getRuntimeContext()
+                            .getState(new ValueStateDescriptor<>("jobEndTimerMicros", Long.class));
+            emitted =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("emitted", Boolean.class));
+        }
+
+        @Override
+        public void processElement1(TaskEvent value, Context ctx, Collector<Tuple2<Long, Long>> out)
+                throws Exception {
+            if (isEmitted()) {
+                return;
+            }
+
+            long tsMicros = value.getTimestamp();
+            Long endMicros = jobEndMicros.value();
+            if (endMicros != null && tsMicros > endMicros) {
+                return;
+            }
+
+            Long last = lastSubmitMicros.value();
+            long current = valueOrZero(currentStageCount.value());
+            long max = valueOrZero(maxStageCount.value());
+
+            if (last != null && tsMicros - last >= sessionGapMicros) {
+                max = Math.max(max, current);
+                current = 0L;
+            }
+
+            current += 1L;
+            currentStageCount.update(current);
+            maxStageCount.update(max);
+            lastSubmitMicros.update(tsMicros);
+        }
+
+        @Override
+        public void processElement2(JobEvent value, Context ctx, Collector<Tuple2<Long, Long>> out)
+                throws Exception {
+            if (isEmitted()) {
+                return;
+            }
+
+            long endMicros = value.getTimestamp();
+
+            Long prevEnd = jobEndMicros.value();
+            if (prevEnd == null || endMicros > prevEnd) {
+                jobEndMicros.update(endMicros);
+
+                Long prevTimer = jobEndTimerMicros.value();
+                if (prevTimer != null) {
+                    ctx.timerService().deleteEventTimeTimer(prevTimer);
+                }
+                ctx.timerService().registerEventTimeTimer(endMicros);
+                jobEndTimerMicros.update(endMicros);
+            }
+        }
+
+        @Override
+        public void onTimer(long timestamp, OnTimerContext ctx, Collector<Tuple2<Long, Long>> out)
+                throws Exception {
+            if (isEmitted()) {
+                return;
+            }
+
+            Long expected = jobEndTimerMicros.value();
+            if (expected == null || expected != timestamp) {
+                return;
+            }
+
+            long current = valueOrZero(currentStageCount.value());
+            long max = valueOrZero(maxStageCount.value());
+            long longest = Math.max(max, current);
+
+            out.collect(Tuple2.of(ctx.getCurrentKey(), longest));
+
+            emitted.update(true);
+
+            currentStageCount.clear();
+            maxStageCount.clear();
+            lastSubmitMicros.clear();
+            jobEndMicros.clear();
+            jobEndTimerMicros.clear();
+        }
+
+        private boolean isEmitted() throws Exception {
+            Boolean e = emitted.value();
+            return e != null && e;
+        }
+
+        private static long valueOrZero(Long v) {
+            return v == null ? 0L : v;
+        }
+    }
+}

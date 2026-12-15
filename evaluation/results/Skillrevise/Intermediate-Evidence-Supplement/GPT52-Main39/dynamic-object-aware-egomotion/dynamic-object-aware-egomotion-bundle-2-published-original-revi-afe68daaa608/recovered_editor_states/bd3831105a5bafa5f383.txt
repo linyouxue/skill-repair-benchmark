@@ -1,0 +1,373 @@
+import json
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Tuple
+
+import cv2
+import numpy as np
+
+
+LABEL_ORDER = [
+    "Dolly In",
+    "Dolly Out",
+    "Pan Left",
+    "Pan Right",
+    "Tilt Up",
+    "Tilt Down",
+    "Roll Left",
+    "Roll Right",
+    "Stay",
+]
+
+
+def _median_filter_1d(x: np.ndarray, k: int = 3) -> np.ndarray:
+    if k <= 1 or x.size == 0:
+        return x.copy()
+    r = k // 2
+    y = np.empty_like(x)
+    for i in range(x.size):
+        lo = max(0, i - r)
+        hi = min(x.size, i + r + 1)
+        y[i] = np.median(x[lo:hi])
+    return y
+
+
+@dataclass
+class PairMotion:
+    M: np.ndarray  # 2x3 affine (prev->curr)
+    H: np.ndarray  # 3x3 homography (prev->curr)
+    dx: float
+    dy: float
+    rot: float
+    scale: float
+
+
+def _estimate_pair_motion(prev_gray: np.ndarray, curr_gray: np.ndarray) -> PairMotion:
+    I_aff = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    I_H = np.eye(3, dtype=np.float32)
+
+    p0 = cv2.goodFeaturesToTrack(
+        prev_gray,
+        maxCorners=1200,
+        qualityLevel=0.01,
+        minDistance=8,
+        blockSize=7,
+        useHarrisDetector=False,
+    )
+    if p0 is None or len(p0) < 60:
+        return PairMotion(M=I_aff, H=I_H, dx=0.0, dy=0.0, rot=0.0, scale=1.0)
+
+    p1, st, _err = cv2.calcOpticalFlowPyrLK(
+        prev_gray,
+        curr_gray,
+        p0,
+        None,
+        winSize=(21, 21),
+        maxLevel=3,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+    )
+    if p1 is None:
+        return PairMotion(M=I_aff, H=I_H, dx=0.0, dy=0.0, rot=0.0, scale=1.0)
+
+    st = st.reshape(-1).astype(bool)
+    p0g = p0.reshape(-1, 2)[st]
+    p1g = p1.reshape(-1, 2)[st]
+    if p0g.shape[0] < 60:
+        return PairMotion(M=I_aff, H=I_H, dx=0.0, dy=0.0, rot=0.0, scale=1.0)
+
+    M, _inliers = cv2.estimateAffinePartial2D(
+        p0g,
+        p1g,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=3.0,
+        maxIters=2000,
+        confidence=0.99,
+        refineIters=10,
+    )
+    if M is None:
+        M = I_aff
+
+    a, _b, tx = float(M[0, 0]), float(M[0, 1]), float(M[0, 2])
+    c, _d, ty = float(M[1, 0]), float(M[1, 1]), float(M[1, 2])
+
+    scale = math.sqrt(a * a + c * c)
+    if scale <= 1e-8:
+        scale = 1.0
+    rot = math.atan2(c, a)
+
+    H, _h_inliers = cv2.findHomography(p0g, p1g, method=cv2.RANSAC, ransacReprojThreshold=3.0)
+    if H is None:
+        H = np.vstack([M, np.array([0.0, 0.0, 1.0], dtype=np.float32)])
+    H = H.astype(np.float32, copy=False)
+
+    return PairMotion(M=M.astype(np.float32, copy=False), H=H, dx=tx, dy=ty, rot=rot, scale=scale)
+
+
+def _labels_from_motion(dx: float, dy: float, rot: float, scale: float, W: int, H: int) -> List[str]:
+    th_trans = 0.004 * max(W, H)
+    th_rot = math.radians(1.0)
+    th_scale = 0.01
+
+    labels: List[str] = []
+
+    if abs(scale - 1.0) > th_scale:
+        labels.append("Dolly In" if scale > 1.0 else "Dolly Out")
+
+    if abs(dx) > th_trans or abs(dy) > th_trans:
+        if abs(dx) >= abs(dy) and abs(dx) > th_trans:
+            labels.append("Pan Left" if dx > 0 else "Pan Right")
+        if abs(dy) > abs(dx) and abs(dy) > th_trans:
+            labels.append("Tilt Up" if dy > 0 else "Tilt Down")
+
+    if abs(rot) > th_rot:
+        labels.append("Roll Left" if rot > 0 else "Roll Right")
+
+    if not labels:
+        labels = ["Stay"]
+
+    order = {l: i for i, l in enumerate(LABEL_ORDER)}
+    labels = sorted(dict.fromkeys(labels), key=lambda l: order.get(l, 999))
+    return labels
+
+
+def _compress_intervals(frame_labels: List[List[str]]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    start = 0
+    cur = frame_labels[0]
+    for i in range(1, len(frame_labels) + 1):
+        if i == len(frame_labels) or frame_labels[i] != cur:
+            out[f"{start}->{i}"] = cur
+            start = i
+            if i < len(frame_labels):
+                cur = frame_labels[i]
+    return out
+
+
+def _dynamic_mask(prev_gray: np.ndarray, curr_gray: np.ndarray, M: np.ndarray) -> np.ndarray:
+    H, W = curr_gray.shape
+
+    # estimateAffinePartial2D returns a forward map prev->curr, while warpAffine
+    # expects a map from dst->src coordinates; invert before warping.
+    Minv = cv2.invertAffineTransform(M)
+
+    warped_prev = cv2.warpAffine(prev_gray, Minv, (W, H), flags=cv2.INTER_LINEAR, borderValue=0)
+    valid = (
+        cv2.warpAffine(
+            np.ones((H, W), np.uint8),
+            Minv,
+            (W, H),
+            flags=cv2.INTER_NEAREST,
+            borderValue=0,
+        )
+        > 0
+    )
+
+    diff = cv2.absdiff(curr_gray, warped_prev)
+    vals = diff[valid]
+    if vals.size == 0:
+        return np.zeros((H, W), dtype=bool)
+
+    med = float(np.median(vals))
+    mad = float(np.median(np.abs(vals - med)))
+    thr = max(25.0, med + 4.0 * 1.4826 * mad)
+
+    raw = (diff.astype(np.float32) > thr) & valid
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    m = cv2.morphologyEx(raw.astype(np.uint8) * 255, cv2.MORPH_OPEN, k3)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k5)
+
+    m_bin = (m > 0).astype(np.uint8)
+    n, cc, stats, _centroids = cv2.connectedComponentsWithStats(m_bin, connectivity=8)
+    min_area = max(100, int(0.0005 * H * W))
+
+    mask = np.zeros((H, W), dtype=bool)
+    for cid in range(1, n):
+        if int(stats[cid, cv2.CC_STAT_AREA]) >= min_area:
+            mask |= cc == cid
+    return mask
+
+
+def _encode_csr(mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    H, W = mask.shape
+    rows, cols = np.nonzero(mask)
+    cols = cols.astype(np.int32, copy=False)
+    data = np.ones(cols.shape[0], dtype=np.uint8)
+    counts = np.bincount(rows, minlength=H).astype(np.int32, copy=False)
+    indptr = np.concatenate([np.array([0], dtype=np.int32), np.cumsum(counts, dtype=np.int32)])
+    return data, cols, indptr
+
+
+def _validate_outputs(pred_json_path: str, pred_npz_path: str) -> None:
+    with open(pred_json_path, "r", encoding="utf-8") as f:
+        obj = json.load(f)
+
+    intervals = []
+    for k, v in obj.items():
+        if not isinstance(k, str) or k.count("->") != 1:
+            raise ValueError(f"Bad interval key: {k!r}")
+        s, e = k.split("->")
+        s_i, e_i = int(s), int(e)
+        if s_i < 0 or e_i < 0 or s_i >= e_i:
+            raise ValueError(f"Bad interval range: {k!r}")
+        if not isinstance(v, list) or not v or not all(isinstance(x, str) for x in v):
+            raise ValueError(f"Bad interval labels at {k!r}: {v!r}")
+        intervals.append((s_i, e_i, k))
+
+    intervals.sort()
+    for (s1, e1, k1), (s2, e2, k2) in zip(intervals, intervals[1:]):
+        if s2 < e1:
+            raise ValueError(f"Overlapping intervals: {k1} then {k2}")
+
+    npz = np.load(pred_npz_path)
+    shape = npz["shape"].astype(int)
+    if shape.size != 2:
+        raise ValueError("NPZ missing/invalid shape")
+    H, W = int(shape[0]), int(shape[1])
+
+    # infer S by consecutive frame keys
+    S = 0
+    while f"f_{S}_indptr" in npz:
+        for suf in ("data", "indices", "indptr"):
+            if f"f_{S}_{suf}" not in npz:
+                raise ValueError(f"Missing key for frame {S}: f_{S}_{suf}")
+        S += 1
+    if S == 0:
+        raise ValueError("NPZ contains zero frames")
+
+    densities = []
+    for i in range(S):
+        data = npz[f"f_{i}_data"]
+        indices = npz[f"f_{i}_indices"]
+        indptr = npz[f"f_{i}_indptr"]
+
+        if indptr.ndim != 1 or indptr.size != H + 1:
+            raise ValueError(f"Bad indptr shape for frame {i}: {indptr.shape}")
+        if (np.diff(indptr) < 0).any():
+            raise ValueError(f"indptr not monotonic for frame {i}")
+        if indptr[-1] != indices.size or indices.size != data.size:
+            raise ValueError(f"CSR size mismatch for frame {i}")
+        if indices.size and (indices.min() < 0 or indices.max() >= W):
+            raise ValueError(f"CSR indices out of bounds for frame {i}")
+
+        nnz = int(indices.size)
+        densities.append(nnz / float(H * W))
+
+    dens = np.array(densities, dtype=np.float64)
+    worst = np.argsort(-dens)[: min(5, S)].tolist()
+    print(f"mask density min/median/max: {dens.min():.6f} / {np.median(dens):.6f} / {dens.max():.6f}")
+    print("worst frames (i, density):", [(int(i), float(dens[i])) for i in worst])
+    if (dens > 0.10).any():
+        print("WARNING: some frames have very dense dynamic masks (>10%).")
+
+
+def main() -> None:
+    video_path = "/root/input.mp4"
+    pred_json_path = "/root/pred_instructions.json"
+    pred_npz_path = "/root/pred_dyn_masks.npz"
+    sample_fps = 5.0
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video: {video_path}")
+
+    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    n_frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+    if src_fps > 1e-6 and n_frames > 0:
+        duration = n_frames / src_fps
+    else:
+        duration = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0
+        if duration <= 0:
+            raise RuntimeError("Could not determine video duration")
+
+    S = int(math.ceil(duration * sample_fps))
+    if S <= 0:
+        raise RuntimeError("No sampled frames computed")
+
+    sampled_frames: List[np.ndarray] = []
+    sampled_src_frames: List[int] = []
+
+    max_t = max(0.0, duration - (1.0 / src_fps if src_fps > 1e-6 else 1e-3))
+    for k in range(S):
+        t = min(k / sample_fps, max_t)
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+        ok, frame = cap.read()
+        if not ok:
+            break
+        src_i = int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
+        sampled_frames.append(frame)
+        sampled_src_frames.append(src_i)
+
+    cap.release()
+
+    if not sampled_frames:
+        raise RuntimeError("No frames decoded")
+
+    # Ensure we still meet the planned sample count by truncating duration.
+    S = len(sampled_frames)
+    H, W = sampled_frames[0].shape[:2]
+
+    grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in sampled_frames]
+
+    pair_motions: List[PairMotion] = [
+        PairMotion(
+            M=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+            H=np.eye(3, dtype=np.float32),
+            dx=0.0,
+            dy=0.0,
+            rot=0.0,
+            scale=1.0,
+        )
+    ]
+    for i in range(1, S):
+        pair_motions.append(_estimate_pair_motion(grays[i - 1], grays[i]))
+
+    dx = np.array([m.dx for m in pair_motions], dtype=np.float32)
+    dy = np.array([m.dy for m in pair_motions], dtype=np.float32)
+    rot = np.array([m.rot for m in pair_motions], dtype=np.float32)
+    scale = np.array([m.scale for m in pair_motions], dtype=np.float32)
+
+    dx_s = _median_filter_1d(dx, 3)
+    dy_s = _median_filter_1d(dy, 3)
+    rot_s = _median_filter_1d(rot, 3)
+    scale_s = _median_filter_1d(scale, 3)
+
+    frame_labels: List[List[str]] = []
+    for i in range(S):
+        if i == 0:
+            frame_labels.append(["Stay"])
+        else:
+            frame_labels.append(_labels_from_motion(float(dx_s[i]), float(dy_s[i]), float(rot_s[i]), float(scale_s[i]), W, H))
+
+    intervals = _compress_intervals(frame_labels)
+    with open(pred_json_path, "w", encoding="utf-8") as f:
+        json.dump(intervals, f, indent=2)
+
+    # Dynamic masks
+    npz_payload: Dict[str, np.ndarray] = {}
+    npz_payload["shape"] = np.array([H, W], dtype=np.int32)
+
+    for i in range(S):
+        if i == 0:
+            mask = np.zeros((H, W), dtype=bool)
+        else:
+            mask = _dynamic_mask(grays[i - 1], grays[i], pair_motions[i].H)
+        data, indices, indptr = _encode_csr(mask)
+        npz_payload[f"f_{i}_data"] = data
+        npz_payload[f"f_{i}_indices"] = indices
+        npz_payload[f"f_{i}_indptr"] = indptr
+
+    np.savez_compressed(pred_npz_path, **npz_payload)
+
+    print(f"Video: {video_path}")
+    print(f"Decoded {S} sampled frames at {sample_fps} fps (duration~{duration:.3f}s)")
+    print("Sampled src_frame indices:", sampled_src_frames)
+    print(f"Wrote: {pred_json_path}")
+    print(f"Wrote: {pred_npz_path}")
+
+    _validate_outputs(pred_json_path, pred_npz_path)
+
+
+if __name__ == "__main__":
+    main()

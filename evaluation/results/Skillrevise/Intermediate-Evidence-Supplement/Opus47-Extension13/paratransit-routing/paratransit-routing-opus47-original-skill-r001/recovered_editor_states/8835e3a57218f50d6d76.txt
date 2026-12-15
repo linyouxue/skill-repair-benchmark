@@ -1,0 +1,212 @@
+"""Iteratively enforce all-or-none passenger groups on /root/report.json.
+
+Reads the current report, drops trips from partial passenger groups,
+re-simulates each route from the depot, and rewrites feasible routes.
+Repeats until no more incomplete groups exist.
+"""
+import csv
+import json
+import numpy as np
+
+ROOT = "/root"
+
+
+def load():
+    with open(f"{ROOT}/instance_config.json") as f:
+        cfg = json.load(f)
+    with open(f"{ROOT}/requests.json") as f:
+        passengers = json.load(f)
+    with open(f"{ROOT}/t_matrix.csv") as f:
+        matrix = np.array([[int(c) for c in row] for row in csv.reader(f)])
+    with open(f"{ROOT}/report.json") as f:
+        report = json.load(f)
+    return cfg, passengers, matrix, report
+
+
+def build_trip_info(passengers):
+    trips = []
+    groups = []
+    trip_to_group = {}
+    for p in passengers:
+        grp = []
+        for t in p["trips"]:
+            i = len(trips)
+            trips.append({
+                "expected_arrival_time": t["expected_arrival_time"],
+                "pickup_service_time": t["pickup_service_time"],
+                "dropoff_service_time": t["dropoff_service_time"],
+                "passenger_count": t["passenger_count"],
+            })
+            grp.append(i)
+            trip_to_group[i] = len(groups)
+        groups.append(grp)
+    return trips, groups, trip_to_group
+
+
+def simulate(seq, start_time, trips, matrix, cfg, n):
+    """Return served trip indices for a candidate node_sequence starting at
+    start_time, or None with an error string if infeasible. Also returns the
+    end arrival time for accounting.
+    """
+    cap = cfg["vehicle_capacity"]
+    tww = cfg["time_window_width"]
+    HORIZON = 1320
+
+    if seq[0] != 0 or seq[-1] != 2 * n + 1:
+        return None, "bad endpoints"
+    if start_time not in range(300, 841, 60):
+        return None, f"bad start {start_time}"
+
+    t = start_time
+    load = 0
+    prev = 0
+    prev_svc = 0
+    pickups_seen = set()
+    dropoffs_seen = set()
+
+    for k, node in enumerate(seq):
+        if k == 0:
+            continue
+        travel = int(matrix[prev, node])
+        if travel < 0:
+            return None, f"neg arc {prev}->{node}"
+        arrival = t + prev_svc + travel
+        if node == 2 * n + 1:
+            if arrival > HORIZON:
+                return None, f"end {arrival}>1320"
+            if arrival - start_time > 480:
+                return None, f"span {arrival - start_time}>480"
+            if load != 0:
+                return None, f"end load {load}"
+            return (pickups_seen & dropoffs_seen, arrival), None
+        if 1 <= node <= n:
+            trip_idx = node - 1
+            trip = trips[trip_idx]
+            ea = trip["expected_arrival_time"]
+            direct = int(matrix[node, n + node])
+            if direct < 0:
+                direct = 0
+            lo = max(0, ea - tww - direct)
+            hi = ea - direct
+            if arrival > hi:
+                return None, f"pickup late {node} {arrival}>{hi}"
+            if arrival < lo:
+                arrival = lo
+            pickups_seen.add(trip_idx)
+            load += trip["passenger_count"]
+            svc = trip["pickup_service_time"]
+        else:
+            trip_idx = node - n - 1
+            trip = trips[trip_idx]
+            ea = trip["expected_arrival_time"]
+            lo = max(0, ea - tww)
+            hi = ea
+            if arrival > hi:
+                return None, f"dropoff late {node} {arrival}>{hi}"
+            if arrival < lo:
+                arrival = lo
+            if trip_idx not in pickups_seen:
+                return None, f"dropoff before pickup {trip_idx}"
+            dropoffs_seen.add(trip_idx)
+            load -= trip["passenger_count"]
+            svc = trip["dropoff_service_time"]
+        if load < 0 or load > cap:
+            return None, f"cap {load}"
+        t = arrival
+        prev_svc = svc
+        prev = node
+
+    return None, "no depot end"
+
+
+def try_start_times(seq, trips, matrix, cfg, n, preferred_start):
+    candidates = [preferred_start]
+    for c in range(300, 841, 60):
+        if c not in candidates:
+            candidates.append(c)
+    for st in candidates:
+        result, err = simulate(seq, st, trips, matrix, cfg, n)
+        if result is not None:
+            return result, st
+    return None, None
+
+
+def rebuild_routes(routes, trips, groups, matrix, cfg, n, drop_trips):
+    """Rebuild routes by removing all pickup/dropoff nodes for trips in
+    drop_trips. Return (new_routes, served_trips_set)."""
+    new_routes = []
+    served = set()
+    for r in routes:
+        seq = r["node_sequence"]
+        kept_service = []
+        for node in seq:
+            if node == 0 or node == 2 * n + 1:
+                continue
+            if 1 <= node <= n:
+                trip_idx = node - 1
+            else:
+                trip_idx = node - n - 1
+            if trip_idx in drop_trips:
+                continue
+            kept_service.append(node)
+        if not kept_service:
+            continue
+        new_seq = [0] + kept_service + [2 * n + 1]
+        result, chosen_start = try_start_times(new_seq, trips, matrix, cfg, n, r["start_time"])
+        if result is None:
+            # Route infeasible; drop everything on it - but re-add its
+            # trips to the drop set so downstream logic knows.
+            for node in kept_service:
+                if 1 <= node <= n:
+                    trip_idx = node - 1
+                else:
+                    trip_idx = node - n - 1
+                drop_trips.add(trip_idx)
+            continue
+        route_served, _end = result
+        served.update(route_served)
+        new_routes.append({
+            "vehicle_id": r["vehicle_id"],
+            "start_time": chosen_start,
+            "node_sequence": new_seq,
+        })
+    return new_routes, served
+
+
+def main():
+    cfg, passengers, matrix, report = load()
+    trips, groups, trip_to_group = build_trip_info(passengers)
+    n = cfg["nb_trips"]
+
+    routes = report["routes"]
+    drop = set()
+
+    for iteration in range(20):
+        new_routes, served = rebuild_routes(routes, trips, groups, matrix, cfg, n, drop)
+        # Identify partial passenger groups.
+        partial_trips = set()
+        for grp in groups:
+            in_served = [t for t in grp if t in served]
+            if 0 < len(in_served) < len(grp):
+                partial_trips.update(in_served)
+        if not partial_trips:
+            routes = new_routes
+            break
+        drop.update(partial_trips)
+        routes = new_routes
+        print(f"iter {iteration}: dropped {len(partial_trips)} partial-group trips; new drop set {len(drop)}", flush=True)
+
+    total_served = 0
+    for r in routes:
+        for node in r["node_sequence"]:
+            if 1 <= node <= n:
+                total_served += 1
+
+    print(f"final routes: {len(routes)}, served trips: {total_served}")
+
+    with open(f"{ROOT}/report.json", "w") as f:
+        json.dump({"routes": routes}, f, indent=2)
+
+
+if __name__ == "__main__":
+    main()

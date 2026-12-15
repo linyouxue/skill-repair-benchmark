@@ -1,0 +1,361 @@
+"""
+Reflow Profile Compliance - deterministic solution.
+
+Handbook-derived constants (Norman R. Cox, Reflow Technology Handbook):
+
+- Preheat temperature region: 100-150 C (page 5).
+- Preheat ramp limit: < 2 C/s (page 5).
+- Wetting time / Time Above Liquidus (TAL): 30-60 s (page 5).
+- Peak must exceed liquidus by ~20 C (page 5).
+- Representative sensor policy:
+    * For ramp (max metric, worst-case thermal shock on components):
+      the smallest_mass location heats fastest -- it is the worst case for
+      ramp-rate violations.
+    * For TAL and peak (coldest/hardest-to-heat point is worst case):
+      the largest_mass location (page 7, "largest mass differences...more
+      difficult to heat").
+- Conveyor feasibility (page 14):
+    LINE SPEED (minimum) = BOARDS PER MINUTE x LENGTH PER BOARD / LOAD FACTOR
+    The actual conveyor speed must be >= this minimum.
+"""
+
+import os
+import json
+import math
+import pandas as pd
+
+DATA_DIR = "/app/data"
+OUT_DIR = "/app/output"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# --- Handbook configuration -------------------------------------------------
+CFG = {
+    "preheat_tmin_c": 100.0,
+    "preheat_tmax_c": 150.0,
+    "ramp_limit_c_per_s": 2.0,
+    "tal_min_s": 30.0,
+    "tal_max_s": 60.0,
+    "peak_margin_c": 20.0,
+    "representative_tc_policy": {
+        "ramp": ["smallest_mass"],   # fastest heating, worst case for ramp
+        "tal":  ["largest_mass"],    # hardest to heat, coldest point
+        "peak": ["largest_mass"],    # hardest to heat, coldest point
+    },
+}
+
+
+def r2(x):
+    if x is None:
+        return None
+    try:
+        xf = float(x)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(xf) or math.isinf(xf):
+        return None
+    return float(round(xf, 2))
+
+
+# --- Load data --------------------------------------------------------------
+runs = pd.read_csv(os.path.join(DATA_DIR, "mes_log.csv"))
+tc = pd.read_csv(os.path.join(DATA_DIR, "thermocouples.csv"))
+defects = pd.read_csv(os.path.join(DATA_DIR, "test_defects.csv"))
+
+runs["run_id"] = runs["run_id"].astype(str)
+tc["run_id"] = tc["run_id"].astype(str)
+tc["tc_id"] = tc["tc_id"].astype(str)
+defects["run_id"] = defects["run_id"].astype(str)
+
+runs = runs.sort_values(["run_id"], kind="mergesort").reset_index(drop=True)
+tc = tc.sort_values(["run_id", "tc_id", "time_s"], kind="mergesort").reset_index(drop=True)
+
+ALL_RUNS = sorted(runs["run_id"].unique().tolist())
+LOCATION_COL = "tc_location"
+
+
+# --- Computation helpers ----------------------------------------------------
+def max_slope_in_temp_band(df_tc, tmin, tmax):
+    g = df_tc.sort_values("time_s")
+    t = g["time_s"].to_numpy(dtype=float)
+    y = g["temp_c"].to_numpy(dtype=float)
+    best = None
+    for i in range(1, len(g)):
+        dt = t[i] - t[i - 1]
+        if dt <= 0:
+            continue
+        if (tmin <= y[i - 1] <= tmax) and (tmin <= y[i] <= tmax):
+            s = (y[i] - y[i - 1]) / dt
+            best = s if best is None else max(best, s)
+    return best
+
+
+def time_above_threshold_s(df_tc, thr):
+    g = df_tc.sort_values("time_s")
+    t = g["time_s"].to_numpy(dtype=float)
+    y = g["temp_c"].to_numpy(dtype=float)
+    total = 0.0
+    for i in range(1, len(g)):
+        t0, t1 = t[i - 1], t[i]
+        y0, y1 = y[i - 1], y[i]
+        if t1 <= t0:
+            continue
+        if y0 > thr and y1 > thr:
+            total += (t1 - t0)
+            continue
+        crosses = (y0 <= thr < y1) or (y1 <= thr < y0)
+        if crosses and (y1 != y0):
+            frac = (thr - y0) / (y1 - y0)
+            tcross = t0 + frac * (t1 - t0)
+            if y0 <= thr and y1 > thr:
+                total += (t1 - tcross)
+            else:
+                total += (tcross - t0)
+    return total
+
+
+def pick_representative_tc(per_tc_rows, policy_tokens, direction):
+    """
+    per_tc_rows: list of dicts {tc_id, value, location}
+    direction: "max" or "min"
+    """
+    def numeric_pick(rows):
+        if direction == "max":
+            return max(rows, key=lambda r: (r["value"], -int(r["tc_id"].lstrip("TC"))))
+        return min(rows, key=lambda r: (r["value"], int(r["tc_id"].lstrip("TC"))))
+
+    for tok in policy_tokens:
+        matches = [r for r in per_tc_rows if tok in str(r.get("location", "")).lower()]
+        if matches:
+            return numeric_pick(matches), "location_match"
+    return numeric_pick(per_tc_rows), "fallback_numeric"
+
+
+# --- Per-run per-TC metrics --------------------------------------------------
+# Precompute per (run_id, tc_id): preheat_max_ramp, tal, peak
+per_tc_metrics = {}  # (run_id, tc_id) -> {ramp, tal, peak, location}
+liquidus_by_run = runs.set_index("run_id")["solder_liquidus_c"].to_dict()
+
+for (rid, tcid), g in tc.groupby(["run_id", "tc_id"], sort=False):
+    loc = g["tc_location"].iloc[0]
+    ramp = max_slope_in_temp_band(g, CFG["preheat_tmin_c"], CFG["preheat_tmax_c"])
+    liquidus = float(liquidus_by_run[rid])
+    tal_val = time_above_threshold_s(g, liquidus)
+    peak_val = float(g["temp_c"].max())
+    per_tc_metrics[(rid, tcid)] = {
+        "ramp": ramp,
+        "tal": tal_val,
+        "peak": peak_val,
+        "location": loc,
+    }
+
+
+# --- Build representative selection per run x metric -------------------------
+def rep_for(rid, metric, direction):
+    rows = []
+    for (r, tcid), m in per_tc_metrics.items():
+        if r != rid:
+            continue
+        v = m[metric]
+        if v is None:
+            continue
+        rows.append({"tc_id": tcid, "value": float(v), "location": m["location"]})
+    if not rows:
+        return None, None
+    policy = CFG["representative_tc_policy"][metric]
+    chosen, source = pick_representative_tc(rows, policy, direction)
+    return chosen, source
+
+
+# Audit log
+print("# Representative-TC audit")
+rep_cache = {}
+for rid in ALL_RUNS:
+    for metric, direction in [("ramp", "max"), ("tal", "min"), ("peak", "min")]:
+        chosen, source = rep_for(rid, metric, direction)
+        rep_cache[(rid, metric)] = chosen
+        if chosen is not None:
+            print(f"{rid} {metric} tc={chosen['tc_id']} loc={chosen['location']} val={chosen['value']:.3f} src={source}")
+        else:
+            print(f"{rid} {metric} NO_DATA")
+
+
+# --- Q1 ---------------------------------------------------------------------
+q1 = {
+    "ramp_rate_limit_c_per_s": CFG["ramp_limit_c_per_s"],
+    "violating_runs": [],
+    "max_ramp_by_run": {},
+}
+for rid in ALL_RUNS:
+    chosen = rep_cache[(rid, "ramp")]
+    if chosen is None:
+        q1["max_ramp_by_run"][rid] = {"tc_id": None, "max_preheat_ramp_c_per_s": None}
+        q1["violating_runs"].append(rid)
+        continue
+    v = chosen["value"]
+    q1["max_ramp_by_run"][rid] = {
+        "tc_id": chosen["tc_id"],
+        "max_preheat_ramp_c_per_s": r2(v),
+    }
+    if v > CFG["ramp_limit_c_per_s"]:
+        q1["violating_runs"].append(rid)
+
+q1["violating_runs"].sort()
+q1["max_ramp_by_run"] = {k: q1["max_ramp_by_run"][k] for k in sorted(q1["max_ramp_by_run"])}
+
+with open(os.path.join(OUT_DIR, "q01.json"), "w") as f:
+    json.dump(q1, f, indent=2)
+
+
+# --- Q2 ---------------------------------------------------------------------
+q2 = []
+for rid in ALL_RUNS:
+    chosen = rep_cache[(rid, "tal")]
+    if chosen is None:
+        q2.append({
+            "run_id": rid,
+            "tc_id": None,
+            "tal_s": None,
+            "required_min_tal_s": CFG["tal_min_s"],
+            "required_max_tal_s": CFG["tal_max_s"],
+            "status": "non-compliant",
+        })
+        continue
+    tal = chosen["value"]
+    status = "compliant" if (CFG["tal_min_s"] <= tal <= CFG["tal_max_s"]) else "non-compliant"
+    q2.append({
+        "run_id": rid,
+        "tc_id": chosen["tc_id"],
+        "tal_s": r2(tal),
+        "required_min_tal_s": CFG["tal_min_s"],
+        "required_max_tal_s": CFG["tal_max_s"],
+        "status": status,
+    })
+q2.sort(key=lambda r: r["run_id"])
+with open(os.path.join(OUT_DIR, "q02.json"), "w") as f:
+    json.dump(q2, f, indent=2)
+
+
+# --- Q3 ---------------------------------------------------------------------
+q3 = {"failing_runs": [], "min_peak_by_run": {}}
+for rid in ALL_RUNS:
+    chosen = rep_cache[(rid, "peak")]
+    liquidus = float(liquidus_by_run[rid])
+    required = liquidus + CFG["peak_margin_c"]
+    if chosen is None:
+        q3["min_peak_by_run"][rid] = {
+            "tc_id": None,
+            "peak_temp_c": None,
+            "required_min_peak_c": r2(required),
+        }
+        q3["failing_runs"].append(rid)
+        continue
+    peak = chosen["value"]
+    q3["min_peak_by_run"][rid] = {
+        "tc_id": chosen["tc_id"],
+        "peak_temp_c": r2(peak),
+        "required_min_peak_c": r2(required),
+    }
+    if peak < required:
+        q3["failing_runs"].append(rid)
+q3["failing_runs"].sort()
+q3["min_peak_by_run"] = {k: q3["min_peak_by_run"][k] for k in sorted(q3["min_peak_by_run"])}
+with open(os.path.join(OUT_DIR, "q03.json"), "w") as f:
+    json.dump(q3, f, indent=2)
+
+
+# --- Q4 ---------------------------------------------------------------------
+# Handbook (page 14):
+#   LINE SPEED (minimum) = BOARDS PER MINUTE x LENGTH PER BOARD / LOAD FACTOR
+# Actual conveyor speed must be >= this minimum.
+q4 = []
+for rid in ALL_RUNS:
+    row = runs.loc[runs["run_id"] == rid].iloc[0]
+    bpm = row["boards_per_min"]
+    length_cm = row["board_length_cm"]
+    load = row["loading_factor"]
+    actual = row["conveyor_speed_cm_min"]
+    try:
+        req_min = (float(bpm) * float(length_cm)) / float(load)
+        meets = float(actual) >= req_min
+    except (TypeError, ValueError, ZeroDivisionError):
+        req_min = None
+        meets = False
+    q4.append({
+        "run_id": rid,
+        "required_min_speed_cm_min": r2(req_min),
+        "actual_speed_cm_min": r2(actual),
+        "meets": bool(meets),
+    })
+q4.sort(key=lambda r: r["run_id"])
+with open(os.path.join(OUT_DIR, "q04.json"), "w") as f:
+    json.dump(q4, f, indent=2)
+
+
+# --- Q5 ---------------------------------------------------------------------
+# Best run per board_family: rank by quality then efficiency.
+#   Quality primary: fp_yield_pct (higher better).
+#   Efficiency secondary: boards_per_min (higher better).
+# Deterministic tie-break: lexicographic run_id ascending.
+summary = defects[defects["inspection_stage"] == "SUMMARY"].copy()
+summary["run_id"] = summary["run_id"].astype(str)
+yield_by_run = summary.set_index("run_id")["fp_yield_pct"].to_dict()
+
+runs_q5 = runs[["run_id", "board_family", "boards_per_min"]].copy()
+runs_q5["fp_yield_pct"] = runs_q5["run_id"].map(yield_by_run)
+
+q5 = []
+for fam, grp in runs_q5.groupby("board_family"):
+    ranked = grp.sort_values(
+        by=["fp_yield_pct", "boards_per_min", "run_id"],
+        ascending=[False, False, True],
+        kind="mergesort",
+    )
+    rids = ranked["run_id"].tolist()
+    best = rids[0]
+    runner_ups = sorted(rids[1:])
+    q5.append({
+        "board_family": fam,
+        "best_run_id": best,
+        "runner_up_run_ids": runner_ups,
+    })
+q5.sort(key=lambda r: r["board_family"])
+with open(os.path.join(OUT_DIR, "q05.json"), "w") as f:
+    json.dump(q5, f, indent=2)
+
+
+# --- Final completion check -------------------------------------------------
+from pathlib import Path
+
+out = Path(OUT_DIR)
+required = [out / f"q0{i}.json" for i in range(1, 6)]
+for path in required:
+    assert path.is_file() and path.stat().st_size > 0, path
+    with path.open("r", encoding="utf-8") as f:
+        json.load(f)
+
+# Coverage checks
+loaded = {p.name: json.load(open(p)) for p in required}
+
+assert set(loaded["q01.json"]["max_ramp_by_run"].keys()) == set(ALL_RUNS), "Q1 missing runs"
+assert sorted({r["run_id"] for r in loaded["q02.json"]}) == ALL_RUNS, "Q2 missing runs"
+assert set(loaded["q03.json"]["min_peak_by_run"].keys()) == set(ALL_RUNS), "Q3 missing runs"
+assert sorted({r["run_id"] for r in loaded["q04.json"]}) == ALL_RUNS, "Q4 missing runs"
+
+# Q2 tc_id must equal representative TC for tal metric
+for r in loaded["q02.json"]:
+    rid = r["run_id"]
+    rep = rep_cache[(rid, "tal")]
+    if rep is None:
+        assert r["tc_id"] is None, rid
+    else:
+        assert r["tc_id"] == rep["tc_id"], (rid, r["tc_id"], rep["tc_id"])
+
+# Q5 - each family has best + runner_ups all belonging to same family
+fam_by_run = runs.set_index("run_id")["board_family"].to_dict()
+for e in loaded["q05.json"]:
+    assert fam_by_run[e["best_run_id"]] == e["board_family"], e
+    for rid in e["runner_up_run_ids"]:
+        assert fam_by_run[rid] == e["board_family"], (e, rid)
+    assert e["runner_up_run_ids"] == sorted(e["runner_up_run_ids"]), e
+
+print("all five required JSON outputs exist and parse")

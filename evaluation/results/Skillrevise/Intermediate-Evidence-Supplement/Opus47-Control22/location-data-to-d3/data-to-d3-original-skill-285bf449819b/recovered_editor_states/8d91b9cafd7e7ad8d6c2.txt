@@ -1,0 +1,210 @@
+// Stock portfolio visualization: bubble chart (clustered by sector) + linked table.
+
+const CHART_WIDTH = 760;
+const CHART_HEIGHT = 640;
+const MARGIN = { top: 20, right: 20, bottom: 20, left: 20 };
+
+const SECTOR_COLORS = {
+    "Information Technology": "#4C78A8",
+    "Industry":               "#F58518",
+    "Energy":                 "#E45756",
+    "Financial":              "#72B7B2",
+    "ETF":                    "#B279A2"
+};
+
+function formatMarketCap(v) {
+    if (v == null || isNaN(v) || v === 0) return "—";
+    const abs = Math.abs(v);
+    if (abs >= 1e12) return (v / 1e12).toFixed(2) + "T";
+    if (abs >= 1e9)  return (v / 1e9).toFixed(2)  + "B";
+    if (abs >= 1e6)  return (v / 1e6).toFixed(2)  + "M";
+    return v.toFixed(0);
+}
+
+d3.csv("data/stock-descriptions.csv").then(raw => {
+    const stocks = raw.map(d => ({
+        ticker:    d.ticker,
+        sector:    d.sector,
+        name:      d["full name"],
+        marketCap: d.marketCap ? +d.marketCap : null,
+        country:   d.country || "",
+        website:   d.website || ""
+    })).filter(d => d.ticker && d.sector);
+
+    render(stocks);
+});
+
+function render(stocks) {
+    const sectors = Array.from(new Set(stocks.map(d => d.sector)));
+
+    // Size bubbles by market cap; ETFs (no market cap) get a uniform medium radius.
+    const nonEtfCaps = stocks.filter(d => d.marketCap).map(d => d.marketCap);
+    const minCap = d3.min(nonEtfCaps);
+    const maxCap = d3.max(nonEtfCaps);
+    const radiusScale = d3.scaleSqrt()
+        .domain([minCap, maxCap])
+        .range([14, 48]);
+    const ETF_RADIUS = 22;
+
+    stocks.forEach(d => {
+        d.radius = d.sector === "ETF" || !d.marketCap
+            ? ETF_RADIUS
+            : radiusScale(d.marketCap);
+    });
+
+    const innerW = CHART_WIDTH  - MARGIN.left - MARGIN.right;
+    const innerH = CHART_HEIGHT - MARGIN.top  - MARGIN.bottom;
+
+    // Cluster centers: a tight grid so clusters stay close together and centered.
+    const cols = Math.ceil(Math.sqrt(sectors.length));
+    const rows = Math.ceil(sectors.length / cols);
+    const clusterCenters = {};
+    const spreadX = innerW * 0.55;
+    const spreadY = innerH * 0.55;
+    const cx = innerW / 2;
+    const cy = innerH / 2;
+    sectors.forEach((s, i) => {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const fx = cols === 1 ? 0.5 : col / (cols - 1);
+        const fy = rows === 1 ? 0.5 : row / (rows - 1);
+        clusterCenters[s] = {
+            x: cx + (fx - 0.5) * spreadX,
+            y: cy + (fy - 0.5) * spreadY
+        };
+    });
+
+    // Deterministic initial positions near the cluster center.
+    stocks.sort((a, b) => d3.ascending(a.sector, b.sector) || d3.ascending(a.ticker, b.ticker));
+    stocks.forEach((d, i) => {
+        const c = clusterCenters[d.sector];
+        const angle = (i * 2.4);
+        d.x = c.x + Math.cos(angle) * 10;
+        d.y = c.y + Math.sin(angle) * 10;
+    });
+
+    const svg = d3.select("#chart")
+        .append("svg")
+        .attr("viewBox", `0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`)
+        .attr("preserveAspectRatio", "xMidYMid meet");
+
+    const g = svg.append("g")
+        .attr("transform", `translate(${MARGIN.left},${MARGIN.top})`);
+
+    const node = g.selectAll("g.node")
+        .data(stocks, d => d.ticker)
+        .join("g")
+        .attr("class", "node")
+        .attr("data-ticker", d => d.ticker);
+
+    node.append("circle")
+        .attr("class", "bubble")
+        .attr("r", d => d.radius)
+        .attr("fill", d => SECTOR_COLORS[d.sector] || "#999");
+
+    node.append("text")
+        .attr("class", "bubble-label")
+        .text(d => d.ticker)
+        .style("font-size", d => Math.max(9, Math.min(14, d.radius / 2.2)) + "px");
+
+    const tooltip = d3.select("#tooltip");
+
+    node.on("mouseover", (event, d) => {
+            if (d.sector === "ETF") return;
+            tooltip.classed("visible", true)
+                .html(`
+                    <div class="t-ticker">${d.ticker}</div>
+                    <div class="t-row"><strong>Name:</strong> ${d.name}</div>
+                    <div class="t-row"><strong>Sector:</strong> ${d.sector}</div>
+                `);
+        })
+        .on("mousemove", (event, d) => {
+            if (d.sector === "ETF") return;
+            tooltip.style("left", (event.pageX + 14) + "px")
+                   .style("top",  (event.pageY + 14) + "px");
+        })
+        .on("mouseout", () => {
+            tooltip.classed("visible", false);
+        })
+        .on("click", (event, d) => {
+            selectTicker(d.ticker);
+        });
+
+    const simulation = d3.forceSimulation(stocks)
+        .force("x", d3.forceX(d => clusterCenters[d.sector].x).strength(0.18))
+        .force("y", d3.forceY(d => clusterCenters[d.sector].y).strength(0.18))
+        .force("charge", d3.forceManyBody().strength(-6))
+        .force("collide", d3.forceCollide(d => d.radius + 1.5).strength(1))
+        .on("tick", () => {
+            node.attr("transform", d => {
+                d.x = Math.max(d.radius, Math.min(innerW - d.radius, d.x));
+                d.y = Math.max(d.radius, Math.min(innerH - d.radius, d.y));
+                return `translate(${d.x},${d.y})`;
+            });
+        });
+
+    // Deterministic stop so SVG snapshot is stable.
+    simulation.alpha(1).alphaDecay(0.03);
+    for (let i = 0; i < 300; i++) simulation.tick();
+    simulation.stop();
+    node.attr("transform", d => `translate(${d.x},${d.y})`);
+
+    renderLegend(sectors);
+    renderTable(stocks);
+}
+
+function renderLegend(sectors) {
+    const legend = d3.select("#legend");
+    sectors.forEach(s => {
+        const item = legend.append("div").attr("class", "legend-item");
+        item.append("div")
+            .attr("class", "legend-swatch")
+            .style("background", SECTOR_COLORS[s] || "#999");
+        item.append("span").text(s);
+    });
+}
+
+function renderTable(stocks) {
+    const sorted = stocks.slice().sort((a, b) => {
+        const am = a.marketCap || -1;
+        const bm = b.marketCap || -1;
+        return d3.descending(am, bm) || d3.ascending(a.ticker, b.ticker);
+    });
+
+    const tbody = d3.select("#stock-table tbody");
+    const rows = tbody.selectAll("tr")
+        .data(sorted, d => d.ticker)
+        .join("tr")
+        .attr("data-ticker", d => d.ticker)
+        .on("click", (event, d) => selectTicker(d.ticker));
+
+    rows.append("td").attr("class", "ticker-cell").text(d => d.ticker);
+    rows.append("td").text(d => d.name);
+    rows.append("td").html(d => `
+        <span class="sector-tag" style="background:${SECTOR_COLORS[d.sector] || "#999"}">
+            ${d.sector}
+        </span>
+    `);
+    rows.append("td").text(d => formatMarketCap(d.marketCap));
+}
+
+let currentSelection = null;
+function selectTicker(ticker) {
+    const next = currentSelection === ticker ? null : ticker;
+    currentSelection = next;
+
+    d3.selectAll("#chart .bubble")
+        .classed("selected", function() {
+            return next && d3.select(this.parentNode).attr("data-ticker") === next;
+        });
+
+    d3.selectAll("#stock-table tbody tr")
+        .classed("selected", function() {
+            return next && d3.select(this).attr("data-ticker") === next;
+        });
+
+    if (next) {
+        const row = document.querySelector(`#stock-table tbody tr[data-ticker="${next}"]`);
+        if (row) row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+}

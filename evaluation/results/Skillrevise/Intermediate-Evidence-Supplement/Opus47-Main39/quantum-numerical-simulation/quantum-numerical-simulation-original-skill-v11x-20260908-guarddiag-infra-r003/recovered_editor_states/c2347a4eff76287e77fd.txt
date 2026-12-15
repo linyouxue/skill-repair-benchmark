@@ -1,0 +1,159 @@
+import time
+from dataclasses import dataclass
+
+import numpy as np
+from qutip import Qobj, destroy, liouvillian, qeye, spre, steadystate, super_tensor, tensor, wigner
+from qutip import piqs
+
+
+@dataclass(frozen=True)
+class Params:
+    n_tls: int = 4
+    n_max: int = 16  # photon number cutoff; Fock dimension is n_max + 1
+    w0: float = 1.0
+    wc: float = 1.0
+    kappa: float = 1.0
+
+
+def build_model(params: Params):
+    """Build Dicke-model operators using PIQS Dicke basis for spins.
+
+    This keeps the spin Hilbert space permutationally-invariant while still
+    supporting *local* and *collective* dissipation channels via PIQS.
+    """
+
+    n_cav = params.n_max + 1
+    n_tls = params.n_tls
+
+    # Spin operators in the PIQS Dicke basis (dimension > N+1 for N>1).
+    Jz = piqs.jspin(n_tls, "z", basis="dicke")
+    Jp = piqs.jspin(n_tls, "+", basis="dicke")
+    Jm = piqs.jspin(n_tls, "-", basis="dicke")
+    n_spin = Jz.shape[0]
+
+    a = destroy(n_cav)
+    I_c = qeye(n_cav)
+    I_s = qeye(n_spin)
+
+    a_full = tensor(a, I_s)
+    n_full = a_full.dag() * a_full
+
+    Jz_full = tensor(I_c, Jz)
+    Jp_full = tensor(I_c, Jp)
+    Jm_full = tensor(I_c, Jm)
+
+    g = 2.0 / np.sqrt(n_tls)
+    H = params.w0 * Jz_full + params.wc * n_full + g * (a_full + a_full.dag()) * (Jp_full + Jm_full)
+
+    return {
+        "H": H,
+        "a_full": a_full,
+        "n_cav": n_cav,
+        "n_spin": n_spin,
+    }
+
+
+def spin_liouvillian(
+    *,
+    n_tls: int,
+    gamma_phi: float = 0.0,
+    gamma_up: float = 0.0,
+    gamma_down: float = 0.0,
+    gamma_Uparrow: float = 0.0,
+    gamma_Downarrow: float = 0.0,
+) -> Qobj:
+    # PIQS naming:
+    #   dephasing -> local dephasing
+    #   pumping -> local pumping
+    #   emission -> local emission
+    #   collective_pumping / collective_emission -> collective channels
+    spins = piqs.Dicke(
+        n_tls,
+        emission=gamma_down,
+        dephasing=gamma_phi,
+        pumping=gamma_up,
+        collective_pumping=gamma_Uparrow,
+        collective_emission=gamma_Downarrow,
+    )
+    return spins.liouvillian()
+
+
+def steady_state_cavity_wigner(
+    *,
+    params: Params,
+    H: Qobj,
+    a_full: Qobj,
+    L_spin: Qobj,
+    xvec: np.ndarray,
+    pvec: np.ndarray,
+) -> np.ndarray:
+    # Cavity-only collapse operators handled via standard Lindblad form.
+    c_ops_cavity = [np.sqrt(params.kappa) * a_full]
+    L_unitary_and_cavity = liouvillian(H, c_ops_cavity)
+
+    # Extend the spin-only Liouvillian to the joint cavity-spin Liouville space.
+    I_cav_super = spre(qeye(params.n_max + 1))
+    L_spin_full = super_tensor(I_cav_super, L_spin)
+
+    L_total = L_unitary_and_cavity + L_spin_full
+
+    rho_ss = steadystate(
+        L_total,
+        method="iterative-gmres",
+        use_precond=True,
+        use_rcm=True,
+        use_wbm=True,
+        tol=1e-10,
+        maxiter=20000,
+    )
+    rho_cav = rho_ss.ptrace(0)
+    W = wigner(rho_cav, xvec, pvec, method="fft")
+    if isinstance(W, tuple):
+        W = W[0]
+    return np.real(W)
+
+
+def main():
+    params = Params()
+    model = build_model(params)
+
+    xvec = np.linspace(-6.0, 6.0, 1000)
+    pvec = np.linspace(-6.0, 6.0, 1000)
+
+    cases = {
+        1: dict(gamma_phi=0.01, gamma_up=0.1),
+        2: dict(gamma_phi=0.01, gamma_down=0.1),
+        3: dict(gamma_phi=0.01, gamma_down=0.1, gamma_Uparrow=0.1),
+        4: dict(gamma_phi=0.01, gamma_down=0.1, gamma_Downarrow=0.1),
+    }
+
+    for idx, rates in cases.items():
+        print(f"\n=== case {idx} rates={rates} ===")
+        t0 = time.time()
+
+        t_L0 = time.time()
+        L_spin = spin_liouvillian(n_tls=params.n_tls, **rates)
+        print(f"spin liouvillian: shape={L_spin.shape} built in {time.time() - t_L0:.2f}s")
+
+        t_ss0 = time.time()
+        W = steady_state_cavity_wigner(
+            params=params,
+            H=model["H"],
+            a_full=model["a_full"],
+            L_spin=L_spin,
+            xvec=xvec,
+            pvec=pvec,
+        )
+        print(f"steady state + wigner: {time.time() - t_ss0:.1f}s")
+
+        out = f"{idx}.csv"
+        t_save0 = time.time()
+        np.savetxt(out, W.astype(np.float32), delimiter=",", fmt="%.8e")
+        print(f"save csv: {time.time() - t_save0:.1f}s")
+
+        dt = time.time() - t0
+        print(f"case {idx}: wrote {out} with shape={W.shape} in {dt:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

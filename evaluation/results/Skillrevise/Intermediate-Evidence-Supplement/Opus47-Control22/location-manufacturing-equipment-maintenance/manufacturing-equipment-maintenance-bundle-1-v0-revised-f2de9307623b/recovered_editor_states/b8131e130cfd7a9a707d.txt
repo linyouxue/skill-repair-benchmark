@@ -1,0 +1,342 @@
+"""
+Reflow profile compliance - Q1..Q5.
+Handbook grounding (Research Inc. SMT Reflow handbook, SECTION I):
+- Preheat region: product temperature band 100-150 C
+  ("fully preheat the SMT assembly to temperatures generally between 100 C to 150 C")
+- Preheat ramp limit: < 2 C/s  ("minimize the rate of rise to less than 2 C/second")
+  -> ramp_rate_limit_c_per_s = 2.0 (strict upper bound)
+- TAL / wetting time window: 30-60 seconds
+  ("The wetting time is normally 30 to 60 seconds for most pastes")
+  Threshold is per-run solder liquidus (solder_liquidus_c from MES).
+- Peak margin above liquidus: ~20 C
+  ("This temperature must be exceeded by approximately 20 C to ensure quality reflow")
+  -> required_min_peak_c = solder_liquidus_c + 20
+- Representative sensor for mass-differential worst case:
+  largest device (largest thermal mass) is slowest-heating and is the
+  worst-case (lowest TAL / lowest peak) sensor the handbook calls out
+  ("thermocoupling a lead on the largest and smallest device").
+  For TAL and peak compliance we therefore prefer tc_location == 'largest_mass'.
+  For preheat ramp (thermal-shock concern on any component / chip cap)
+  the handbook does not restrict placement; use the maximum slope across
+  all TCs in the preheat region with lexicographic tc_id tie-break.
+- Conveyor sizing rule (SECTION II - Equipment Selection, "SIZE THE OVEN PROPERLY"):
+  LINE SPEED (MINIMUM) = BOARDS PER MINUTE x LENGTH PER BOARD / LOAD FACTOR
+  "Operating at a conveyor speed greater than the calculated speed ensures that no
+   product jams will occur on the onload area of the reflow oven."
+  -> required_min_speed_cm_min = boards_per_min * board_length_cm / loading_factor
+  -> meets = actual_speed_cm_min >= required_min_speed_cm_min
+"""
+import os, json, math
+import pandas as pd
+
+DATA_DIR = "/app/data"
+OUT_DIR  = "/app/output"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# ---------- Handbook-grounded configuration ----------
+CFG = {
+    "preheat_region": {"type": "temp_band", "tmin": 100.0, "tmax": 150.0},
+    "ramp_limit_c_per_s": 2.0,
+    "tal_min_s": 30.0,
+    "tal_max_s": 60.0,
+    "peak_margin_c": 20.0,
+    # Worst-case placement from the handbook (largest thermal mass is slowest).
+    "representative_tc_location_order_tal":  ["largest_mass"],
+    "representative_tc_location_order_peak": ["largest_mass"],
+    "representative_tc_location_order_ramp": [],   # any TC in region
+}
+
+# ---------- Load ----------
+runs = pd.read_csv(os.path.join(DATA_DIR, "mes_log.csv"))
+tc   = pd.read_csv(os.path.join(DATA_DIR, "thermocouples.csv"))
+defs = pd.read_csv(os.path.join(DATA_DIR, "test_defects.csv"))
+
+runs["run_id"] = runs["run_id"].astype(str)
+tc["run_id"]   = tc["run_id"].astype(str)
+tc["tc_id"]    = tc["tc_id"].astype(str)
+defs["run_id"] = defs["run_id"].astype(str)
+
+runs = runs.sort_values(["run_id"], kind="mergesort").reset_index(drop=True)
+tc   = tc.sort_values(["run_id", "tc_id", "time_s"], kind="mergesort").reset_index(drop=True)
+
+
+def r2(x):
+    if x is None:
+        return None
+    if isinstance(x, float) and (math.isnan(x) or math.isinf(x)):
+        return None
+    return float(round(float(x), 2))
+
+
+# ---------- Thermocouple primitives ----------
+def max_slope_in_temp_band(df_tc_one, tmin, tmax):
+    """Max segment slope among segments with both endpoints in [tmin, tmax]."""
+    g = df_tc_one.sort_values("time_s", kind="mergesort")
+    t = g["time_s"].to_numpy(dtype=float)
+    y = g["temp_c"].to_numpy(dtype=float)
+    best = None
+    for i in range(1, len(g)):
+        dt = t[i] - t[i-1]
+        if dt <= 0:
+            continue
+        if (tmin <= y[i-1] <= tmax) and (tmin <= y[i] <= tmax):
+            s = (y[i] - y[i-1]) / dt
+            best = s if best is None else max(best, s)
+    return best
+
+
+def time_above_threshold_s(df_tc_one, thr):
+    g = df_tc_one.sort_values("time_s", kind="mergesort")
+    t = g["time_s"].to_numpy(dtype=float)
+    y = g["temp_c"].to_numpy(dtype=float)
+    total = 0.0
+    for i in range(1, len(g)):
+        t0, t1 = t[i-1], t[i]
+        y0, y1 = y[i-1], y[i]
+        if t1 <= t0:
+            continue
+        if y0 > thr and y1 > thr:
+            total += (t1 - t0)
+            continue
+        crosses = (y0 <= thr < y1) or (y1 <= thr < y0)
+        if crosses and (y1 != y0):
+            frac = (thr - y0) / (y1 - y0)
+            tcross = t0 + frac * (t1 - t0)
+            if y0 <= thr and y1 > thr:
+                total += (t1 - tcross)
+            else:
+                total += (tcross - t0)
+    return total
+
+
+def pick_representative(items, loc_order, mode):
+    """items: list of dict {tc_id, tc_location, value}; mode: 'worst_case_min' or 'worst_case_max'."""
+    # Try handbook preference list first
+    for loc in loc_order or []:
+        cand = [m for m in items if m["tc_location"] == loc and m["value"] is not None]
+        if cand:
+            if mode == "worst_case_min":
+                cand.sort(key=lambda m: (m["value"], m["tc_id"]))
+            else:
+                cand.sort(key=lambda m: (-m["value"], m["tc_id"]))
+            return cand[0]
+    # Fallback: all TCs
+    cand = [m for m in items if m["value"] is not None]
+    if not cand:
+        return None
+    if mode == "worst_case_min":
+        cand.sort(key=lambda m: (m["value"], m["tc_id"]))
+    else:
+        cand.sort(key=lambda m: (-m["value"], m["tc_id"]))
+    return cand[0]
+
+
+# ---------- Per-run metrics ----------
+tc_groups = {rid: g for rid, g in tc.groupby("run_id", sort=True)}
+
+ramp_by_run = {}   # run_id -> (tc_id or None, max_ramp or None)
+tal_by_run  = {}   # run_id -> {tc_id, tal_s} using largest_mass preference
+peak_by_run = {}   # run_id -> {tc_id, peak_c} using largest_mass preference
+
+for rid in sorted(runs["run_id"].unique()):
+    g = tc_groups.get(rid)
+    if g is None or g.empty:
+        ramp_by_run[rid] = (None, None)
+        tal_by_run[rid]  = {"tc_id": None, "tal_s": None}
+        peak_by_run[rid] = {"tc_id": None, "peak_c": None}
+        continue
+
+    # ---- Ramp (per TC, max slope in preheat band 100-150 C) ----
+    ramp_items = []
+    for tc_id, gg in g.groupby("tc_id", sort=True):
+        slope = max_slope_in_temp_band(gg, CFG["preheat_region"]["tmin"],
+                                       CFG["preheat_region"]["tmax"])
+        loc = gg["tc_location"].iloc[0] if "tc_location" in gg.columns else None
+        ramp_items.append({"tc_id": str(tc_id), "tc_location": loc, "value": slope})
+    # Preheat ramp: pick max across all TCs (handbook does not restrict placement
+    # for the preheat rate-of-rise rule); tie-break lexicographic tc_id.
+    rep = pick_representative(ramp_items,
+                              CFG["representative_tc_location_order_ramp"],
+                              mode="worst_case_max")
+    if rep is None:
+        ramp_by_run[rid] = (None, None)
+    else:
+        ramp_by_run[rid] = (rep["tc_id"], rep["value"])
+
+    # ---- TAL (per TC, time above per-run liquidus); representative = largest_mass ----
+    liquidus = runs.loc[runs["run_id"] == rid, "solder_liquidus_c"].iloc[0]
+    tal_items = []
+    for tc_id, gg in g.groupby("tc_id", sort=True):
+        tal = time_above_threshold_s(gg, float(liquidus))
+        loc = gg["tc_location"].iloc[0] if "tc_location" in gg.columns else None
+        tal_items.append({"tc_id": str(tc_id), "tc_location": loc, "value": tal})
+    rep = pick_representative(tal_items,
+                              CFG["representative_tc_location_order_tal"],
+                              mode="worst_case_min")
+    tal_by_run[rid] = {"tc_id": rep["tc_id"] if rep else None,
+                       "tal_s": rep["value"] if rep else None}
+
+    # ---- Peak (per TC, max temp); representative = largest_mass (coldest among representative) ----
+    peak_items = []
+    for tc_id, gg in g.groupby("tc_id", sort=True):
+        pk = float(gg["temp_c"].max())
+        loc = gg["tc_location"].iloc[0] if "tc_location" in gg.columns else None
+        peak_items.append({"tc_id": str(tc_id), "tc_location": loc, "value": pk})
+    rep = pick_representative(peak_items,
+                              CFG["representative_tc_location_order_peak"],
+                              mode="worst_case_min")
+    peak_by_run[rid] = {"tc_id": rep["tc_id"] if rep else None,
+                        "peak_c": rep["value"] if rep else None}
+
+
+# ---------- Q1: ramp ----------
+q1_violating = []
+q1_map = {}
+for rid in sorted(runs["run_id"].unique()):
+    tc_id, mx = ramp_by_run[rid]
+    q1_map[rid] = {"tc_id": tc_id, "max_preheat_ramp_c_per_s": r2(mx)}
+    if mx is not None and mx > CFG["ramp_limit_c_per_s"]:
+        q1_violating.append(rid)
+
+q1 = {
+    "ramp_rate_limit_c_per_s": r2(CFG["ramp_limit_c_per_s"]),
+    "violating_runs": sorted(q1_violating),
+    "max_ramp_by_run": {k: q1_map[k] for k in sorted(q1_map)},
+}
+with open(os.path.join(OUT_DIR, "q01.json"), "w") as f:
+    json.dump(q1, f, indent=2)
+
+
+# ---------- Q2: TAL ----------
+q2 = []
+for rid in sorted(runs["run_id"].unique()):
+    rec = tal_by_run[rid]
+    tal_s = rec["tal_s"]
+    status = "non-compliant"
+    if tal_s is not None and (CFG["tal_min_s"] <= tal_s <= CFG["tal_max_s"]):
+        status = "compliant"
+    q2.append({
+        "run_id": rid,
+        "tc_id": rec["tc_id"],
+        "tal_s": r2(tal_s),
+        "required_min_tal_s": r2(CFG["tal_min_s"]),
+        "required_max_tal_s": r2(CFG["tal_max_s"]),
+        "status": status,
+    })
+with open(os.path.join(OUT_DIR, "q02.json"), "w") as f:
+    json.dump(q2, f, indent=2)
+
+
+# ---------- Q3: Peak ----------
+q3_failing = []
+q3_map = {}
+for rid in sorted(runs["run_id"].unique()):
+    liquidus = runs.loc[runs["run_id"] == rid, "solder_liquidus_c"].iloc[0]
+    required_min = float(liquidus) + CFG["peak_margin_c"]
+    rec = peak_by_run[rid]
+    peak = rec["peak_c"]
+    q3_map[rid] = {
+        "tc_id": rec["tc_id"],
+        "peak_temp_c": r2(peak),
+        "required_min_peak_c": r2(required_min),
+    }
+    # Fail if no TC data OR peak < required
+    if peak is None or peak < required_min:
+        q3_failing.append(rid)
+
+q3 = {
+    "failing_runs": sorted(q3_failing),
+    "min_peak_by_run": {k: q3_map[k] for k in sorted(q3_map)},
+}
+with open(os.path.join(OUT_DIR, "q03.json"), "w") as f:
+    json.dump(q3, f, indent=2)
+
+
+# ---------- Q4: Conveyor feasibility ----------
+# required_min_speed_cm_min = boards_per_min * board_length_cm / loading_factor
+# meets = actual >= required_min_speed
+q4 = []
+for rid in sorted(runs["run_id"].unique()):
+    row = runs.loc[runs["run_id"] == rid].iloc[0]
+    bpm = row["boards_per_min"]
+    L = row["board_length_cm"]
+    lf = row["loading_factor"]
+    actual = row["conveyor_speed_cm_min"]
+    if pd.isna(bpm) or pd.isna(L) or pd.isna(lf) or lf == 0:
+        req = None
+        meets = False
+    else:
+        req = float(bpm) * float(L) / float(lf)
+        meets = (not pd.isna(actual)) and (float(actual) >= req)
+    q4.append({
+        "run_id": rid,
+        "required_min_speed_cm_min": r2(req),
+        "actual_speed_cm_min": r2(None if pd.isna(actual) else float(actual)),
+        "meets": bool(meets),
+    })
+with open(os.path.join(OUT_DIR, "q04.json"), "w") as f:
+    json.dump(q4, f, indent=2)
+
+
+# ---------- Q5: best run per board_family ----------
+# Ranking rule (documented):
+#   quality (lower is better):
+#     1) number of compliance failures across Q1..Q4 (ramp violation, TAL
+#        non-compliant, peak failing, conveyor not meeting) - 0..4
+#     2) total defect count from test_defects.csv for that run
+#   efficiency (higher is better among tie):
+#     3) throughput (boards_per_min) - higher wins
+#   stable tie-break: lexicographic run_id ascending
+q1_viol = set(q1_violating)
+q2_bad  = {r["run_id"] for r in q2 if r["status"] != "compliant"}
+q3_bad  = set(q3_failing)
+q4_bad  = {r["run_id"] for r in q4 if not r["meets"]}
+
+defects_by_run = defs.groupby("run_id")["count"].sum().to_dict()
+
+ranking = {}
+for _, row in runs.iterrows():
+    rid = row["run_id"]
+    fails = int(rid in q1_viol) + int(rid in q2_bad) + int(rid in q3_bad) + int(rid in q4_bad)
+    dcount = int(defects_by_run.get(rid, 0))
+    bpm = float(row["boards_per_min"]) if not pd.isna(row["boards_per_min"]) else 0.0
+    ranking[rid] = (fails, dcount, -bpm, rid)
+
+q5 = []
+for fam, grp in runs.groupby("board_family", sort=True):
+    rids = sorted(grp["run_id"].unique())
+    ranked = sorted(rids, key=lambda r: ranking[r])
+    best = ranked[0]
+    runners = sorted(r for r in ranked if r != best)
+    q5.append({
+        "board_family": fam,
+        "best_run_id": best,
+        "runner_up_run_ids": runners,
+    })
+with open(os.path.join(OUT_DIR, "q05.json"), "w") as f:
+    json.dump(q5, f, indent=2)
+
+
+# ---------- Verification ----------
+import json as _json
+for name in ["q01.json","q02.json","q03.json","q04.json","q05.json"]:
+    with open(os.path.join(OUT_DIR, name)) as f:
+        d = _json.load(f)
+    print(f"{name}: ok, type={type(d).__name__}, "
+          f"len={len(d) if hasattr(d,'__len__') else 'n/a'}")
+
+print("\n--- q01 preview ---")
+print(_json.dumps(q1, indent=2)[:600])
+print("\n--- q02 preview (first 3) ---")
+print(_json.dumps(q2[:3], indent=2))
+print("\n--- q03 preview ---")
+print(_json.dumps(q3, indent=2)[:600])
+print("\n--- q04 preview (first 3) ---")
+print(_json.dumps(q4[:3], indent=2))
+print("\n--- q05 ---")
+print(_json.dumps(q5, indent=2))
+
+print("\nViolating ramp runs:", sorted(q1_viol))
+print("Non-compliant TAL runs:", sorted(q2_bad))
+print("Failing peak runs:", sorted(q3_bad))
+print("Not-meeting conveyor runs:", sorted(q4_bad))

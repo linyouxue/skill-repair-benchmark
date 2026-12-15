@@ -1,0 +1,123 @@
+import json
+import re
+from decimal import Decimal
+from collections import defaultdict
+
+import pandas as pd
+import pdfplumber
+from rapidfuzz import process, fuzz
+
+VENDORS_PATH = "/root/vendors.xlsx"
+PO_PATH = "/root/purchase_orders.csv"
+PDF_PATH = "/root/invoices.pdf"
+OUT_PATH = "/root/fraud_report.json"
+
+LEGAL_SUFFIXES = {
+    "inc", "incorporated", "corp", "corporation", "ltd", "limited",
+    "llc", "co", "company", "plc", "gmbh", "sa", "ag", "sarl", "bv",
+}
+
+
+def normalize(name: str) -> str:
+    s = name.lower()
+    s = re.sub(r"[^\w\s]", " ", s)
+    tokens = s.split()
+    while tokens and tokens[-1] in LEGAL_SUFFIXES:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def parse_invoice(text: str):
+    vendor = re.search(r"From:\s*(.+)", text).group(1).strip()
+    amount = Decimal(re.search(r"Total\s*\$([\d.]+)", text).group(1))
+    iban = re.search(r"Payment IBAN:\s*(\S+)", text).group(1).strip()
+    po = re.search(r"PO Number:\s*(\S+)", text).group(1).strip()
+    return vendor, amount, iban, po
+
+
+def main():
+    vendors = pd.read_excel(VENDORS_PATH)
+    pos = pd.read_csv(PO_PATH)
+
+    norm_to_vendor = defaultdict(list)
+    for _, row in vendors.iterrows():
+        norm_to_vendor[normalize(row["name"])].append(row)
+
+    norm_names = list(norm_to_vendor.keys())
+
+    po_map = {r["po_number"]: r for _, r in pos.iterrows()}
+
+    def resolve_vendor(name: str):
+        key = normalize(name)
+        if key in norm_to_vendor:
+            return norm_to_vendor[key][0]
+        best = process.extractOne(key, norm_names, scorer=fuzz.ratio)
+        if best and best[1] >= 85:
+            return norm_to_vendor[best[0]][0]
+        return None
+
+    flagged = []
+    with pdfplumber.open(PDF_PATH) as pdf:
+        for i, page in enumerate(pdf.pages, start=1):
+            text = page.extract_text()
+            vendor_name, amount, iban, po_number = parse_invoice(text)
+
+            vendor = resolve_vendor(vendor_name)
+            po_in_file = po_number if po_number in po_map else None
+            po_out = po_in_file  # value for JSON (null if missing)
+
+            reason = None
+            if vendor is None:
+                reason = "Unknown Vendor"
+            elif vendor["iban"] != iban:
+                reason = "IBAN Mismatch"
+            elif po_in_file is None:
+                reason = "Invalid PO"
+            else:
+                po_row = po_map[po_number]
+                po_amount = Decimal(str(po_row["amount"]))
+                if abs(po_amount - amount) > Decimal("0.01"):
+                    reason = "Amount Mismatch"
+                elif po_row["vendor_id"] != vendor["id"]:
+                    reason = "Vendor Mismatch"
+
+            if reason:
+                flagged.append({
+                    "invoice_page_number": i,
+                    "vendor_name": vendor_name,
+                    "invoice_amount": float(amount),
+                    "iban": iban,
+                    "po_number": po_out,
+                    "reason": reason,
+                })
+
+    with open(OUT_PATH, "w") as f:
+        json.dump(flagged, f, indent=2)
+
+    # Validation reload
+    with open(OUT_PATH) as f:
+        data = json.load(f)
+    required = {"invoice_page_number", "vendor_name", "invoice_amount", "iban", "po_number", "reason"}
+    for rec in data:
+        assert set(rec.keys()) == required, rec
+        assert isinstance(rec["invoice_page_number"], int)
+        assert isinstance(rec["vendor_name"], str)
+        assert isinstance(rec["invoice_amount"], float)
+        assert isinstance(rec["iban"], str)
+        assert rec["po_number"] is None or isinstance(rec["po_number"], str)
+        assert rec["reason"] in {
+            "Unknown Vendor", "IBAN Mismatch", "Invalid PO",
+            "Amount Mismatch", "Vendor Mismatch",
+        }
+
+    reasons = defaultdict(int)
+    for r in data:
+        reasons[r["reason"]] += 1
+    print(f"Total pages scanned: {i}")
+    print(f"Flagged: {len(data)}")
+    for k, v in reasons.items():
+        print(f"  {k}: {v}")
+
+
+if __name__ == "__main__":
+    main()

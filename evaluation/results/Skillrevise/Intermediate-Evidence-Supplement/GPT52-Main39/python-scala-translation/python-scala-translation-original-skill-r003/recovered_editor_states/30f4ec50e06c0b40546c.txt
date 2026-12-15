@@ -1,0 +1,591 @@
+import java.nio.charset.{Charset, StandardCharsets}
+import java.time.format.DateTimeFormatter
+import java.time.{Instant, LocalDate, LocalDateTime, ZoneOffset, ZonedDateTime}
+import java.util.Locale
+
+import scala.annotation.tailrec
+import scala.collection.mutable
+import scala.math.BigDecimal.RoundingMode
+
+// ============================================================================
+// Enums and Core Data Model
+// ============================================================================
+
+sealed trait TokenType extends Product with Serializable { def value: String }
+
+object TokenType {
+  case object STRING extends TokenType { override val value: String = "string" }
+  case object NUMERIC extends TokenType { override val value: String = "numeric" }
+  case object TEMPORAL extends TokenType { override val value: String = "temporal" }
+  case object STRUCTURED extends TokenType { override val value: String = "structured" }
+  case object BINARY extends TokenType { override val value: String = "binary" }
+  case object NULL extends TokenType { override val value: String = "null" }
+
+  val values: List[TokenType] = List(STRING, NUMERIC, TEMPORAL, STRUCTURED, BINARY, NULL)
+
+  def fromString(s: String): Option[TokenType] = values.find(_.value == s)
+}
+
+final case class Token(
+  value: String,
+  tokenType: TokenType,
+  metadata: Map[String, Any] = Map.empty
+) extends Serializable {
+
+  def withMetadata(kvs: (String, Any)*): Token =
+    if (kvs.isEmpty) this else copy(metadata = metadata ++ kvs.toMap)
+
+  def withMetadata(more: Map[String, Any]): Token =
+    if (more.isEmpty) this else copy(metadata = metadata ++ more)
+}
+
+// ============================================================================
+// Protocol-like Traits
+// ============================================================================
+
+trait Tokenizable extends Serializable {
+  def toToken: ***REDACTED***
+}
+
+trait HasLength extends Serializable {
+  def length: Int
+}
+
+trait TokenProcessor[-T] extends Serializable {
+  def process(item: T): Unit
+}
+
+// ============================================================================
+// Generic Containers (variance mirrors the Python example)
+// ============================================================================
+
+final class TokenContainer[+T](items: Seq[T]) extends Serializable {
+  private val all: Vector[T] = items.toVector
+
+  def getAll: Vector[T] = all
+
+  def mapTokens(f: T => String): Vector[String] = all.map(f)
+}
+
+final class TokenSink[-T] extends Serializable {
+  private val received: mutable.ListBuffer[Any] = mutable.ListBuffer.empty
+
+  def receive(item: T): Unit = received += item
+
+  def drain(): List[Any] = {
+    val out = received.toList
+    received.clear()
+    out
+  }
+}
+
+final class BivariantHandler[T](default: T) extends Serializable {
+  private var value: T = default
+
+  def get: T = value
+
+  def set(newValue: T): Unit = value = newValue
+
+  def transform(f: T => T): T = {
+    value = f(value)
+    value
+  }
+}
+
+// ============================================================================
+// Tokenizers
+// ============================================================================
+
+trait BaseTokenizer[-T] extends Serializable {
+  def tokenize(value: T): Token
+
+  def tokenizeBatch(values: IterableOnce[T]): Iterator[Token] =
+    values.iterator.map(tokenize)
+}
+
+final class StringTokenizer(
+  encoding: Charset = StandardCharsets.UTF_8,
+  normalizer: String => String = identity
+) extends BaseTokenizer[Any] {
+
+  def this(encoding: String, normalizer: String => String) =
+    this(Charset.forName(encoding), normalizer)
+
+  def this(encoding: String) =
+    this(Charset.forName(encoding), identity)
+
+  def tokenize(value: String): Token =
+    Token(normalizer(value), TokenType.STRING)
+
+  def tokenize(value: Array[Byte]): Token =
+    Token(normalizer(new String(value, encoding)), TokenType.STRING)
+
+  override def tokenize(value: Any): Token = ***REDACTED*** match {
+    case s: String => tokenize(s)
+    case b: Array[Byte] => tokenize(b)
+    case other =>
+      throw new IllegalArgumentException(s"StringTokenizer expected String or Array[Byte], got: ${other.getClass}")
+  }
+}
+
+final class NumericTokenizer(
+  precision: Int = 6,
+  formatOptions: Map[String, Any] = Map.empty
+) extends BaseTokenizer[Any] {
+
+  private def formatFloating(d: Double): String = {
+    val fmt = s"%.${precision}f"
+    String.format(Locale.ROOT, fmt, java.lang.Double.valueOf(d))
+  }
+
+  private def formatDecimal(d: BigDecimal): String =
+    d.setScale(precision, RoundingMode.HALF_UP).bigDecimal.toPlainString
+
+  override def tokenize(value: Any): Token = ***REDACTED***
+    val (strValue, originalType) = value match {
+      case bd: BigDecimal => (formatDecimal(bd), "Decimal")
+      case bd: java.math.BigDecimal => (formatDecimal(BigDecimal(bd)), "Decimal")
+      case d: Double => (formatFloating(d), "float")
+      case f: Float => (formatFloating(f.toDouble), "float")
+      case i: Int => (i.toString, "int")
+      case l: Long => (l.toString, "int")
+      case s: Short => (s.toString, "int")
+      case b: Byte => (b.toString, "int")
+      case bi: BigInt => (bi.toString, "int")
+      case other =>
+        throw new IllegalArgumentException(s"NumericTokenizer expected numeric type, got: ${other.getClass}")
+    }
+
+    Token(
+      value = strValue,
+      tokenType = TokenType.NUMERIC,
+      metadata = Map("original_type" -> originalType) ++ formatOptions
+    )
+  }
+}
+
+object TemporalTokenizer {
+  // Keep the Python strftime patterns to preserve intent.
+  val ISO_FORMAT: String = "%Y-%m-%dT%H:%M:%S"
+  val DATE_FORMAT: String = "%Y-%m-%d"
+
+  private val pythonToJava: Map[String, String] = Map(
+    "%Y" -> "yyyy",
+    "%m" -> "MM",
+    "%d" -> "dd",
+    "%H" -> "HH",
+    "%M" -> "mm",
+    "%S" -> "ss"
+  )
+
+  def pythonStrftimeToJava(pattern: String): String = {
+    // Minimal converter for the directives used in this module.
+    // If you need more directives, extend pythonToJava.
+    val out = new StringBuilder
+    var i = 0
+    while (i < pattern.length) {
+      if (pattern.charAt(i) == '%' && i + 1 < pattern.length) {
+        val directive = pattern.substring(i, i + 2)
+        pythonToJava.get(directive) match {
+          case Some(java) => out.append(java); i += 2
+          case None => throw new IllegalArgumentException(s"Unsupported strftime directive: $directive")
+        }
+      } else {
+        out.append(pattern.charAt(i))
+        i += 1
+      }
+    }
+    out.toString
+  }
+}
+
+final class TemporalTokenizer(formatStr: Option[String] = None) extends BaseTokenizer[Any] {
+  import TemporalTokenizer._
+
+  def this(formatStr: String) = this(Option(formatStr))
+
+  private def formatterFor(value: Any): DateTimeFormatter = {
+    val pythonPattern = formatStr.getOrElse {
+      value match {
+        case _: LocalDateTime | _: ZonedDateTime | _: Instant => ISO_FORMAT
+        case _: LocalDate => DATE_FORMAT
+        case _ => DATE_FORMAT
+      }
+    }
+
+    DateTimeFormatter.ofPattern(pythonStrftimeToJava(pythonPattern))
+  }
+
+  override def tokenize(value: Any): Token = ***REDACTED***
+    val fmt = formatterFor(value)
+
+    val rendered = value match {
+      case dt: LocalDateTime => dt.format(fmt)
+      case d: LocalDate => d.format(fmt)
+      case zdt: ZonedDateTime => zdt.toLocalDateTime.format(fmt)
+      case i: Instant => LocalDateTime.ofInstant(i, ZoneOffset.UTC).format(fmt)
+      case other =>
+        throw new IllegalArgumentException(s"TemporalTokenizer expected LocalDate/LocalDateTime/ZonedDateTime/Instant, got: ${other.getClass}")
+    }
+
+    Token(rendered, TokenType.TEMPORAL)
+  }
+}
+
+final class UniversalTokenizer(
+  private val stringTokenizer: StringTokenizer = new StringTokenizer(),
+  private val numericTokenizer: NumericTokenizer = new NumericTokenizer(),
+  private val temporalTokenizer: TemporalTokenizer = new TemporalTokenizer()
+) extends Serializable {
+
+  def tokenize(value: Any): Token = ***REDACTED*** match {
+    case null => Token("NULL", TokenType.NULL)
+    case None => Token("NULL", TokenType.NULL)
+    case Some(v) => tokenize(v)
+
+    case t: Tokenizable => Token(t.toToken, TokenType.STRUCTURED)
+
+    case s: String => stringTokenizer.tokenize(s)
+    case b: Array[Byte] => stringTokenizer.tokenize(b)
+
+    case _: Int | _: Long | _: Short | _: Byte | _: BigInt | _: Float | _: Double | _: BigDecimal | _: java.math.BigDecimal =>
+      numericTokenizer.tokenize(value)
+
+    case _: LocalDate | _: LocalDateTime | _: ZonedDateTime | _: Instant =>
+      temporalTokenizer.tokenize(value)
+
+    case other =>
+      Token(other.toString, TokenType.STRING, metadata = Map("fallback" -> true))
+  }
+}
+
+// ============================================================================
+// Mutable Batch (kept to mirror the Python contrast example)
+// ============================================================================
+
+final class MutableTokenBatch extends Serializable {
+  private val tokensBuffer: mutable.ListBuffer[Token] = mutable.ListBuffer.empty
+  private var processed: Boolean = false
+
+  def tokens: List[Token] = tokensBuffer.toList
+
+  def add(token: ***REDACTED*** Unit = {
+    if (processed) throw new IllegalStateException("Batch already processed")
+    tokensBuffer += token
+  }
+
+  def markProcessed(): Unit = processed = true
+}
+
+// ============================================================================
+// Token registry (nested generics + handlers)
+// ============================================================================
+
+final class TokenRegistry[T] extends Serializable {
+  private val registry: mutable.Map[String, TokenContainer[T]] = mutable.Map.empty
+  private val handlers: mutable.ListBuffer[T => Option[Token]] = mutable.ListBuffer.empty
+
+  def register(key: String, container: TokenContainer[T]): Unit =
+    registry.update(key, container)
+
+  def addHandler(handler: T => Option[Token]): Unit =
+    handlers += handler
+
+  def process(key: String): List[Option[Token]] =
+    registry.get(key) match {
+      case None => Nil
+      case Some(container) =>
+        container.getAll.toList.map { item =>
+          handlers.iterator
+            .map(_(item))
+            .collectFirst { case Some(t) => t }
+        }
+    }
+}
+
+// ============================================================================
+// Functor/Monad simulation (the Python code uses None/null-like absence)
+// ============================================================================
+
+class TokenFunctor[+A](val value: Option[A]) extends Serializable {
+  def map[B](f: A => B): TokenFunctor[B] = new TokenFunctor(value.map(f))
+
+  def flatMap[B](f: A => TokenFunctor[B]): TokenFunctor[B] =
+    new TokenFunctor(value.flatMap(a => f(a).value))
+
+  def getOrElse[B >: A](default: => B): B = value.getOrElse(default)
+}
+
+object TokenFunctor {
+  def apply[A](value: A): TokenFunctor[A] = new TokenFunctor(Option(value))
+  def fromOption[A](value: Option[A]): TokenFunctor[A] = new TokenFunctor(value)
+}
+
+final class TokenMonad[+A](override val value: Option[A]) extends TokenFunctor[A](value) {
+  override def map[B](f: A => B): TokenMonad[B] = new TokenMonad(value.map(f))
+
+  def flatMap[B](f: A => TokenMonad[B]): TokenMonad[B] =
+    new TokenMonad(value.flatMap(a => f(a).value))
+
+  override def getOrElse[B >: A](default: => B): B = value.getOrElse(default)
+
+  def ap[B](fWrapped: TokenMonad[A => B]): TokenMonad[B] =
+    new TokenMonad(for {
+      a <- value
+      f <- fWrapped.value
+    } yield f(a))
+}
+
+object TokenMonad {
+  def pure[A](value: A): TokenMonad[A] = new TokenMonad(Option(value))
+  def fromOption[A](value: Option[A]): TokenMonad[A] = new TokenMonad(value)
+
+  def apply[A](value: A): TokenMonad[A] = pure(value)
+}
+
+// ============================================================================
+// JSON structure tokenization (a small, dependency-free ADT)
+// ============================================================================
+
+sealed trait JsonValue extends Product with Serializable
+
+object JsonValue {
+  case object Null extends JsonValue
+  final case class Str(value: String) extends JsonValue
+  final case class Num(value: BigDecimal) extends JsonValue
+  final case class Bool(value: Boolean) extends JsonValue
+  final case class Arr(value: Vector[JsonValue]) extends JsonValue
+  final case class Obj(value: Map[String, JsonValue]) extends JsonValue
+
+  def fromAny(value: Any): Option[JsonValue] = value match {
+    case null => Some(Null)
+    case None => Some(Null)
+    case Some(v) => fromAny(v)
+
+    case s: String => Some(Str(s))
+    case b: Boolean => Some(Bool(b))
+    case i: Int => Some(Num(BigDecimal(i)))
+    case l: Long => Some(Num(BigDecimal(l)))
+    case d: Double => Some(Num(BigDecimal(d)))
+    case f: Float => Some(Num(BigDecimal(f.toDouble)))
+    case bd: BigDecimal => Some(Num(bd))
+    case bd: java.math.BigDecimal => Some(Num(BigDecimal(bd)))
+
+    case xs: Seq[_] =>
+      val converted = xs.iterator.map(fromAny).toVector
+      if (converted.forall(_.isDefined)) Some(Arr(converted.flatten)) else None
+
+    case m: Map[_, _] =>
+      val kvs = m.iterator.collect { case (k: String, v) => k -> fromAny(v) }.toVector
+      if (kvs.forall(_._2.isDefined)) Some(Obj(kvs.map { case (k, ov) => k -> ov.get }.toMap))
+      else None
+
+    case _ => None
+  }
+}
+
+final class JsonTokenizer(pretty: Boolean = false) extends Serializable {
+  import JsonValue._
+
+  private def escape(s: String): String =
+    s.flatMap {
+      case '"' => "\\\""
+      case '\\' => "\\\\"
+      case '\b' => "\\b"
+      case '\f' => "\\f"
+      case '\n' => "\\n"
+      case '\r' => "\\r"
+      case '\t' => "\\t"
+      case c if c.isControl => f"\\u${c.toInt}%04x"
+      case c => c.toString
+    }
+
+  private def render(value: JsonValue, level: Int): String = {
+    val indent = if (pretty) "  " * level else ""
+    val newline = if (pretty) "\n" else ""
+    val sep = if (pretty) ": " else ":"
+
+    value match {
+      case Null => "null"
+      case Str(s) => s"\"${escape(s)}\""
+      case Num(n) => n.bigDecimal.toPlainString
+      case Bool(b) => if (b) "true" else "false"
+
+      case Arr(items) =>
+        if (items.isEmpty) "[]"
+        else {
+          val inner = items.map(v => s"${if (pretty) indent + "  " else ""}${render(v, level + 1)}")
+          val joined = inner.mkString("," + newline)
+          s"[${newline}${joined}${newline}${indent}]"
+        }
+
+      case Obj(fields) =>
+        if (fields.isEmpty) "{}"
+        else {
+          val inner = fields.toVector.sortBy(_._1).map { case (k, v) =>
+            val kvIndent = if (pretty) indent + "  " else ""
+            s"${kvIndent}\"${escape(k)}\"$sep${render(v, level + 1)}"
+          }
+          val joined = inner.mkString("," + newline)
+          s"{${newline}${joined}${newline}${indent}}"
+        }
+    }
+  }
+
+  def tokenize(value: JsonValue): Token =
+    Token(render(value, 0), TokenType.STRUCTURED, metadata = Map("json" -> true))
+
+  def tokenizePath(value: JsonValue, path: String): Option[Token] = {
+    val parts = path.split("\\.").toList.filter(_.nonEmpty)
+
+    def loop(current: JsonValue, remaining: List[String]): Option[JsonValue] = remaining match {
+      case Nil => Some(current)
+      case part :: tail =>
+        current match {
+          case Obj(fields) => fields.get(part).flatMap(loop(_, tail))
+          case Arr(items) if part.forall(_.isDigit) =>
+            val idx = part.toInt
+            items.lift(idx).flatMap(loop(_, tail))
+          case _ => None
+        }
+    }
+
+    loop(value, parts).map(tokenize)
+  }
+}
+
+// ============================================================================
+// Whitespace tokenizer
+// ============================================================================
+
+final class WhitespaceTokenizer(
+  lowercase: Boolean = false,
+  minLength: Int = 0,
+  maxLength: Option[Int] = None,
+  stripPunctuation: Boolean = false
+) extends Serializable {
+
+  private val punctuation: Set[Char] = ".,!?;:'\"()[]{}".toSet
+
+  private def stripEdgePunctuation(word: String): String = {
+    def dropLeading(s: String): String = s.dropWhile(punctuation.contains)
+    def dropTrailing(s: String): String = s.reverse.dropWhile(punctuation.contains).reverse
+    dropTrailing(dropLeading(word))
+  }
+
+  private def processToken(word0: String): Option[String] = {
+    val word1 = if (stripPunctuation) stripEdgePunctuation(word0) else word0
+    val word2 = if (lowercase) word1.toLowerCase(Locale.ROOT) else word1
+
+    if (word2.length < minLength) None
+    else {
+      val trimmed = maxLength match {
+        case Some(m) if word2.length > m => word2.take(m)
+        case _ => word2
+      }
+      Option(trimmed).filter(_.nonEmpty)
+    }
+  }
+
+  def tokenize(text: String): List[Token] = {
+    val words = text.split("\\s+").toList.filter(_.nonEmpty)
+
+    words.zipWithIndex.flatMap { case (word, i) =>
+      processToken(word).map { processed =>
+        Token(
+          value = processed,
+          tokenType = TokenType.STRING,
+          metadata = Map("position" -> i, "original" -> word)
+        )
+      }
+    }
+  }
+
+  def tokenizeToStrings(text: String): List[String] = tokenize(text).map(_.value)
+
+  def tokenizeWithPositions(text: String): List[(String, Int, Int)] = {
+    val words = text.split("\\s+").toList.filter(_.nonEmpty)
+
+    @tailrec
+    def loop(remaining: List[String], currentPos: Int, acc: List[(String, Int, Int)]): List[(String, Int, Int)] =
+      remaining match {
+        case Nil => acc.reverse
+        case word :: tail =>
+          val start = text.indexOf(word, currentPos)
+          val end = if (start >= 0) start + word.length else currentPos
+
+          val nextAcc = processToken(word) match {
+            case Some(processed) if start >= 0 => (processed, start, end) :: acc
+            case _ => acc
+          }
+
+          loop(tail, end, nextAcc)
+      }
+
+    loop(words, 0, Nil)
+  }
+
+  def countTokens(text: String): Int = tokenize(text).length
+}
+
+// ============================================================================
+// Builder Pattern with Fluent Interface
+// ============================================================================
+
+final case class TokenizerValidationError(message: String) extends RuntimeException(message)
+
+final class TokenizerBuilder[T] extends Serializable {
+  private var normalizers: Vector[String => String] = Vector.empty
+  private var validators: Vector[T => Boolean] = Vector.empty
+  private var metadata: Map[String, Any] = Map.empty
+
+  def withNormalizer(normalizer: String => String): TokenizerBuilder[T] = {
+    normalizers = normalizers :+ normalizer
+    this
+  }
+
+  def withValidator(validator: T => Boolean): TokenizerBuilder[T] = {
+    validators = validators :+ validator
+    this
+  }
+
+  def withMetadata(kvs: (String, Any)*): TokenizerBuilder[T] = {
+    metadata = metadata ++ kvs.toMap
+    this
+  }
+
+  def build(): T => Token = ***REDACTED***
+    val ns = normalizers
+    val vs = validators
+    val md = metadata
+
+    (value: T) => {
+      vs.foreach { v =>
+        if (!v(value)) throw TokenizerValidationError(s"Validation failed for $value")
+      }
+
+      val normalized = ns.foldLeft(value.toString) { case (acc, n) => n(acc) }
+      Token(normalized, TokenType.STRING, md)
+    }
+  }
+}
+
+// ============================================================================
+// Module-level convenience functions (Scala 2.13: placed in an object)
+// ============================================================================
+
+object Tokenizer {
+  private val universal: UniversalTokenizer = new UniversalTokenizer()
+
+  def tokenize(value: Any): Token = ***REDACTED***
+
+  def tokenizeBatch(values: IterableOnce[Any]): Iterator[Token] =
+    values.iterator.map(tokenize)
+
+  /** Convenience: return only the token string value. */
+  def toToken(value: Any): String = tokenize(value).value
+
+  /** Convenience: enrich a token with more metadata. */
+  def withMetadata(token: ***REDACTED***, kvs: (String, Any)*): Token =
+    token.withMetadata(kvs: _*)
+}

@@ -1,0 +1,284 @@
+import cv2
+import numpy as np
+import json
+import os
+
+VIDEO_PATH = "/root/input.mp4"
+INSTR_PATH = "/root/pred_instructions.json"
+MASKS_PATH = "/root/pred_dyn_masks.npz"
+TARGET_FPS = 5
+
+cap = cv2.VideoCapture(VIDEO_PATH)
+total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+fps = cap.get(cv2.CAP_PROP_FPS)
+H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+step = max(1, int(round(fps / TARGET_FPS)))
+sample_ids = list(range(0, total, step))
+print(f"total={total} fps={fps} HxW={H}x{W} step={step} N={len(sample_ids)}")
+print("sample_ids:", sample_ids)
+
+# Read sampled frames
+frames = []
+idx_set = set(sample_ids)
+i = 0
+pos = 0
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+    if pos in idx_set:
+        frames.append(frame)
+    pos += 1
+cap.release()
+assert len(frames) == len(sample_ids), f"{len(frames)} vs {len(sample_ids)}"
+
+N = len(frames)
+grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
+
+# --- Pair-wise global transform estimation ---
+transforms = []  # per pair (i,i+1): dict with dx,dy,rot,scale,M,kind
+for i in range(N - 1):
+    g0, g1 = grays[i], grays[i + 1]
+    pts0 = cv2.goodFeaturesToTrack(g0, maxCorners=800, qualityLevel=0.01,
+                                   minDistance=8, blockSize=7)
+    M = None
+    kind = "identity"
+    dx = dy = rot = 0.0
+    scale = 1.0
+    if pts0 is not None and len(pts0) >= 10:
+        pts1, st, err = cv2.calcOpticalFlowPyrLK(g0, g1, pts0, None,
+                                                 winSize=(21, 21), maxLevel=3)
+        st = st.reshape(-1).astype(bool)
+        p0 = pts0.reshape(-1, 2)[st]
+        p1 = pts1.reshape(-1, 2)[st]
+        if len(p0) >= 10:
+            Ma, inl = cv2.estimateAffinePartial2D(p0, p1, method=cv2.RANSAC,
+                                                   ransacReprojThreshold=3.0)
+            if Ma is not None:
+                M = Ma
+                kind = "affine"
+                dx = Ma[0, 2]
+                dy = Ma[1, 2]
+                a, b = Ma[0, 0], Ma[0, 1]
+                scale = float(np.sqrt(a * a + b * b))
+                rot = float(np.arctan2(b, a))  # radians; y-down image coords
+    transforms.append(dict(dx=dx, dy=dy, rot=rot, scale=scale, M=M, kind=kind))
+
+dxs = np.array([t["dx"] for t in transforms])
+dys = np.array([t["dy"] for t in transforms])
+rots = np.array([t["rot"] for t in transforms])
+scs = np.array([t["scale"] for t in transforms])
+print("dx stats", np.min(dxs), np.median(dxs), np.max(dxs))
+print("dy stats", np.min(dys), np.median(dys), np.max(dys))
+print("rot(deg) stats", np.degrees([rots.min(), np.median(rots), rots.max()]))
+print("scale stats", scs.min(), np.median(scs), scs.max())
+
+# --- Thresholds: median + k*MAD, normalized by frame size ---
+def mad(x):
+    return 1.4826 * np.median(np.abs(x - np.median(x))) + 1e-9
+
+# Minimum thresholds derived from image dims (noise floor)
+th_dx = max(mad(dxs) * 1.5, W * 0.003)   # ~0.3% of width
+th_dy = max(mad(dys) * 1.5, H * 0.003)
+th_rot = max(mad(rots) * 1.5, np.deg2rad(0.25))
+th_scale = max(mad(scs) * 1.5, 0.0025)
+print("thresholds dx,dy,rot(deg),scale:", th_dx, th_dy, np.degrees(th_rot), th_scale)
+
+labels_per_pair = []
+for t in transforms:
+    labs = []
+    # Pan: image shifts right (dx>0) => camera pans LEFT; dx<0 => Pan Right
+    if t["dx"] > th_dx:
+        labs.append("Pan Left")
+    elif t["dx"] < -th_dx:
+        labs.append("Pan Right")
+    # Tilt: image shifts down (dy>0) => camera tilts UP; dy<0 => Tilt Down
+    if t["dy"] > th_dy:
+        labs.append("Tilt Up")
+    elif t["dy"] < -th_dy:
+        labs.append("Tilt Down")
+    # Roll: in y-down coords, positive math angle = CCW in image = Roll Right? 
+    # Content rotates CCW => camera rolls clockwise = Roll Right.
+    # Being conservative: positive rot (y-down math) = Roll Right (content CCW).
+    if t["rot"] > th_rot:
+        labs.append("Roll Right")
+    elif t["rot"] < -th_rot:
+        labs.append("Roll Left")
+    # Dolly: scale>1 means content zooms in => camera moves forward = Dolly In
+    if t["scale"] > 1.0 + th_scale:
+        labs.append("Dolly In")
+    elif t["scale"] < 1.0 - th_scale:
+        labs.append("Dolly Out")
+    if not labs:
+        labs = ["Stay"]
+    labels_per_pair.append(labs)
+
+# Assign label per sampled frame: pair (i, i+1) describes motion at interval i->i+1
+# For the last frame, reuse the previous pair's label.
+labels_per_frame = []
+for i in range(N):
+    if i < len(labels_per_pair):
+        labels_per_frame.append(labels_per_pair[i])
+    else:
+        labels_per_frame.append(labels_per_pair[-1])
+
+# Build JSON with keys "i->i+1"
+instructions = {}
+for i in range(N):
+    instructions[f"{i}->{i+1}"] = labels_per_frame[i]
+
+with open(INSTR_PATH, "w") as f:
+    json.dump(instructions, f, indent=2)
+print("Wrote", INSTR_PATH)
+
+# Histogram
+from collections import Counter
+cnt = Counter()
+for labs in labels_per_frame:
+    cnt[tuple(sorted(labs))] += 1
+print("label histogram:", cnt)
+
+# --- Dynamic masks via warped difference ---
+# Kernel sizes & min-area derived from image size
+min_side = min(H, W)
+k_open = max(3, min_side // 240) | 1   # odd
+k_close = max(5, min_side // 120) | 1
+min_area = int(H * W * 0.0008)         # 0.08% of image
+print("k_open,k_close,min_area:", k_open, k_close, min_area)
+
+masks = []  # one per sampled frame
+# Frame 0: zero mask (no prior frame)
+masks.append(np.zeros((H, W), dtype=bool))
+
+for i in range(1, N):
+    g_prev = grays[i - 1]
+    g_cur = grays[i]
+    t = transforms[i - 1]
+    M = t["M"]
+    valid = np.ones((H, W), dtype=np.uint8) * 255
+    if M is not None:
+        warped = cv2.warpAffine(g_prev, M, (W, H),
+                                flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        v = cv2.warpAffine(valid, M, (W, H), flags=cv2.INTER_NEAREST,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    else:
+        warped = g_prev
+        v = valid
+    diff = cv2.absdiff(g_cur, warped)
+    valid_mask = v > 0
+    # Possibly refine with homography if residual is high
+    vals = diff[valid_mask]
+    if vals.size == 0:
+        masks.append(np.zeros((H, W), dtype=bool))
+        continue
+    med = float(np.median(vals))
+    mad_v = 1.4826 * float(np.median(np.abs(vals - med))) + 1e-6
+    # High residual: try homography fallback
+    if med > 15 and M is not None:
+        # Re-detect & match for homography
+        pts0 = cv2.goodFeaturesToTrack(g_prev, maxCorners=1200, qualityLevel=0.01,
+                                       minDistance=8, blockSize=7)
+        if pts0 is not None and len(pts0) >= 20:
+            pts1, st, _ = cv2.calcOpticalFlowPyrLK(g_prev, g_cur, pts0, None,
+                                                   winSize=(21, 21), maxLevel=3)
+            st = st.reshape(-1).astype(bool)
+            p0 = pts0.reshape(-1, 2)[st]
+            p1 = pts1.reshape(-1, 2)[st]
+            if len(p0) >= 20:
+                Hm, inl = cv2.findHomography(p0, p1, cv2.RANSAC, 3.0)
+                if Hm is not None:
+                    warped2 = cv2.warpPerspective(g_prev, Hm, (W, H),
+                                                   flags=cv2.INTER_LINEAR,
+                                                   borderMode=cv2.BORDER_CONSTANT,
+                                                   borderValue=0)
+                    v2 = cv2.warpPerspective(valid, Hm, (W, H),
+                                              flags=cv2.INTER_NEAREST,
+                                              borderMode=cv2.BORDER_CONSTANT,
+                                              borderValue=0)
+                    diff2 = cv2.absdiff(g_cur, warped2)
+                    vals2 = diff2[v2 > 0]
+                    if vals2.size > 0 and float(np.median(vals2)) < med:
+                        diff = diff2
+                        valid_mask = v2 > 0
+                        vals = vals2
+                        med = float(np.median(vals))
+                        mad_v = 1.4826 * float(np.median(np.abs(vals - med))) + 1e-6
+
+    thr = med + 4.0 * mad_v
+    bin_mask = (diff > thr) & valid_mask
+
+    # Morphology
+    ker_o = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open))
+    ker_c = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
+    m = bin_mask.astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, ker_o)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, ker_c)
+
+    # Drop small components
+    num, lab, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    keep = np.zeros_like(m, dtype=bool)
+    for cc in range(1, num):
+        if stats[cc, cv2.CC_STAT_AREA] >= min_area:
+            keep |= (lab == cc)
+    masks.append(keep)
+
+# Coverage stats
+cov = [m.sum() / (H * W) for m in masks]
+print("coverage min/med/max:", min(cov), float(np.median(cov)), max(cov))
+
+# --- Write CSR NPZ (no scipy) ---
+out = {"shape": np.array([H, W], dtype=np.int32)}
+for i, m in enumerate(masks):
+    rows, cols = np.nonzero(m)
+    # Sort by row then col (np.nonzero already does row-major)
+    indices = cols.astype(np.int32)
+    data = np.ones(indices.size, dtype=np.uint8)
+    counts = np.bincount(rows, minlength=H)
+    indptr = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+    out[f"f_{i}_data"] = data
+    out[f"f_{i}_indices"] = indices
+    out[f"f_{i}_indptr"] = indptr
+
+np.savez(MASKS_PATH, **out)
+print("Wrote", MASKS_PATH)
+
+# --- Reload-and-assert validation ---
+npz = np.load(MASKS_PATH)
+assert tuple(npz["shape"]) == (H, W)
+cnt_frames = 0
+while f"f_{cnt_frames}_data" in npz.files:
+    cnt_frames += 1
+assert cnt_frames == N, (cnt_frames, N)
+for i in range(N):
+    data = npz[f"f_{i}_data"]
+    indices = npz[f"f_{i}_indices"]
+    indptr = npz[f"f_{i}_indptr"]
+    assert indptr.shape[0] == H + 1
+    assert indptr[-1] == indices.size == data.size
+    if indices.size > 0:
+        assert indices.min() >= 0 and indices.max() < W
+    # Rebuild and check against original
+    rebuilt = np.zeros((H, W), dtype=bool)
+    for r in range(H):
+        s, e = indptr[r], indptr[r + 1]
+        if e > s:
+            # ensure sorted
+            assert np.all(np.diff(indices[s:e]) >= 0)
+            rebuilt[r, indices[s:e]] = True
+    assert np.array_equal(rebuilt, masks[i])
+
+# Validate JSON
+j = json.load(open(INSTR_PATH))
+assert len(j) == N
+valid_labels = {"Stay", "Dolly In", "Dolly Out", "Pan Left", "Pan Right",
+                "Tilt Up", "Tilt Down", "Roll Left", "Roll Right"}
+for k, v in j.items():
+    s, e = k.split("->")
+    assert s.isdigit() and e.isdigit() and int(e) == int(s) + 1
+    assert isinstance(v, list) and len(v) >= 1
+    for lbl in v:
+        assert lbl in valid_labels, lbl
+
+print("ALL VALIDATION PASSED. N=", N)

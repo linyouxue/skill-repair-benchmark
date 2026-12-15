@@ -1,0 +1,243 @@
+import os, json, math
+import pandas as pd
+
+DATA_DIR = "/app/data"
+OUT_DIR = "/app/output"
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# Handbook-derived config
+# Preheat: 100C to 150C; rate of rise must be < 2 C/s (handbook p.3)
+# TAL/wetting time: 30 to 60 seconds above liquidus (handbook p.3)
+# Peak margin: ~20 C above liquidus (handbook p.3)
+# Conveyor min speed: boards_per_min * board_length_cm / loading_factor (handbook p.12)
+cfg = {
+    "preheat_tmin_c": 100.0,
+    "preheat_tmax_c": 150.0,
+    "ramp_limit_c_per_s": 2.0,
+    "tal_min_s": 30.0,
+    "tal_max_s": 60.0,
+    "peak_margin_c": 20.0,
+}
+
+runs = pd.read_csv(os.path.join(DATA_DIR, "mes_log.csv"))
+tc   = pd.read_csv(os.path.join(DATA_DIR, "thermocouples.csv"))
+defs = pd.read_csv(os.path.join(DATA_DIR, "test_defects.csv"))
+
+runs["run_id"] = runs["run_id"].astype(str)
+tc["run_id"]   = tc["run_id"].astype(str)
+tc["tc_id"]    = tc["tc_id"].astype(str)
+defs["run_id"] = defs["run_id"].astype(str)
+
+runs = runs.sort_values(["run_id"], kind="mergesort").reset_index(drop=True)
+tc   = tc.sort_values(["run_id","tc_id","time_s"], kind="mergesort").reset_index(drop=True)
+
+
+def r2(x):
+    if x is None:
+        return None
+    if isinstance(x, float) and (math.isnan(x) or math.isinf(x)):
+        return None
+    return float(round(float(x), 2))
+
+
+def max_slope_in_temp_band(df_tc, tmin, tmax):
+    g = df_tc.sort_values("time_s")
+    t = g["time_s"].to_numpy(dtype=float)
+    y = g["temp_c"].to_numpy(dtype=float)
+    best = None
+    for i in range(1, len(g)):
+        dt = t[i] - t[i-1]
+        if dt <= 0:
+            continue
+        if (tmin <= y[i-1] <= tmax) and (tmin <= y[i] <= tmax):
+            s = (y[i] - y[i-1]) / dt
+            best = s if best is None else max(best, s)
+    return best
+
+
+def time_above_threshold_s(df_tc, thr):
+    g = df_tc.sort_values("time_s")
+    t = g["time_s"].to_numpy(dtype=float)
+    y = g["temp_c"].to_numpy(dtype=float)
+    total = 0.0
+    for i in range(1, len(g)):
+        t0, t1 = t[i-1], t[i]
+        y0, y1 = y[i-1], y[i]
+        if t1 <= t0:
+            continue
+        if y0 > thr and y1 > thr:
+            total += (t1 - t0)
+            continue
+        crosses = (y0 <= thr < y1) or (y1 <= thr < y0)
+        if crosses and (y1 != y0):
+            frac = (thr - y0) / (y1 - y0)
+            tcross = t0 + frac * (t1 - t0)
+            if y0 <= thr and y1 > thr:
+                total += (t1 - tcross)
+            else:
+                total += (tcross - t0)
+    return total
+
+
+# =============== Q01: Max preheat ramp per run ===============
+q01_by_run = {}
+violating = []
+for run_id in sorted(runs["run_id"].unique()):
+    tc_run = tc[tc["run_id"] == run_id]
+    if tc_run.empty:
+        q01_by_run[run_id] = {"tc_id": None, "max_preheat_ramp_c_per_s": None}
+        continue
+    items = []
+    for tc_id, g in tc_run.groupby("tc_id", sort=True):
+        s = max_slope_in_temp_band(g, cfg["preheat_tmin_c"], cfg["preheat_tmax_c"])
+        if s is not None:
+            items.append((str(tc_id), float(s)))
+    if not items:
+        q01_by_run[run_id] = {"tc_id": None, "max_preheat_ramp_c_per_s": None}
+        continue
+    # Most representative = worst case (max slope). Tie-break: smallest tc_id
+    items.sort(key=lambda x: (-x[1], x[0]))
+    sel_tc, sel_s = items[0]
+    q01_by_run[run_id] = {"tc_id": sel_tc, "max_preheat_ramp_c_per_s": r2(sel_s)}
+    if sel_s > cfg["ramp_limit_c_per_s"]:
+        violating.append(run_id)
+
+q01 = {
+    "ramp_rate_limit_c_per_s": cfg["ramp_limit_c_per_s"],
+    "violating_runs": sorted(violating),
+    "max_ramp_by_run": {k: q01_by_run[k] for k in sorted(q01_by_run.keys())},
+}
+with open(os.path.join(OUT_DIR, "q01.json"), "w") as f:
+    json.dump(q01, f, indent=2)
+
+
+# =============== Q02: TAL per run ===============
+q02 = []
+run_liquidus = dict(zip(runs["run_id"], runs["solder_liquidus_c"]))
+for run_id in sorted(runs["run_id"].unique()):
+    liquidus = float(run_liquidus[run_id])
+    tc_run = tc[tc["run_id"] == run_id]
+    if tc_run.empty:
+        q02.append({
+            "run_id": run_id,
+            "tc_id": None,
+            "tal_s": None,
+            "required_min_tal_s": cfg["tal_min_s"],
+            "required_max_tal_s": cfg["tal_max_s"],
+            "status": "non-compliant",
+        })
+        continue
+    items = []
+    for tc_id, g in tc_run.groupby("tc_id", sort=True):
+        tal = time_above_threshold_s(g, liquidus)
+        items.append((str(tc_id), float(tal)))
+    # Representative = minimum TAL (coldest/worst-case), tie-break: smallest tc_id
+    items.sort(key=lambda x: (x[1], x[0]))
+    sel_tc, sel_tal = items[0]
+    status = "compliant" if cfg["tal_min_s"] <= sel_tal <= cfg["tal_max_s"] else "non-compliant"
+    q02.append({
+        "run_id": run_id,
+        "tc_id": sel_tc,
+        "tal_s": r2(sel_tal),
+        "required_min_tal_s": cfg["tal_min_s"],
+        "required_max_tal_s": cfg["tal_max_s"],
+        "status": status,
+    })
+q02.sort(key=lambda x: x["run_id"])
+with open(os.path.join(OUT_DIR, "q02.json"), "w") as f:
+    json.dump(q02, f, indent=2)
+
+
+# =============== Q03: Peak temperature compliance ===============
+q03_by_run = {}
+failing = []
+for run_id in sorted(runs["run_id"].unique()):
+    liquidus = float(run_liquidus[run_id])
+    required_peak = liquidus + cfg["peak_margin_c"]
+    tc_run = tc[tc["run_id"] == run_id]
+    if tc_run.empty:
+        q03_by_run[run_id] = {
+            "tc_id": None,
+            "peak_temp_c": None,
+            "required_min_peak_c": r2(required_peak),
+        }
+        failing.append(run_id)
+        continue
+    items = []
+    for tc_id, g in tc_run.groupby("tc_id", sort=True):
+        peak = float(g["temp_c"].max())
+        items.append((str(tc_id), peak))
+    # Coldest sensor = min peak, tie-break: smallest tc_id
+    items.sort(key=lambda x: (x[1], x[0]))
+    sel_tc, sel_peak = items[0]
+    q03_by_run[run_id] = {
+        "tc_id": sel_tc,
+        "peak_temp_c": r2(sel_peak),
+        "required_min_peak_c": r2(required_peak),
+    }
+    if sel_peak < required_peak:
+        failing.append(run_id)
+
+q03 = {
+    "failing_runs": sorted(failing),
+    "min_peak_by_run": {k: q03_by_run[k] for k in sorted(q03_by_run.keys())},
+}
+with open(os.path.join(OUT_DIR, "q03.json"), "w") as f:
+    json.dump(q03, f, indent=2)
+
+
+# =============== Q04: Conveyor speed feasibility ===============
+# Handbook: LINE SPEED (MINIMUM) = boards_per_min * length_per_board / load_factor
+q04 = []
+for _, row in runs.iterrows():
+    run_id = row["run_id"]
+    bpm = row["boards_per_min"]
+    L = row["board_length_cm"]
+    lf = row["loading_factor"]
+    actual = row["conveyor_speed_cm_min"]
+    try:
+        req = (float(bpm) * float(L)) / float(lf)
+    except Exception:
+        req = None
+    meets = (req is not None) and (float(actual) >= req)
+    q04.append({
+        "run_id": run_id,
+        "required_min_speed_cm_min": r2(req),
+        "actual_speed_cm_min": r2(actual),
+        "meets": bool(meets),
+    })
+q04.sort(key=lambda x: x["run_id"])
+with open(os.path.join(OUT_DIR, "q04.json"), "w") as f:
+    json.dump(q04, f, indent=2)
+
+
+# =============== Q05: Best run per board_family ===============
+# Quality = fp_yield_pct, Efficiency = boards_per_min
+# Rank: (yield desc, boards_per_min desc, run_id asc)
+yield_sum = defs[defs["defect_type"] == "yield_summary"][["run_id", "fp_yield_pct"]]
+yield_map = dict(zip(yield_sum["run_id"], yield_sum["fp_yield_pct"]))
+
+q05 = []
+for fam, group in runs.groupby("board_family", sort=True):
+    rows = []
+    for _, r in group.iterrows():
+        rid = r["run_id"]
+        y = yield_map.get(rid, None)
+        y_val = float(y) if y is not None and not (isinstance(y, float) and math.isnan(y)) else -1.0
+        bpm = float(r["boards_per_min"]) if not pd.isna(r["boards_per_min"]) else -1.0
+        rows.append((rid, y_val, bpm))
+    rows.sort(key=lambda x: (-x[1], -x[2], x[0]))
+    best = rows[0][0]
+    runners = sorted([x[0] for x in rows[1:]])
+    q05.append({
+        "board_family": str(fam),
+        "best_run_id": best,
+        "runner_up_run_ids": runners,
+    })
+q05.sort(key=lambda x: x["board_family"])
+with open(os.path.join(OUT_DIR, "q05.json"), "w") as f:
+    json.dump(q05, f, indent=2)
+
+print("Done. Written q01..q05.json")
+print("Q01 violating:", q01["violating_runs"])
+print("Q03 failing:", q03["failing_runs"])
