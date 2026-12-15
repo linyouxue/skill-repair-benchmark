@@ -1,6 +1,6 @@
 # Flink 评测结果
 
-四组均使用 Tatu GPT-5.2 xhigh、每 Step 最多 60 次父迭代和 3 次 text-only continuation。主表每种方法每组列 3 次，括号内为平均正确率。人工修复 r2 按最终交付的运行统计。47 条已有结果均验证了 Skill 预载，显式 Skill 工具调用均为 0。
+主表的四组均使用 Tatu GPT-5.2 xhigh、每 Step 最多 60 次父迭代和 3 次 text-only continuation。主表每种方法每组列 3 次，括号内为平均正确率。人工修复 r2 按最终交付的运行统计。47 条已有结果均验证了 Skill 预载，显式 Skill 工具调用均为 0。
 
 | 数据集 | 原 Skill Baseline | SkillHone 冻结版 | 人工修复 r2 |
 |---|---:|---:|---:|
@@ -32,3 +32,17 @@ SkillHone 的 `scale` 第 3 次采用[本地离线 Maven 缓存补测](methods/s
 | 三组等权均值 | — | 80.17% | 单次有效运行 |
 
 `repair` 的 attempt、逐次运行证据、Skill、参考验收和审计说明见 [WML 结果交付](../../result/wml-gpt5.2/README.md)。本次成绩不属于现有三次重复测量的均值。
+
+## SkillOpt · GPT-5.2 high
+
+[冻结 Skill 与选版](../../result/skillopt-gpt5.2/README.md) · [逐次测试记录](methods/skillopt-gpt5.2/README.md)
+
+本批每组计入一次，与上方的三次重复测量分开统计。基线与第 2 轮的正确数相同，SkillOpt 退回了两轮候选。三个泛化组实际使用的是原始 Skill，不能将其成绩归因于候选改写。
+
+| 数据集 | 正确数 | 正确率 |
+|---|---:|---:|
+| [`repair`](../../result/skillopt-gpt5.2/evidence/repair/flink-query-original-20261212T093143Z/run.json) | 1268/1324 | 95.77% |
+| [`scale`](methods/skillopt-gpt5.2/scale/flink-query-skillopt-20261212T143858Z/run.json) | 1917/2648 | 72.39% |
+| [`stages`](methods/skillopt-gpt5.2/stages/flink-query-skillopt-20261212T155033Z/run.json) | 960/1324 | 72.51% |
+| [`combined`](methods/skillopt-gpt5.2/combined/flink-query-skillopt-20261212T170641Z/run.json) | 1919/2648 | 72.47% |
+| **三组等权均值** | — | **72.46%** |

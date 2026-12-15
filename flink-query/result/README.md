@@ -8,12 +8,13 @@
 | WML + GPT-5.2 | [冻结 Skill 与 repair 审计](wml-gpt5.2/) · [三组泛化运行](../evaluation/results/methods/wml-gpt5.2/) | [成绩与 attempt 索引](../evaluation/results/methods/wml-gpt5.2/README.md) |
 | SkillHone | [冻结 Skill](skillhone-gpt5.2/skills/) · [开发与修复组记录](skillhone-gpt5.2/evidence/) | [测试及 Maven 补测](../evaluation/results/methods/skillhone-gpt5.2/) |
 | 人工修复 | [r1 Skill](manual/skills/r1/) · [r2 Skill](manual/skills/r2/) · [修复组记录](manual/evidence/) | [测试及补测](../evaluation/results/manual/) |
+| SkillOpt + GPT-5.2 high | [冻结 Skill 与选版记录](skillopt-gpt5.2/README.md) | [三组测试](../evaluation/results/methods/skillopt-gpt5.2/README.md) |
 
 SkillHone 在 `repair` 上执行五轮开发评分，冻结第 3 轮候选。人工修复 r1 是早期试跑，r2 用于四组正式对照。逐次记录中可查看模型请求数、显式 Skill 调用次数和现存的 verifier 汇总。
 
 [完整成绩和运行索引](../evaluation/results/README.md)
 
-每条 `run.json` 所在目录附有执行器原始结果、评分、实际输出，以及 XZ 压缩的 ACP、LLM 和 ATIF 轨迹。`run.json` 的 `evidence` 字段索引这些文件。SkillHone 的五轮原生修复记录位于 `skillhone-gpt5.2/evidence/repair/`。实际 Java 工作区与 JAR 存放在 [工作区归档](https://github.com/linyouxue/skill-repair-benchmark/releases/tag/flink-v2-evidence-20261118)，按原始运行 ID 查找。
+每条 `run.json` 所在目录附有执行器原始结果、评分、实际输出，以及 XZ 压缩的 ACP、LLM 和 ATIF 轨迹。`run.json` 的 `evidence` 字段索引这些文件。SkillHone 的五轮原生修复记录位于 `skillhone-gpt5.2/evidence/repair/`。此前归档的 Java 工作区与 JAR 存放在 [工作区归档](https://github.com/linyouxue/skill-repair-benchmark/releases/tag/flink-v2-evidence-20261118)，按原始运行 ID 查找。SkillOpt 的来源只提供了实际输出文本，未附 Java 工作区和 JAR。
 
 ## WML + GPT-5.2
 
