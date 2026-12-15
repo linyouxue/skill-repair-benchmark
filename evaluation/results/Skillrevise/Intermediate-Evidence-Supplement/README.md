@@ -2,13 +2,17 @@
 
 ## 自动续补：当前准确状态
 
-本轮增加 `run_configuration_index.json`（277条保存配置/输入）、`editor_recovery_summary.json`（152条执行的402份工具时点文件状态）、`round_crosswalk.json`（395行保存方法报告的逐轮关联）、`trajectory_audit_summary.json`（277条当前规则校验）及 `notice_fulfilment_status.json`（逐执行限制）。汇总数不是独立任务数量，也不表示全部最终评分产物已恢复。自动过程日志见 `automatic_completion_log.md`。
+本轮增加 `run_configuration_index.json`（277条保存配置/输入）、`editor_recovery_summary.json`（160条执行的426份工具时点文件状态）、`round_crosswalk.json`（395行保存方法报告的逐轮关联）、`trajectory_audit_summary.json`（277条当前规则校验）及 `notice_fulfilment_status.json`（逐执行限制）。汇总数不是独立任务数量，也不表示全部最终评分产物已恢复。自动过程日志见 `automatic_completion_log.md`。
 
 七个轨迹包又补入原始 `results.jsonl`、时间及结果元数据；新包哈希以本目录最新 `saved_trace_completion.json` 和 `SHA256SUMS.csv` 为准。SEC超时复现仍隔离：日志结构通过不等于执行有效，不能替代历史成功财报。
 
 `control_dialogue_reexecution.json` 是两个控制案例的新增程序复现，使用现有任务镜像、无网络容器和现有pytest8.4.1依赖（原验证入口要求8.3.4）。原包34/35、候选33/35，仅为本次验证，不替代历史0.833/0.667，不据此声称同次历史产物验收通过。首次依赖缺元数据错误日志单独保留。任务摘要匹配不自动证明原评分器、依赖或工作区终态相同。
 
-目前仍不可认证的项目：13份公开基线的原始分项评分、Flink异常候选未完成的原评分/完整产物、全部终态交付契约、Google最终完整工作树、部分无序号关联及PR27严格同次拒绝案例。不得将本次资料补充描述为通知已全部完成。历史事实不能靠一次新模型重跑补成。
+13份公开基线的原始分项评分现已从固定公开提交 `8ba14a7a28962b095b8bdbbe7a1121d830751c50` 找回，见 `original_baseline_scoring_recovery.json`，不是重跑评分。早先“缺失”的判断来自本地导入时未纳入 verifier 目录，现予更正。TicToc逐项3/3、原始加权reward为0.85、导入整题二值结果为0，三者分别保留，不用通过项比例改写原成绩。
+
+仍需核验：Flink异常候选未完成的原评分/完整产物、逐任务终态交付契约、Google最终完整工作树、部分无序号关联及PR27严格同次拒绝案例。`notice110_recovery_registry.json` 登记110项的重叠离线恢复尝试、失败原因和后续动作，`notice110_recovery_summary.md` 给出分项统计。不得将程序重执行或编辑器快照写出等同于原始终态交付已验收，更不能将本次补充描述为通知已全部完成。
+
+本次登记包含331份恢复尝试收据、257个评分前/后或中断快照归档，均按成员逐项校验；原始与脱敏后哈希分列。`offline_recovery/tools/` 保存恢复适配代码。Google完整工作区复现的前两次启动均在模型实质执行前被证据钩子阻断，见 `google_workspace_attempts.json`，不计任务能力得分。已修复Java任务无python3及启动后Python3.8兼容问题，并在实际失败容器无模型验证、4项捕获单元测试通过；后续批次仍受D盘15GiB启动安全余量约束，不能据此声称四组复现已完成。
 
 独立复核修正：Flink第二训练候选的完整Skill通过启动系统提示的SKILL_FILE块直接注入，与保存输入文本一致；目录名称未匹配是自动提取假阴性，不是未暴露Skill。最终199行能确认目录可用或直接文本注入，78行缺保存的预期输入字节，仍不推断。
 
@@ -48,6 +52,6 @@ M03 四次输出按原评分器的行集合语义比较。`completion_only-r1` �
 
 ## 待补齐与发布状态
 
-`remaining_review.json` 的 103 次执行目前缺少可直接确认的交付候选或轨迹恢复文件。它们包含失败、未生成交付物及可能由其他目录保存交付的情况。应逐题核对任务要求、已有归档、轨迹和历史程序后，才能形成确实缺失材料清单。Flink 第二训练候选在超时前留下代码和部分输出展示，尚未发现完整的最终交付文件。
+`remaining_review.json` 保留初次自动筛查的103次执行，不是当前缺失统计，亦不是补跑清单；当前逐项状态以 `notice110_recovery_registry.json` 为准。`original_zero_delivery_review.json` 复核其中57条原零分记录：50条存在原始输出或补丁的证据、5条在原评分时明确缺少具体必需交付、2条仍待核查。输出“存在”不等于完整终态原件已导出。Flink 第二训练候选在超时前留下代码和部分输出展示，不能补造原本未完成的原评分。
 
 本目录进行了常见密钥、令牌、私钥标记的静态扫描，未发现匹配项。材料已推送至 `codex/skillrevise-intermediate-evidence-20261215` 分支。历史成绩未改变。后续审查结果见 `evidence_gap_audit.md`。
