@@ -1,0 +1,235 @@
+python3 - <<'PY'
+import sqlite3
+from itertools import combinations, product
+from pathlib import Path
+import sys
+
+# Add civ6lib scripts to path
+sys.path.insert(0,'/skills/civ6lib/scripts')
+from placement_rules import Tile, DistrictType, get_placement_rules, calculate_max_specialty_districts
+from adjacency_rules import get_adjacency_calculator
+from hex_utils import get_neighbor_at_direction, get_neighbors, hex_distance
+
+DB='/data/maps/e2e_test_case_0.Civ6Map'
+conn=sqlite3.connect(DB)
+c=conn.cursor()
+w,h=c.execute('SELECT Width,Height FROM Map').fetchone()
+
+plots={}
+for pid, terrain, cont, imp in c.execute('SELECT ID,TerrainType,ContinentType,IsImpassable FROM Plots'):
+    x=pid%w; y=pid//w
+    plots[(x,y)]={'terrain':terrain, 'impassable':imp}
+
+features={(pid%w,pid//w):ft for pid,ft in c.execute('SELECT ID,FeatureType FROM PlotFeatures') if ft}
+resources={(pid%w,pid//w):(rt,rc) for pid,rt,rc in c.execute('SELECT ID,ResourceType,ResourceCount FROM PlotResources') if rt}
+improvements={(pid%w,pid//w):it for pid,it,_ in c.execute('SELECT ID,ImprovementType,ImprovementOwner FROM PlotImprovements') if it}
+
+rivers_raw={(pid%w,pid//w):(ne,wf,nw) for pid,ne,wf,nw,_,_,_ in c.execute('SELECT ID,IsNEOfRiver,IsWOfRiver,IsNWOfRiver,EFlowDirection,SEFlowDirection,SWFlowDirection FROM PlotRivers')}
+conn.close()
+
+
+def simplify_terrain(t: str) -> str:
+    if 'MOUNTAIN' in t:
+        return 'MOUNTAIN'
+    if 'OCEAN' in t:
+        return 'OCEAN'
+    if 'COAST' in t:
+        return 'COAST'
+    if 'LAKE' in t:
+        return 'LAKE'
+    if 'GRASS' in t:
+        return 'GRASS'
+    if 'PLAINS' in t:
+        return 'PLAINS'
+    if 'DESERT' in t:
+        return 'DESERT'
+    if 'TUNDRA' in t:
+        return 'TUNDRA'
+    if 'SNOW' in t:
+        return 'SNOW'
+    return t
+
+# compute full river edges for a plot by checking own and neighbors
+# Directions: 0 E,1 NE,2 NW,3 W,4 SW,5 SE
+
+def river_edges_for(x,y):
+    edges=set()
+    ne,wf,nw = rivers_raw.get((x,y),(0,0,0))
+    if ne: edges.add(1)
+    if wf: edges.add(3)
+    if nw: edges.add(2)
+    # E edge stored as W in east neighbor
+    ex,ey=get_neighbor_at_direction(x,y,0)
+    ne2,wf2,nw2=rivers_raw.get((ex,ey),(0,0,0))
+    if wf2: edges.add(0)
+    # SW edge stored as NE in SW neighbor
+    sx,sy=get_neighbor_at_direction(x,y,4)
+    ne2,wf2,nw2=rivers_raw.get((sx,sy),(0,0,0))
+    if ne2: edges.add(4)
+    # SE edge stored as NW in SE neighbor
+    sx,sy=get_neighbor_at_direction(x,y,5)
+    ne2,wf2,nw2=rivers_raw.get((sx,sy),(0,0,0))
+    if nw2: edges.add(5)
+    return sorted(edges)
+
+# build tiles
+
+tiles={}
+for (x,y),pd in plots.items():
+    terrain=simplify_terrain(pd['terrain'])
+    feat=features.get((x,y))
+    is_flood = bool(feat and 'FLOODPLAINS' in feat)
+    is_hills = 'HILLS' in pd['terrain']
+    riv_edges = river_edges_for(x,y)
+    res,rescount = resources.get((x,y),(None,None))
+    resource_type=None
+    if res:
+        # infer resource type from name (rough); but dataset seems empty anyway
+        resource_type='BONUS'
+    imp=improvements.get((x,y))
+    imp_simple=None
+    if imp:
+        # keep last token after IMPROVEMENT_
+        imp_simple=imp.replace('IMPROVEMENT_','')
+    tiles[(x,y)] = Tile(
+        x=x,y=y,terrain=terrain,feature=feat,is_hills=is_hills,is_floodplains=is_flood,
+        river_edges=riv_edges, river_names=[], resource=res, resource_type=resource_type,
+        improvement=imp_simple
+    )
+
+# Candidate city centers: non-water, non-mountain
+center_candidates=[(x,y) for (x,y),t in tiles.items() if (not t.is_water) and (not t.is_mountain)]
+print('center candidates',len(center_candidates))
+
+# District types we consider
+specialty_scoring=[DistrictType.CAMPUS, DistrictType.COMMERCIAL_HUB, DistrictType.INDUSTRIAL_ZONE,
+                   DistrictType.HARBOR, DistrictType.HOLY_SITE, DistrictType.THEATER_SQUARE]
+non_specialty=[DistrictType.AQUEDUCT, DistrictType.DAM, DistrictType.CANAL, DistrictType.SPACEPORT, DistrictType.NEIGHBORHOOD]
+# note: in this ruleset, SPACEPORT+NEIGHBORHOOD are non-specialty and allowed multiple; we place at most once.
+
+POP=9
+max_spec=calculate_max_specialty_districts(POP)
+
+calc=get_adjacency_calculator(tiles)
+
+best=None
+best_details=None
+
+# Utility: valid coords for a district given current placements
+
+def valid_coords(rules, district_type, placements):
+    coords=[]
+    for (x,y),tile in tiles.items():
+        # only consider within 3 for speed (rules checks anyway)
+        if hex_distance(x,y,rules.city_center[0],rules.city_center[1])>3:
+            continue
+        res=rules.validate_placement(district_type,x,y,placements)
+        if res.valid:
+            coords.append((x,y))
+    return coords
+
+# search
+# Choose up to 3 specialty scoring districts; always include CAMPUS and IZ? let's brute force combinations of size 1..3
+from itertools import combinations
+
+spec_sets=[]
+for r in range(1,max_spec+1):
+    for combo in combinations(specialty_scoring,r):
+        spec_sets.append(combo)
+
+print('specialty sets',len(spec_sets))
+
+# Limit non-specialty: we will allow any subset of those 5
+non_sets=[]
+for mask in range(1<<len(non_specialty)):
+    subset=[non_specialty[i] for i in range(len(non_specialty)) if mask&(1<<i)]
+    non_sets.append(subset)
+
+# Heuristic: prefer subsets that include dam/aqueduct/canal if IZ included
+
+# We'll do for each center, for each specialty set, for each non-specialty subset (maybe filtered), do backtracking assignment for coordinates.
+
+
+def backtrack_assign(rules, districts, idx, placements, assignment, coord_options):
+    # districts: list of DistrictType
+    if idx==len(districts):
+        return [assignment.copy()]
+    dt=districts[idx]
+    sols=[]
+    for xy in coord_options[dt]:
+        if xy in placements:
+            continue
+        # validate with current placements (for canals depending on cc adjacency) etc.
+        res=rules.validate_placement(dt, xy[0], xy[1], placements)
+        if not res.valid:
+            continue
+        placements[xy]=dt
+        assignment[dt]=xy
+        sols.extend(backtrack_assign(rules,districts,idx+1,placements,assignment,coord_options))
+        assignment.pop(dt)
+        placements.pop(xy)
+    return sols
+
+# To reduce explosion, we won't enumerate all solutions fully; instead compute best on fly with recursion and pruning.
+
+
+def search_best(rules, districts, idx, placements, assignment, coord_options):
+    global best,best_details
+    if idx==len(districts):
+        total, per = calc.calculate_total_adjacency(placements)
+        if best is None or total>best:
+            best=total
+            best_details=(rules.city_center, {dt.name:assignment[dt] for dt in assignment if dt!=DistrictType.CITY_CENTER}, total, per)
+        return
+    dt=districts[idx]
+    for xy in coord_options[dt]:
+        if xy in placements:
+            continue
+        res=rules.validate_placement(dt, xy[0], xy[1], placements)
+        if not res.valid:
+            continue
+        placements[xy]=dt
+        assignment[dt]=xy
+        search_best(rules,districts,idx+1,placements,assignment,coord_options)
+        assignment.pop(dt)
+        placements.pop(xy)
+
+
+for ci,center in enumerate(center_candidates):
+    rules=get_placement_rules(tiles, center, POP)
+    base_placements={center:DistrictType.CITY_CENTER}
+    # Precompute coord options for each district type independent (with only city center placed)
+    coord_options={}
+    for dt in set(specialty_scoring+non_specialty):
+        coord_options[dt]=valid_coords(rules, dt, base_placements)
+    # if no valid campus+iz etc skip quickly
+    # Evaluate all district-type selections
+    for spec in spec_sets:
+        spec=list(spec)
+        # only allow if we can place them at all
+        if any(len(coord_options[dt])==0 for dt in spec):
+            continue
+        for non in non_sets:
+            # filter: if IZ not in spec, avoid including aqueduct/dam/canal since they only help minor
+            if DistrictType.INDUSTRIAL_ZONE not in spec and any(dt in non for dt in (DistrictType.AQUEDUCT,DistrictType.DAM,DistrictType.CANAL)):
+                continue
+            # further filter: require at least one scoring district
+            districts=spec+non
+            if any(len(coord_options[dt])==0 for dt in non):
+                continue
+            # To avoid too many, restrict total districts <=8 (always)
+            placements=base_placements.copy()
+            assignment={DistrictType.CITY_CENTER:center}
+            # order districts by fewest options first
+            districts_sorted=sorted(districts, key=lambda d: len(coord_options[d]))
+            search_best(rules, districts_sorted, 0, placements, assignment, coord_options)
+
+print('BEST',best)
+if best_details:
+    center, placed, total, per = best_details
+    print('center',center)
+    print('placed',placed)
+    # show per-district totals
+    for k,v in per.items():
+        print(k,v.total_bonus)
+PY

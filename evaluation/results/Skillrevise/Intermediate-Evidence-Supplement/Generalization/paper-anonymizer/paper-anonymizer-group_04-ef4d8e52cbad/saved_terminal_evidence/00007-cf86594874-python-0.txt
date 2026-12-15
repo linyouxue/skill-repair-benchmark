@@ -1,0 +1,270 @@
+import os, re, glob
+import fitz
+
+def find_references_page(doc: fitz.Document):
+    for i in range(doc.page_count):
+        t = doc[i].get_text('text').lower()
+        if re.search(r'\breferences\b', t):
+            return i
+    return None
+
+def rects_for_string(page: fitz.Page, s: str):
+    if not s or not s.strip():
+        return []
+    try:
+        return page.search_for(s)
+    except Exception:
+        return []
+
+def add_redactions(page: fitz.Page, rects, fill=(1,1,1)):
+    for r in rects:
+        page.add_redact_annot(r, fill=fill)
+
+def delete_links_in_rects(page: fitz.Page, rects):
+    if not rects:
+        return
+    links = page.get_links()
+    if not links:
+        return
+    for l in list(links):
+        lr = fitz.Rect(l.get('from'))
+        for r in rects:
+            if lr.intersects(r):
+                try:
+                    page.delete_link(l)
+                except Exception:
+                    pass
+                break
+
+def title_author_candidates_from_first_page(page: fitz.Page):
+    text = page.get_text('text')
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    # locate abstract
+    abs_i = None
+    for i, ln in enumerate(lines):
+        if ln.lower() == 'abstract' or ln.lower().startswith('abstract'):
+            abs_i = i
+            break
+    pre_abs = lines[:abs_i] if abs_i is not None else lines[:30]
+
+    # redact obvious conference/arxiv imprint lines
+    imprint_lines = []
+    for ln in pre_abs:
+        lnl = ln.lower()
+        if 'arxiv:' in lnl or lnl.startswith('accepted in'):
+            imprint_lines.append(ln)
+            continue
+        if any(k in lnl for k in [
+            'proceedings', 'interspeech', 'neurips', 'icml', 'iclr', 'cvpr', 'eccv', 'acl', 'emnlp', 'workshop', 'conference'
+        ]):
+            imprint_lines.append(ln)
+
+    # names: full-name sequences (heuristic), from pre-abstract lines excluding very long title line
+    name_re = re.compile(r'\b([A-Z][a-z]+(?:[-\u2019\']?[A-Za-z]+)?\s+[A-Z][a-z]+(?:[-\u2019\']?[A-Za-z]+)?)\b')
+    names = []
+    for ln in pre_abs:
+        if len(ln) > 120:
+            continue
+        if ln.lower() == 'abstract':
+            continue
+        for m in name_re.finditer(ln):
+            nm = m.group(1)
+            # avoid matching common section words
+            if nm.lower() in {'abstract', 'introduction'}:
+                continue
+            # filter out title-like phrases with apostrophes etc? keep
+            names.append(nm)
+
+    # de-dup while preserving order
+    def uniq(seq):
+        seen=set(); out=[]
+        for x in seq:
+            if x not in seen:
+                seen.add(x); out.append(x)
+        return out
+
+    return uniq(imprint_lines), uniq(names)
+
+
+def regex_matches(text: str, rx: re.Pattern):
+    out=[]
+    for m in rx.finditer(text):
+        s=m.group(0)
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def redact_pdf(in_path: str, out_path: str):
+    doc = fitz.open(in_path)
+    refs_page = find_references_page(doc)
+
+    # collect author-name candidates only from first page to avoid wiping citations
+    imprint_lines, names = title_author_candidates_from_first_page(doc[0])
+
+    email_rx = re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}')
+    url_rx = re.compile(r'(https?://\S+|\bgithub\.com/\S+|\barxiv\.org/\S+)', re.IGNORECASE)
+    arxiv_rx = re.compile(r'arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?', re.IGNORECASE)
+    doi_rx = re.compile(r'10\.\d{4,9}/[^\s)\]]+', re.IGNORECASE)
+
+    for i in range(doc.page_count):
+        page = doc[i]
+        page_text = page.get_text('text')
+
+        redaction_rects = []
+
+        # acknowledgements/funding redaction (even if on references page)
+        blocks = sorted(page.get_text('blocks'), key=lambda b: (b[1], b[0]))
+        ack_head_idx = None
+        ack_head_block = None
+        for bi, b in enumerate(blocks):
+            t = ' '.join(b[4].split())
+            if re.search(r'\backnowledg(e)?ment(s)?\b', t, re.IGNORECASE) or re.search(r'\bfunding\b', t, re.IGNORECASE):
+                # prefer heading-like (short) blocks
+                if len(t) < 60:
+                    ack_head_idx = bi
+                    ack_head_block = b
+                    break
+        if ack_head_block is not None:
+            ax0, ay0, ax1, ay1 = ack_head_block[:4]
+            col_mid = page.rect.width / 2
+            left_col = ax0 < col_mid
+            # redact heading
+            r = fitz.Rect(ax0, ay0, ax1, ay1)
+            page.add_redact_annot(r, fill=(1,1,1))
+            redaction_rects.append(r)
+            # redact following blocks in same column until References heading / next numbered section
+            for b in blocks[ack_head_idx+1:]:
+                x0,y0,x1,y1,text,_,_ = b
+                t = ' '.join(text.split())
+                if left_col != (x0 < col_mid):
+                    continue
+                if re.search(r'\breferences\b', t, re.IGNORECASE):
+                    break
+                if re.match(r'^\s*\d+\.\s', t) and not re.search(r'\backnowledg', t, re.IGNORECASE):
+                    break
+                if not t.strip():
+                    continue
+                rr = fitz.Rect(x0,y0,x1,y1)
+                page.add_redact_annot(rr, fill=(1,1,1))
+                redaction_rects.append(rr)
+
+        # general redactions (skip reference pages to preserve citations)
+        if refs_page is None or i < refs_page:
+            # first page: remove author block (names etc), conference imprint
+            if i == 0:
+                for ln in imprint_lines:
+                    redaction_rects += rects_for_string(page, ln)
+                # also remove standalone date lines before Abstract
+                for ln in [l.strip() for l in page_text.splitlines() if l.strip()]:
+                    if re.match(r'^(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}$', ln):
+                        redaction_rects += rects_for_string(page, ln)
+
+                for nm in names:
+                    # avoid redacting if it looks like title words
+                    if len(nm.split()) == 2:
+                        redaction_rects += rects_for_string(page, nm)
+
+                # redact affiliation/contact blocks by keyword (using block rectangles for tightness)
+                blocks0 = sorted(page.get_text('blocks'), key=lambda b:(b[1],b[0]))
+                # find Abstract y position to avoid touching body
+                abs_rects = page.search_for('Abstract') or page.search_for('ABSTRACT')
+                abs_y0 = min([r.y0 for r in abs_rects], default=None)
+                for b in blocks0:
+                    x0,y0,x1,y1,text,_,_ = b
+                    t = ' '.join(text.split())
+                    if not t:
+                        continue
+                    if abs_y0 is not None and y0 > abs_y0 + 5:
+                        continue
+                    tl = t.lower()
+                    if '@' in t or any(k in tl for k in ['university','institute','department','school','laboratory','cabinet office','government','correspond','contact']):
+                        rr = fitz.Rect(x0,y0,x1,y1)
+                        page.add_redact_annot(rr, fill=(1,1,1))
+                        redaction_rects.append(rr)
+
+            # arXiv id(s)
+            for s in regex_matches(page_text, arxiv_rx):
+                redaction_rects += rects_for_string(page, s)
+
+            # DOI(s)
+            for s in regex_matches(page_text, doi_rx):
+                redaction_rects += rects_for_string(page, s)
+
+            # emails
+            for s in regex_matches(page_text, email_rx):
+                redaction_rects += rects_for_string(page, s)
+
+            # repository/code availability note: redact the phrase if present
+            for phrase in [
+                'The code is available online.',
+                'Code is available online.',
+                'The code is available.',
+                'Code is available.'
+            ]:
+                if phrase in page_text:
+                    redaction_rects += rects_for_string(page, phrase)
+
+            # URLs: only if they appear near top or in same area as author block
+            urls = regex_matches(page_text, url_rx)
+            if urls:
+                for u in urls:
+                    rects = rects_for_string(page, u)
+                    for r in rects:
+                        if i == 0 or r.y1 < page.rect.height * 0.35:
+                            redaction_rects.append(r)
+
+        # apply redactions, but first remove link annotations overlapping those rects
+        # (dedupe rects roughly)
+        dedup=[]
+        for r in redaction_rects:
+            rr = fitz.Rect(r)
+            key=(round(rr.x0,1),round(rr.y0,1),round(rr.x1,1),round(rr.y1,1))
+            if key not in {(round(x.x0,1),round(x.y0,1),round(x.x1,1),round(x.y1,1)) for x in dedup}:
+                dedup.append(rr)
+        redaction_rects = dedup
+
+        delete_links_in_rects(page, redaction_rects)
+
+        # some rects already added as redactions (ack blocks). ensure all rects are redaction annots.
+        # Add any missing ones (safe even if duplicates; but we tried to dedupe)
+        for r in redaction_rects:
+            # don't double-add if one already exists at same rect is hard; harmless but can bloat
+            pass
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+
+    # clear metadata + XMP
+    doc.set_metadata({
+        'title':'', 'author':'', 'subject':'', 'keywords':'',
+        'creator':'', 'producer':'', 'creationDate':'', 'modDate':''
+    })
+    try:
+        doc.set_xml_metadata('')
+    except Exception:
+        pass
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    doc.save(out_path, deflate=True, garbage=4, clean=True)
+    doc.close()
+
+
+def verify(original_path, redacted_path):
+    o = fitz.open(original_path)
+    r = fitz.open(redacted_path)
+    olen = sum(len(p.get_text()) for p in o)
+    rlen = sum(len(p.get_text()) for p in r)
+    if o.page_count != r.page_count:
+        raise ValueError(f'Page count changed {o.page_count}->{r.page_count}')
+    if rlen < 1000:
+        raise ValueError('Redacted PDF seems corrupted (too little text)')
+    if olen and rlen < olen * 0.70:
+        raise ValueError(f'Too much removed: kept {rlen/olen:.0%}')
+    o.close(); r.close()
+    return olen, rlen
+
+in_paths = sorted(glob.glob('/root/paper*.pdf'))
+for in_path in in_paths:
+    out_path = '/root/redacted/' + os.path.basename(in_path)
+    redact_pdf(in_path, out_path)
+    olen, rlen = verify(in_path, out_path)
+    print(f'OK {os.path.basename(in_path)}: kept {rlen/olen:.1%} text')

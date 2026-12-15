@@ -1,0 +1,310 @@
+python - <<'PY'
+import openpyxl, urllib.request, csv, math
+from collections import defaultdict
+
+wb_path='/root/test-supply.xlsx'
+
+# ------------------ Load template workbook ------------------
+wb=openpyxl.load_workbook(wb_path)
+ws_pwt=wb['PWT']
+ws_weo=wb['WEO_Data']
+ws_cfc=wb['CFC data']
+ws_prod=wb['Production']
+ws_inv=wb['Investment']
+
+# ------------------ STEP 1A: PWT data (Georgia) ------------------
+# Download PWT 11.0 if not already
+pwt_path='/tmp/pwt11.xlsx'
+try:
+    open(pwt_path,'rb').close()
+except FileNotFoundError:
+    urllib.request.urlretrieve('https://dataverse.nl/api/access/datafile/554105', pwt_path)
+
+pwt=openpyxl.load_workbook(pwt_path, read_only=True, data_only=True)
+ws=pwt['Data']
+# Map header -> col index
+hdr=[ws.cell(1,c).value for c in range(1, ws.max_column+1)]
+col={name:i+1 for i,name in enumerate(hdr) if name}
+needed=['countrycode','year','rnna','delta']
+for n in needed:
+    if n not in col:
+        raise RuntimeError(f'Missing {n} in PWT headers')
+
+data_rnna={}
+data_delta={}
+# Iterate rows (read_only)
+for row in ws.iter_rows(min_row=2, values_only=True):
+    ccode=row[col['countrycode']-1]
+    if ccode!='GEO':
+        continue
+    year=row[col['year']-1]
+    if year is None:
+        continue
+    if 1990<=int(year)<=2023:
+        data_rnna[int(year)] = row[col['rnna']-1]
+        data_delta[int(year)] = row[col['delta']-1]
+
+# Fill PWT sheet
+ws_pwt['B1'].value='rnna'
+ws_pwt['C1'].value='delta'
+for r in range(2,36):
+    year=ws_pwt.cell(r,1).value
+    if year in data_rnna:
+        ws_pwt.cell(r,2).value=float(data_rnna[year]) if data_rnna[year] is not None else None
+        ws_pwt.cell(r,3).value=float(data_delta[year]) if data_delta[year] is not None else None
+
+# ------------------ STEP 1B: WEO data (Georgia) ------------------
+weo_csv='/tmp/WEOApr2025all.csv'
+# Download/convert if missing
+if True:
+    try:
+        open(weo_csv,'rb').close()
+    except FileNotFoundError:
+        xls='/tmp/WEOApr2025all.xls'
+        urllib.request.urlretrieve('https://www.imf.org/-/media/Files/Publications/WEO/WEO-Database/2025/April/WEOApr2025all.xls', xls)
+        import subprocess
+        subprocess.check_call(['libreoffice','--headless','--convert-to','csv','--outdir','/tmp', xls])
+
+with open(weo_csv,'r',encoding='utf-8',errors='ignore') as f:
+    header=f.readline().rstrip('\n')
+cols=header.split('\t')
+idx_country=cols.index('Country')
+idx_subj=cols.index('WEO Subject Code')
+year_idx={}
+for i,c in enumerate(cols):
+    try:
+        y=int(c)
+        year_idx[y]=i
+    except:
+        pass
+
+def parse_num(x):
+    if x is None:
+        return None
+    x=str(x).strip()
+    if x in ('n/a',''):
+        return None
+    x=x.replace(',','')
+    try:
+        return float(x)
+    except:
+        return None
+
+series=defaultdict(dict)
+found=set()
+with open(weo_csv,'r',encoding='utf-8',errors='ignore') as f:
+    next(f)
+    for line in f:
+        if not line.strip():
+            continue
+        parts=line.rstrip('\n').split('\t')
+        if len(parts)<=max(idx_country,idx_subj):
+            continue
+        if parts[idx_country] != 'Georgia':
+            continue
+        subj=parts[idx_subj]
+        if subj not in ('NGDP_R','NGDP_RPCH'):
+            continue
+        for y in range(2000,2028):
+            series[subj][y]=parse_num(parts[year_idx[y]])
+        found.add(subj)
+        if found=={'NGDP_R','NGDP_RPCH'}:
+            break
+
+# Fill WEO_Data sheet
+# locate row for each year (col B)
+year_to_row={}
+for r in range(8,200):
+    y=ws_weo.cell(r,2).value
+    if isinstance(y,int):
+        year_to_row[y]=r
+    else:
+        break
+
+for y in range(2000,2028):
+    r=year_to_row.get(y)
+    if r is None:
+        continue
+    ws_weo.cell(r,3).value=series['NGDP_R'].get(y)
+    ws_weo.cell(r,4).value=series['NGDP_RPCH'].get(y)
+
+# Extend growth rate 2028-2043 as constant 2027 and project GDP level
+row_2027=year_to_row[2027]
+for y in range(2028,2044):
+    r=year_to_row.get(y)
+    if r is None:
+        continue
+    # growth: constant equal to 2027
+    ws_weo.cell(r,4).value=f'=$D${row_2027}'
+    # GDP level projection
+    prev_r=year_to_row[y-1]
+    ws_weo.cell(r,3).value=f'=C{prev_r}*(1+D{r}/100)'
+
+# ------------------ STEP 1C: ECB CFC series ------------------
+# Download ECB data
+ecb_url='https://data-api.ecb.europa.eu/service/data/IDCM/A.N.GE.W2.S1.S1.D.P51C.N1G._T._Z.XDC.V.N?format=csvdata'
+ecb_csv='/tmp/ecb_cfc.csv'
+urllib.request.urlretrieve(ecb_url, ecb_csv)
+
+y_to_cfc={}
+with open(ecb_csv,'r',encoding='utf-8',errors='ignore') as f:
+    reader=csv.DictReader(f)
+    for row in reader:
+        y=int(row['TIME_PERIOD'])
+        y_to_cfc[y]=float(row['OBS_VALUE']) if row['OBS_VALUE'] else None
+
+# Fill column C in CFC data sheet (rows 2-29 correspond to 1996-2023)
+for r in range(2,30):
+    y=ws_cfc.cell(r,2).value
+    if isinstance(y,int) and y in y_to_cfc:
+        ws_cfc.cell(r,3).value=y_to_cfc[y]
+
+# Link capital stock from PWT and compute depreciation rate
+for r in range(2,30):
+    # D: capital stock lookup from PWT
+    ws_cfc.cell(r,4).value='=INDEX(PWT!$B$2:$B$35,MATCH(B{r},PWT!$A$2:$A$35,0))'.format(r=r)
+    ws_cfc.cell(r,5).value='=C{r}/D{r}'.format(r=r)
+
+# Production sheet: depreciation rate assumption = avg most recent 8 years
+ws_prod['B3'].value="=AVERAGE('CFC data'!E22:E29)"
+
+# ------------------ STEP 2: Link K/Y and compute logs + LnZ ------------------
+alpha_cell='$B$2'
+for r in range(6,28):
+    year=ws_prod.cell(r,3).value
+    if not isinstance(year,int):
+        continue
+    ws_prod.cell(r,4).value='=INDEX(PWT!$B$2:$B$35,MATCH(C{r},PWT!$A$2:$A$35,0))'.format(r=r)
+    ws_prod.cell(r,5).value='=INDEX(WEO_Data!$C$8:$C$51,MATCH(C{r},WEO_Data!$B$8:$B$51,0))'.format(r=r)
+    ws_prod.cell(r,6).value='=LN(D{r})'.format(r=r)
+    ws_prod.cell(r,7).value='=LN(E{r})'.format(r=r)
+    ws_prod.cell(r,11).value='=G{r}-{a}*F{r}'.format(r=r,a=alpha_cell)
+
+# HP filter diagnostics formulas
+for r in range(6,28):
+    ws_prod.cell(r,14).value='=K{r}-L{r}'.format(r=r)  # LnA-Trend check (cycle)
+
+for r in range(8,28):
+    ws_prod.cell(r,13).value='=L{r}-2*L{r1}+L{r2}'.format(r=r,r1=r-1,r2=r-2)
+
+# Objective cell in P5 (label is in O5)
+ws_prod['P5'].value='=SUMSQ(N6:N27)+100*SUMSQ(M8:M27)'
+
+# ------------------ STEP 2B: Compute HP-filtered trend values for LnZ (lambda=100) ------------------
+# Solve (I + lambda D'D) tau = y
+lam=100.0
+# collect y
+years=[ws_prod.cell(r,3).value for r in range(6,28)]
+y=[ws_prod.cell(r,11).value for r in range(6,28)]
+# y are formulas; need numeric values -> compute using current inputs we wrote
+# We'll temporarily evaluate by loading workbook with data_only? not possible. We'll compute y ourselves from K and Y values already present.
+# Pull actual K and Y numbers from linked sources
+# Build helper maps
+pwt_rnna={ws_pwt.cell(r,1).value: ws_pwt.cell(r,2).value for r in range(2,36)}
+weo_y={ws_weo.cell(r,2).value: ws_weo.cell(r,3).value for r in range(8,52)}
+alpha=ws_prod['B2'].value
+
+series_lnZ=[]
+for yr in years:
+    K=pwt_rnna.get(yr)
+    Y=weo_y.get(yr)
+    if K is None or Y is None:
+        series_lnZ.append(None)
+        continue
+    series_lnZ.append(math.log(Y) - alpha*math.log(K))
+
+T=len(series_lnZ)
+if any(v is None for v in series_lnZ):
+    raise RuntimeError('Missing data to compute LnZ series')
+
+# Build A matrix (I + lam*D'D)
+# D is (T-2) x T with rows [0..T-3] having [1,-2,1] at positions i,i+1,i+2
+import numpy as np
+I=np.eye(T)
+D=np.zeros((T-2,T))
+for i in range(T-2):
+    D[i,i]=1
+    D[i,i+1]=-2
+    D[i,i+2]=1
+A=I+lam*(D.T@D)
+trend=np.linalg.solve(A, np.array(series_lnZ))
+
+# Write trend values as initial/smoothed LnZ_HP into column L (cells L6:L27) as numbers (Solver-compatible)
+for i,r in enumerate(range(6,28)):
+    ws_prod.cell(r,12).value=float(trend[i])
+
+# ------------------ STEP 3: Production function table ------------------
+# Helper formulas
+# Column mapping in table starting row 36:
+# C year, D K/Y, E K, F Y, G lnZ trend, H Ystar_base, I Investment, J dK, K K_with, L Ystar_with, M uplift, N projected GDP, O projected GDP growth, P baseline GDP growth
+
+# Fill Y link
+for r in range(36,76):
+    ws_prod.cell(r,6).value='=INDEX(WEO_Data!$C$8:$C$51,MATCH(C{r},WEO_Data!$B$8:$B$51,0))'.format(r=r)
+
+# Fill K baseline: actual through 2023, then anchored via avg K/Y last 9 years (2015-2023 => rows 49-57)
+for r in range(36,58):
+    ws_prod.cell(r,5).value='=INDEX(PWT!$B$2:$B$35,MATCH(C{r},PWT!$A$2:$A$35,0))'.format(r=r)
+
+anchor_range='$D$49:$D$57'
+for r in range(58,76):
+    ws_prod.cell(r,5).value='=AVERAGE({ar})*F{r}'.format(ar=anchor_range,r=r)
+
+# K/Y
+for r in range(36,76):
+    ws_prod.cell(r,4).value='=E{r}/F{r}'.format(r=r)
+
+# lnZ trend linking for 2002-2023
+for r in range(36,58):
+    ws_prod.cell(r,7).value='=INDEX($L$6:$L$27,MATCH(C{r},$C$6:$C$27,0))'.format(r=r)
+
+# Extend lnZ trend to 2041 using TREND
+for r in range(58,76):
+    ws_prod.cell(r,7).value='=TREND($G$36:$G$57,$C$36:$C$57,C{r})'.format(r=r)
+
+# Ystar_base
+for r in range(36,76):
+    ws_prod.cell(r,8).value='=EXP(G{r}+{a}*LN(E{r}))'.format(r=r,a=alpha_cell)
+
+# Investment link (0 if missing)
+for r in range(36,76):
+    ws_prod.cell(r,9).value='=IFERROR(VLOOKUP(C{r},Investment!$B$2:$C$9,2,FALSE),0)'.format(r=r)
+
+# DeltaK (additional capital from shock)
+for r in range(36,76):
+    year=ws_prod.cell(r,3).value
+    if year<=2025:
+        ws_prod.cell(r,10).value=0
+    else:
+        ws_prod.cell(r,10).value='=(1-$B$3)*J{prev}+I{r}'.format(prev=r-1,r=r)
+
+# K_with
+for r in range(36,76):
+    ws_prod.cell(r,11).value='=E{r}+J{r}'.format(r=r)
+
+# Ystar_with
+for r in range(36,76):
+    ws_prod.cell(r,12).value='=EXP(G{r}+{a}*LN(K{r}))'.format(r=r,a=alpha_cell)
+
+# Uplift (absolute)
+for r in range(36,76):
+    ws_prod.cell(r,13).value='=L{r}-H{r}'.format(r=r)
+
+# Projected GDP = baseline Y + uplift
+for r in range(36,76):
+    ws_prod.cell(r,14).value='=F{r}+M{r}'.format(r=r)
+
+# Baseline GDP growth
+ws_prod.cell(36,16).value=None
+for r in range(37,76):
+    ws_prod.cell(r,16).value='=(F{r}/F{p}-1)*100'.format(r=r,p=r-1)
+
+# Projected GDP growth
+ws_prod.cell(36,15).value=None
+for r in range(37,76):
+    ws_prod.cell(r,15).value='=(N{r}/N{p}-1)*100'.format(r=r,p=r-1)
+
+# ------------------ Save ------------------
+wb.save(wb_path)
+print('Updated', wb_path)
+PY

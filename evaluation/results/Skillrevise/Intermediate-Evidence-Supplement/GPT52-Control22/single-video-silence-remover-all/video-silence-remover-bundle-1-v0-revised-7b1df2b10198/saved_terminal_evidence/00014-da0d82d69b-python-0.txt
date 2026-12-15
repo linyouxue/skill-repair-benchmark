@@ -1,0 +1,109 @@
+import json, numpy as np
+
+energies_path='/root/energies.json'
+out_path='/root/remove_segments.json'
+
+E=np.array(json.load(open(energies_path))['energies'], dtype=float)
+N=len(E)
+
+def movavg(x,w):
+    if w<=1:
+        return x.copy()
+    out=np.zeros_like(x)
+    half=w//2
+    for i in range(len(x)):
+        s=max(0,i-half)
+        e=min(len(x),i+half+1)
+        out[i]=x[s:e].mean()
+    return out
+
+Es=movavg(E,5)
+
+# --- Opening detection via change-point ---
+max_t=min(150, N-20)
+w=10
+eps=1e-6
+p60=float(np.percentile(Es,60)) if N else 0.0
+opening_end=0
+for t in range(w, max_t):
+    before=float(Es[t-w:t].mean())
+    after=float(Es[t:t+w].mean())
+    ratio=after/(before+eps)
+    if ratio>=1.30 and after>=p60 and before<=p60:
+        opening_end=t
+        break
+
+opening_seg=None
+if opening_end>=3:
+    opening_seg=(0,int(opening_end))
+
+# --- Pause detection ---
+start=int(opening_end)
+window=30
+half=window//2
+ratio_thr=0.50
+p20=float(np.percentile(Es[start:],20)) if start < N else 0.0
+p50=float(np.percentile(Es[start:],50)) if start < N else 0.0
+low_abs=min(p20*1.25, p50*0.60) if p50>0 else p20*1.25
+
+flags=np.zeros(N, dtype=bool)
+for i in range(start, N):
+    s=max(start, i-half)
+    e=min(N, i+half+1)
+    local=float(Es[s:e].mean())
+    flags[i]=(Es[i] <= local*ratio_thr) and (Es[i] <= low_abs)
+
+segs=[]
+i=start
+min_dur=2
+while i<N:
+    if not flags[i]:
+        i+=1
+        continue
+    j=i
+    while j<N and flags[j]:
+        j+=1
+    if (j-i) >= min_dur:
+        segE=float(Es[i:j].mean())
+        if segE <= low_abs:  # keep only clearly quiet runs
+            segs.append((int(i),int(j)))
+    i=j
+
+segments=[]
+if opening_seg:
+    segments.append(opening_seg)
+segments.extend(segs)
+segments.sort()
+
+# merge overlaps/adjacent
+merged=[]
+for s,e in segments:
+    if e<=s:
+        continue
+    if not merged or s>merged[-1][1]:
+        merged.append([s,e])
+    else:
+        merged[-1][1]=max(merged[-1][1], e)
+
+final=[{'start':float(s),'end':float(e),'duration':float(e-s)} for s,e in merged]
+
+out={
+  'segments': final,
+  'total_segments': len(final),
+  'total_duration_seconds': float(sum(x['duration'] for x in final)),
+  'parameters': {
+    'opening_end': float(opening_end),
+    'opening_p60': p60,
+    'pause_ratio_thr': ratio_thr,
+    'pause_window': window,
+    'pause_min_dur': min_dur,
+    'pause_low_abs': low_abs,
+    'p20_from_opening': p20,
+    'p50_from_opening': p50,
+  }
+}
+json.dump(out, open(out_path,'w'))
+print('opening_end', opening_end, 'opening_seg', opening_seg)
+print('pause_segments', len(segs))
+print('total_segments', len(final), 'total_removed', out['total_duration_seconds'])
+print('wrote', out_path)

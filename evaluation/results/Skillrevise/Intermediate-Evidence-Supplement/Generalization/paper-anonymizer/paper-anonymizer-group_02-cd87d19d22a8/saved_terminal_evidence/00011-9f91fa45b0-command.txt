@@ -1,0 +1,255 @@
+python - <<'PY'
+import os, re, glob
+import fitz
+
+OUT_DIR = '/root/redacted'
+os.makedirs(OUT_DIR, exist_ok=True)
+
+FILL = (0, 0, 0)  # solid black
+
+
+def inflate(rect, m=0.6):
+    r = fitz.Rect(rect)
+    r.x0 -= m; r.y0 -= m; r.x1 += m; r.y1 += m
+    return r
+
+
+def add_redactions_for_exact_lines(page, lines, rects_out):
+    for s in lines:
+        if not s:
+            continue
+        for r in page.search_for(s):
+            rr = inflate(r)
+            page.add_redact_annot(rr, fill=FILL)
+            rects_out.append(rr)
+
+
+def add_redaction_region(page, region, rects_out):
+    rr = fitz.Rect(region)
+    rr = inflate(rr, 0.8)
+    page.add_redact_annot(rr, fill=FILL)
+    rects_out.append(rr)
+
+
+def delete_links_overlapping(page, redaction_rects):
+    if not redaction_rects:
+        return 0
+    links = page.get_links()
+    deleted = 0
+    # iterate backwards so indices stay stable if delete by index
+    for idx in range(len(links)-1, -1, -1):
+        l = links[idx]
+        if not l.get('uri'):
+            continue
+        lr = fitz.Rect(l['from'])
+        if any(lr.intersects(r) for r in redaction_rects):
+            try:
+                page.delete_link(l)
+            except Exception:
+                try:
+                    page.delete_link(idx)
+                except Exception:
+                    continue
+            deleted += 1
+    return deleted
+
+
+def clear_all_metadata(doc):
+    meta = doc.metadata or {}
+    for k in list(meta.keys()):
+        meta[k] = ''
+    doc.set_metadata(meta)
+    # remove XMP if present
+    try:
+        doc.set_xml_metadata('')
+    except Exception:
+        pass
+
+
+def verify_redaction(original_path, output_path):
+    orig = fitz.open(original_path)
+    redc = fitz.open(output_path)
+    orig_len = sum(len(p.get_text()) for p in orig)
+    redc_len = sum(len(p.get_text()) for p in redc)
+    retained = (redc_len / orig_len) if orig_len else 0
+    print(f"VERIFY {os.path.basename(output_path)}: pages {len(orig)}->{len(redc)}, chars {orig_len}->{redc_len}, retained {retained:.1%}")
+    if len(redc) != len(orig):
+        raise ValueError(f"Page count changed: {len(orig)} -> {len(redc)}")
+    if redc_len < 1000:
+        raise ValueError(f"PDF corrupted: only {redc_len} chars remain!")
+    if redc_len < orig_len * 0.7:
+        raise ValueError(f"Too much removed: kept only {retained:.0%}")
+    orig.close(); redc.close()
+
+
+# -------- Paper-specific redaction plans --------
+
+def redact_paper1(doc):
+    p0 = doc[0]
+    rects = []
+
+    # Redact author block: between title and Abstract
+    title_lines = [
+        'LogitTrace: Detecting Benchmark Contamination via',
+        'Layerwise Logit Trajectories',
+    ]
+    abstract_rects = p0.search_for('Abstract')
+    if abstract_rects:
+        y1 = min(r.y0 for r in abstract_rects)
+        # find bottom of title
+        trects = []
+        for tl in title_lines:
+            trects += p0.search_for(tl)
+        if trects:
+            y0 = max(r.y1 for r in trects)
+            add_redaction_region(p0, fitz.Rect(0, y0, p0.rect.width, y1), rects)
+
+    # Redact corresponding author line and arXiv stamp line
+    add_redactions_for_exact_lines(p0, ['∗Corresponding author.'], rects)
+    # exact arxiv line as extracted
+    arxiv_lines = [ln for ln in p0.get_text('text').splitlines() if ln.strip().startswith('arXiv:')]
+    add_redactions_for_exact_lines(p0, arxiv_lines, rects)
+
+    deleted = delete_links_overlapping(p0, rects)
+    p0.apply_redactions()
+    return deleted
+
+
+def redact_paper2(doc):
+    deleted_total = 0
+    # page 1: author block + conference imprint + DOI
+    p0 = doc[0]
+    rects0 = []
+    # author block region between title and Abstract
+    trects = p0.search_for('Measurement and simulation of pressure losses due to airﬂow in vocal tract')
+    abrects = p0.search_for('Abstract')
+    if trects and abrects:
+        y0 = max(r.y1 for r in trects)
+        y1 = min(r.y0 for r in abrects)
+        add_redaction_region(p0, fitz.Rect(0, y0, p0.rect.width, y1), rects0)
+
+    # conference imprint and DOI at bottom
+    bottom_lines = [
+        'Interspeech 2024',
+        '1-5 September 2024, Kos, Greece',
+    ]
+    add_redactions_for_exact_lines(p0, bottom_lines, rects0)
+    doi_lines = [ln for ln in p0.get_text('text').splitlines() if ln.strip().startswith('10.21437/')]
+    add_redactions_for_exact_lines(p0, doi_lines, rects0)
+
+    # also redact the page number that sits with imprint (from extracted text last line before DOI may be 3105)
+    for ln in p0.get_text('text').splitlines():
+        if re.fullmatch(r'\d{4}', ln.strip()):
+            # only if near bottom: ensure it is close to the DOI line by checking bbox
+            for r in p0.search_for(ln.strip()):
+                if r.y0 > p0.rect.height * 0.85:
+                    rr = inflate(r)
+                    p0.add_redact_annot(rr, fill=FILL)
+                    rects0.append(rr)
+
+    deleted_total += delete_links_overlapping(p0, rects0)
+    p0.apply_redactions()
+
+    # page 5: Acknowledgements section (heading + paragraph lines)
+    p4 = doc[4]
+    rects4 = []
+    ack = p4.search_for('4. Acknowledgements')
+    refs = p4.search_for('5. References')
+    if ack and refs:
+        y0 = min(r.y0 for r in ack)
+        y1 = min(r.y0 for r in refs)
+        add_redaction_region(p4, fitz.Rect(0, y0, p4.rect.width, y1), rects4)
+    else:
+        # fallback: redact explicit lines
+        add_redactions_for_exact_lines(p4, ['4. Acknowledgements'], rects4)
+        add_redactions_for_exact_lines(p4, ['We thank Mario Fleischer for useful discussions about this', 'study.'], rects4)
+
+    deleted_total += delete_links_overlapping(p4, rects4)
+    p4.apply_redactions()
+    return deleted_total
+
+
+def redact_paper3(doc):
+    deleted_total = 0
+
+    # page 1: redact author, code/data URL, affiliation/contact, conference imprint, arXiv stamp
+    p0 = doc[0]
+    rects0 = []
+
+    add_redactions_for_exact_lines(p0, ['KMA Solaiman 1'], rects0)
+
+    # Code & data block lines as extracted
+    code_lines = ['Code', '&', 'data:', 'https://github.com/', 'ksolaiman/PoliticalBiasCorpus']
+    add_redactions_for_exact_lines(p0, code_lines, rects0)
+
+    # affiliation/contact lines
+    aff_lines = [
+        '1Department of CSEE, University of Maryland, Baltimore',
+        'County, MD, USA. Correspondence to: KMA Solaiman',
+        '<ksolaima@umbc.edu>.',
+    ]
+    add_redactions_for_exact_lines(p0, aff_lines, rects0)
+
+    # conference imprint (two-line hyphenated)
+    imprint_lines = [
+        'ICML 2025 Workshop on Models of Human Feedback for AI Align-',
+        'ment, Vancouver, Canada. Copyright 2025 by the author(s).',
+    ]
+    add_redactions_for_exact_lines(p0, imprint_lines, rects0)
+
+    arxiv_lines = [ln for ln in p0.get_text('text').splitlines() if ln.strip().startswith('arXiv:')]
+    add_redactions_for_exact_lines(p0, arxiv_lines, rects0)
+
+    deleted_total += delete_links_overlapping(p0, rects0)
+    p0.apply_redactions()
+
+    # page 8 (index 7): Acknowledgment section (header through before Ethics Statement)
+    p7 = doc[7]
+    rects7 = []
+    ack = p7.search_for('Acknowledgment')
+    ethics = p7.search_for('Ethics Statement')
+    if ack and ethics:
+        y0 = min(r.y0 for r in ack)
+        y1 = min(r.y0 for r in ethics)
+        add_redaction_region(p7, fitz.Rect(0, y0, p7.rect.width, y1), rects7)
+    else:
+        # fallback: redact any blocks containing key tokens
+        for b in p7.get_text('blocks'):
+            r = fitz.Rect(b[:4])
+            txt = b[4] or ''
+            if any(k in txt for k in ['Acknowledgment', 'Goldwasser', 'Purdue', 'funding']):
+                add_redaction_region(p7, r, rects7)
+
+    deleted_total += delete_links_overlapping(p7, rects7)
+    p7.apply_redactions()
+
+    return deleted_total
+
+
+# -------- Process all papers --------
+
+for in_path in sorted(glob.glob('/root/paper*.pdf')):
+    name = os.path.basename(in_path)
+    out_path = os.path.join(OUT_DIR, name)
+
+    doc = fitz.open(in_path)
+
+    deleted_links = 0
+    if name == 'paper1.pdf':
+        deleted_links += redact_paper1(doc)
+    elif name == 'paper2.pdf':
+        deleted_links += redact_paper2(doc)
+    elif name == 'paper3.pdf':
+        deleted_links += redact_paper3(doc)
+
+    clear_all_metadata(doc)
+
+    # Save (non-incremental) to ensure redactions are applied and content removed
+    doc.save(out_path, deflate=True, garbage=4)
+    doc.close()
+
+    print(f"Saved {out_path} (deleted_links={deleted_links})")
+    verify_redaction(in_path, out_path)
+
+print('\nDone.')
+PY

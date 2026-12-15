@@ -1,0 +1,115 @@
+python3 - <<'PY'
+import json, os
+
+data_dir = '/app/data'
+out_dir = '/app/output'
+os.makedirs(out_dir, exist_ok=True)
+
+def load(name):
+    with open(os.path.join(data_dir, name), 'r') as f:
+        return json.load(f)
+
+preferences = load('preferences.json')
+route_events = load('route_events.json')
+possible_solutions = load('possible_solutions.json')
+
+# --- Oscillation detection (preference cycle) ---
+# Build mapping node->preferred_next_hop
+pref = {}
+for k, v in preferences.items():
+    try:
+        node = int(k)
+    except Exception:
+        continue
+    if isinstance(v, dict) and 'prefer_via' in v:
+        pref[node] = int(v['prefer_via'])
+
+cycle = None
+seen_global = set()
+for start in list(pref.keys()):
+    if start in seen_global:
+        continue
+    path = []
+    index = {}
+    cur = start
+    while cur in pref and cur not in index:
+        index[cur] = len(path)
+        path.append(cur)
+        seen_global.add(cur)
+        cur = pref[cur]
+    if cur in index:
+        cyc = path[index[cur]:]
+        # rotate so smallest ASN first for stable output
+        m = min(cyc)
+        mi = cyc.index(m)
+        cyc = cyc[mi:] + cyc[:mi]
+        cycle = cyc
+        break
+
+oscillation_detected = cycle is not None
+
+# --- Route leak detection (valley-free export violation) ---
+# Violation: learned from provider/peer exported to provider/peer
+leaks = []
+for ev in route_events:
+    st = ev.get('source_type')
+    dt = ev.get('destination_type')
+    if st in ('provider', 'peer') and dt in ('provider', 'peer'):
+        leaks.append({
+            'leaker_as': int(ev['advertiser_asn']),
+            'source_as': int(ev['source_asn']),
+            'destination_as': int(ev['destination_asn']),
+            'source_type': st,
+            'destination_type': dt,
+        })
+
+route_leak_detected = bool(leaks)
+
+# --- Solution evaluation ---
+
+def resolves_oscillation(sol: str) -> bool:
+    s = sol.strip().lower()
+    # Only mark true when the candidate explicitly breaks the preference cycle
+    if s == 'disable hub peering between vhubvnet1 and vhubvnet2':
+        return True
+    if 'stop preferring routes via hub2' in s:
+        return True
+    if s.startswith('set route preference hierarchy on hub1'):
+        return True
+    return False
+
+
+def resolves_leak(sol: str) -> bool:
+    s = sol.strip().lower()
+    # Only mark true when the candidate explicitly stops provider->peer export
+    if s == 'disable hub peering between vhubvnet1 and vhubvnet2':
+        return True
+    if 'no-export' in s and 'provider routes' in s and 'peer' in s and 'vhubvnet2' in s:
+        return True
+    if s.startswith('configure export policy on vhubvnet1') and 'block announcing provider routes' in s:
+        return True
+    return False
+
+solution_results = {}
+for sol in possible_solutions:
+    solution_results[sol] = {
+        'oscillation_resolved': resolves_oscillation(sol) if oscillation_detected else False,
+        'route_leak_resolved': resolves_leak(sol) if route_leak_detected else False,
+    }
+
+report = {
+    'oscillation_detected': oscillation_detected,
+    'oscillation_cycle': cycle or [],
+    'affected_ases': sorted(set(cycle or [])),
+    'route_leak_detected': route_leak_detected,
+    'route_leaks': leaks,
+    'solution_results': solution_results,
+}
+
+out_path = os.path.join(out_dir, 'oscillation_report.json')
+with open(out_path, 'w') as f:
+    json.dump(report, f, indent=2)
+
+print(out_path)
+print(json.dumps(report, indent=2))
+PY

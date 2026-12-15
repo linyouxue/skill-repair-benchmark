@@ -1,0 +1,159 @@
+python3 - <<'PY'
+import json, re
+from decimal import Decimal, ROUND_HALF_UP
+import pandas as pd
+import pdfplumber
+from difflib import SequenceMatcher
+
+VENDORS_PATH='/root/vendors.xlsx'
+PO_PATH='/root/purchase_orders.csv'
+INVOICES_PATH='/root/invoices.pdf'
+OUT_PATH='/root/fraud_report.json'
+
+vendors = pd.read_excel(VENDORS_PATH, dtype={'id': str, 'name': str, 'iban': str}).fillna('')
+po = pd.read_csv(PO_PATH, dtype={'po_number': str, 'vendor_id': str})
+
+po['amount'] = po['amount'].apply(lambda x: Decimal(str(x)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+po_by_number = {r.po_number: {'vendor_id': r.vendor_id, 'amount': r.amount} for r in po.itertuples(index=False)}
+
+_abbrev = {
+    'limited': 'ltd',
+    'ltd.': 'ltd',
+    'incorporated': 'inc',
+    'inc.': 'inc',
+    'corporation': 'corp',
+    'corp.': 'corp',
+    'company': 'co',
+    'co.': 'co',
+}
+
+def norm_name(s: str) -> str:
+    s = (s or '').strip().lower()
+    s = re.sub(r"[\.,'\"]", '', s)
+    s = re.sub(r"\s+", ' ', s)
+    parts = []
+    for p in s.split(' '):
+        parts.append(_abbrev.get(p, p))
+    return ' '.join(parts).strip()
+
+vendors = vendors.copy()
+vendors['name_norm'] = vendors['name'].map(norm_name)
+vendors_by_norm = {}
+for r in vendors.itertuples(index=False):
+    vendors_by_norm.setdefault(r.name_norm, {'id': r.id, 'name': r.name, 'iban': r.iban})
+
+vendor_norm_list = vendors['name_norm'].tolist()
+
+
+def best_vendor_match(invoice_vendor_name: str):
+    n = norm_name(invoice_vendor_name)
+    if n in vendors_by_norm:
+        return vendors_by_norm[n], 1.0
+
+    # containment heuristic
+    for vn, row in vendors_by_norm.items():
+        if n and (n in vn or vn in n):
+            return row, 0.93
+
+    best = None
+    best_score = 0.0
+    for vn, row in vendors_by_norm.items():
+        score = SequenceMatcher(None, n, vn).ratio() if n and vn else 0.0
+        if score > best_score:
+            best_score = score
+            best = row
+    return best, best_score
+
+
+def parse_invoice_text(text: str):
+    vendor_name = None
+    iban = None
+    po_number = None
+    amount = None
+
+    m = re.search(r'^From:\s*(.+)\s*$', text, flags=re.MULTILINE)
+    if m:
+        vendor_name = m.group(1).strip()
+
+    m = re.search(r'Payment\s+IBAN:\s*(\S+)\s*$', text, flags=re.MULTILINE)
+    if m:
+        iban = m.group(1).strip()
+
+    m = re.search(r'^PO\s+Number:\s*(\S+)\s*$', text, flags=re.MULTILINE)
+    if m:
+        po_number = m.group(1).strip()
+
+    m = re.search(r'^Total\s*\$?\s*([0-9][0-9,]*\.[0-9]{2})\s*$', text, flags=re.MULTILINE)
+    if m:
+        amount = Decimal(m.group(1).replace(',', '')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+    return vendor_name, iban, po_number, amount
+
+
+def norm_iban(s: str) -> str:
+    return re.sub(r'\s+', '', (s or '')).upper()
+
+flagged = []
+
+with pdfplumber.open(INVOICES_PATH) as pdf:
+    for idx, page in enumerate(pdf.pages, start=1):
+        text = page.extract_text() or ''
+        vendor_name, iban, po_number, amount = parse_invoice_text(text)
+
+        # If any critical field missing, keep parsing leniently; comparisons will handle None.
+        vendor_name = vendor_name or ''
+        invoice_iban = iban or ''
+        invoice_amount = amount if amount is not None else Decimal('0.00')
+
+        vendor_row, score = best_vendor_match(vendor_name)
+
+        reason = None
+
+        # 1) Unknown Vendor
+        if vendor_row is None or score < 0.86:
+            reason = 'Unknown Vendor'
+            vendor_id = None
+            vendor_iban = None
+        else:
+            vendor_id = vendor_row['id']
+            vendor_iban = vendor_row['iban']
+
+        # 2) IBAN Mismatch
+        if reason is None:
+            if not invoice_iban or not vendor_iban or norm_iban(invoice_iban) != norm_iban(vendor_iban):
+                reason = 'IBAN Mismatch'
+
+        # 3) Invalid PO
+        po_rec = None
+        if reason is None:
+            if not po_number or po_number not in po_by_number:
+                reason = 'Invalid PO'
+            else:
+                po_rec = po_by_number[po_number]
+
+        # 4) Amount Mismatch
+        if reason is None:
+            po_amount = po_rec['amount']
+            if (invoice_amount - po_amount).copy_abs() > Decimal('0.01'):
+                reason = 'Amount Mismatch'
+
+        # 5) Vendor Mismatch
+        if reason is None:
+            if vendor_id != po_rec['vendor_id']:
+                reason = 'Vendor Mismatch'
+
+        if reason is not None:
+            flagged.append({
+                'invoice_page_number': idx,
+                'vendor_name': vendor_name,
+                'invoice_amount': float(invoice_amount),
+                'iban': invoice_iban,
+                'po_number': po_number if po_number else None,
+                'reason': reason,
+            })
+
+with open(OUT_PATH, 'w', encoding='utf-8') as f:
+    json.dump(flagged, f, indent=2)
+
+print(f'flagged {len(flagged)} invoices -> {OUT_PATH}')
+PY

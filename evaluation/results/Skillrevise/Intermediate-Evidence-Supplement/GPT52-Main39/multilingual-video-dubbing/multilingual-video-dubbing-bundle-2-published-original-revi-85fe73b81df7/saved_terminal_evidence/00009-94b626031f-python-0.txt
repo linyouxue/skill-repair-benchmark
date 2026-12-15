@@ -1,0 +1,304 @@
+import json, os, re, subprocess, math
+from pathlib import Path
+
+INPUT_VIDEO = Path('/root/input.mp4')
+SEGMENTS_SRT = Path('/root/segments.srt')
+SOURCE_TEXT_SRT = Path('/root/source_text.srt')
+TARGET_LANG_TXT = Path('/root/target_language.txt')
+REF_TARGET_SRT = Path('/root/reference_target_text.srt')
+
+OUT_SEG_DIR = Path('/outputs/tts_segments')
+OUT_SEG0 = OUT_SEG_DIR / 'seg_0.wav'
+OUT_DUBBED = Path('/outputs/dubbed.mp4')
+OUT_REPORT = Path('/outputs/report.json')
+
+SR = 48000
+CH = 1
+LOUD_I = -23.0
+LOUD_TP = -2.0
+LOUD_LRA = 11.0
+
+
+def run(cmd, capture=False, text=True):
+    if capture:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text, check=True)
+        return p.stdout, p.stderr
+    subprocess.run(cmd, check=True)
+    return None
+
+
+def ffprobe_duration(path: Path) -> float:
+    out = subprocess.check_output([
+        'ffprobe','-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1', str(path)
+    ], text=True).strip()
+    return float(out)
+
+
+def parse_srt(path: Path):
+    txt = path.read_text(encoding='utf-8').replace('\r\n','\n')
+    blocks = re.split(r'\n\s*\n', txt.strip())
+    items = []
+    for b in blocks:
+        lines = [l.strip('\ufeff') for l in b.split('\n') if l.strip()!='']
+        if len(lines) < 2:
+            continue
+        # Handle: index, time line, text...
+        time_line = None
+        if '-->' in lines[0]:
+            time_line = lines[0]
+            text_lines = lines[1:]
+        else:
+            if len(lines) < 3:
+                continue
+            time_line = lines[1]
+            text_lines = lines[2:]
+        m = re.match(r'(\d\d):(\d\d):(\d\d),(\d\d\d)\s*-->\s*(\d\d):(\d\d):(\d\d),(\d\d\d)', time_line)
+        if not m:
+            raise ValueError(f'Bad SRT time line: {time_line!r} in {path}')
+        sh, sm, ss, sms, eh, em, es, ems = map(int, m.groups())
+        start = sh*3600 + sm*60 + ss + sms/1000.0
+        end = eh*3600 + em*60 + es + ems/1000.0
+        items.append({
+            'start': start,
+            'end': end,
+            'text': '\n'.join(text_lines).strip()
+        })
+    return items
+
+
+def loudnorm_two_pass(in_wav: Path, out_wav: Path):
+    # First pass: measure
+    _, err = run([
+        'ffmpeg','-y','-hide_banner','-nostdin','-i', str(in_wav),
+        '-af', f'loudnorm=I={LOUD_I}:TP={LOUD_TP}:LRA={LOUD_LRA}:print_format=json',
+        '-f','null','-'
+    ], capture=True)
+
+    # loudnorm JSON is printed to stderr; extract last JSON object
+    jtxt = None
+    for m in re.finditer(r'\{\s*"input_i".*?\}\s*', err, flags=re.S):
+        jtxt = m.group(0)
+    if not jtxt:
+        raise RuntimeError('Failed to parse loudnorm json from ffmpeg output')
+    stats = json.loads(jtxt)
+
+    # Second pass: apply with measured stats
+    af = (
+        f'loudnorm=I={LOUD_I}:TP={LOUD_TP}:LRA={LOUD_LRA}:'
+        f'measured_I={stats["input_i"]}:'
+        f'measured_TP={stats["input_tp"]}:'
+        f'measured_LRA={stats["input_lra"]}:'
+        f'measured_thresh={stats["input_thresh"]}:'
+        f'offset={stats["target_offset"]}:linear=true:print_format=summary'
+    )
+
+    run([
+        'ffmpeg','-y','-hide_banner','-nostdin','-i', str(in_wav),
+        '-af', af,
+        '-ar', str(SR), '-ac', str(CH),
+        str(out_wav)
+    ])
+
+
+def measure_integrated_lufs(path: Path) -> float:
+    # Use loudnorm measurement JSON; take input_i as file integrated loudness.
+    _, err = run([
+        'ffmpeg','-y','-hide_banner','-nostdin','-i', str(path),
+        '-af', f'loudnorm=I={LOUD_I}:TP={LOUD_TP}:LRA={LOUD_LRA}:print_format=json',
+        '-f','null','-'
+    ], capture=True)
+    jtxt = None
+    for m in re.finditer(r'\{\s*"input_i".*?\}\s*', err, flags=re.S):
+        jtxt = m.group(0)
+    if not jtxt:
+        raise RuntimeError('Failed to parse loudnorm json for LUFS measurement')
+    stats = json.loads(jtxt)
+    return float(stats['input_i'])
+
+
+# --- Load inputs ---
+segments = parse_srt(SEGMENTS_SRT)
+source_text = parse_srt(SOURCE_TEXT_SRT)
+ref_target = parse_srt(REF_TARGET_SRT)
+
+target_lang = TARGET_LANG_TXT.read_text(encoding='utf-8').strip()
+source_lang = 'en'
+
+orig_dur = ffprobe_duration(INPUT_VIDEO)
+
+# --- Synthesize per segment ---
+seg_reports = []
+
+for i, seg in enumerate(segments):
+    win_start = float(seg['start'])
+    win_end = float(seg['end'])
+    win_dur = win_end - win_start
+
+    src_txt = source_text[i]['text'] if i < len(source_text) else ''
+    tgt_txt = ref_target[i]['text'] if i < len(ref_target) else seg.get('text','')
+
+    # Clamp desired duration to remaining video duration so mux won't truncate.
+    desired = max(0.0, min(win_dur, orig_dur - win_start))
+
+    tmp_raw = Path(f'/tmp/seg_{i}_raw.wav')
+    tmp_proc = Path(f'/tmp/seg_{i}_proc.wav')
+    tmp_fit = Path(f'/tmp/seg_{i}_fit.wav')
+    tmp_norm_in = Path(f'/tmp/seg_{i}_norm_in.wav')
+
+    # espeak-ng synthesis
+    # -s: speed; keep moderate; language voice by code if available.
+    run(['espeak-ng','-v', target_lang, '-s','150','-w', str(tmp_raw), tgt_txt])
+
+    # Convert to 48k mono PCM, slight de-click fades later
+    run([
+        'ffmpeg','-y','-hide_banner','-nostdin','-i', str(tmp_raw),
+        '-ar', str(SR), '-ac', str(CH), '-c:a','pcm_s16le',
+        str(tmp_proc)
+    ])
+
+    tts_dur = ffprobe_duration(tmp_proc)
+
+    duration_control = None
+
+    if desired <= 1e-6:
+        # Degenerate window: emit short silence
+        duration_control = 'pad_silence'
+        run([
+            'ffmpeg','-y','-hide_banner','-nostdin',
+            '-f','lavfi','-i', f'anullsrc=r={SR}:cl=mono',
+            '-t','0.01','-c:a','pcm_s16le', str(tmp_fit)
+        ])
+    else:
+        # Prefer rubberband rate adjust if we need to fit.
+        # tempo = old_dur / desired (new_dur ~= old_dur / tempo)
+        tempo = tts_dur / desired
+        if abs(tts_dur - desired) <= 0.02:
+            # tiny mismatch: just pad/trim precisely
+            duration_control = 'pad_silence' if tts_dur < desired else 'trim'
+            run([
+                'ffmpeg','-y','-hide_banner','-nostdin','-i', str(tmp_proc),
+                '-af', f'apad=pad_dur=10,atrim=0:{desired},asetpts=N/SR/TB',
+                '-ar', str(SR), '-ac', str(CH), '-c:a','pcm_s16le',
+                str(tmp_fit)
+            ])
+        else:
+            if 0.5 <= tempo <= 2.0:
+                duration_control = 'rate_adjust'
+                # time-stretch to desired, then hard-trim/pad to exact duration
+                run([
+                    'ffmpeg','-y','-hide_banner','-nostdin','-i', str(tmp_proc),
+                    '-af', f'rubberband=tempo={tempo},apad=pad_dur=10,atrim=0:{desired},asetpts=N/SR/TB',
+                    '-ar', str(SR), '-ac', str(CH), '-c:a','pcm_s16le',
+                    str(tmp_fit)
+                ])
+            else:
+                # Tempo too extreme; fall back to trim/pad.
+                duration_control = 'trim' if tts_dur > desired else 'pad_silence'
+                run([
+                    'ffmpeg','-y','-hide_banner','-nostdin','-i', str(tmp_proc),
+                    '-af', f'apad=pad_dur=10,atrim=0:{desired},asetpts=N/SR/TB',
+                    '-ar', str(SR), '-ac', str(CH), '-c:a','pcm_s16le',
+                    str(tmp_fit)
+                ])
+
+    # Add short fades to avoid clicks; keep exact duration.
+    fade_d = min(0.01, max(0.0, desired/10.0))
+    run([
+        'ffmpeg','-y','-hide_banner','-nostdin','-i', str(tmp_fit),
+        '-af', f'afade=t=in:st=0:d={fade_d},afade=t=out:st={max(0.0, desired-fade_d)}:d={fade_d},atrim=0:{desired},asetpts=N/SR/TB',
+        '-ar', str(SR), '-ac', str(CH), '-c:a','pcm_s16le',
+        str(tmp_norm_in)
+    ])
+
+    # Loudness normalize (BS.1770) -> final segment wav
+    out_seg = OUT_SEG_DIR / f'seg_{i}.wav'
+    loudnorm_two_pass(tmp_norm_in, out_seg)
+
+    final_tts_dur = ffprobe_duration(out_seg)
+
+    placed_start = round(win_start * 1000.0) / 1000.0
+    placed_end = placed_start + final_tts_dur
+
+    seg_reports.append({
+        'window_start_sec': win_start,
+        'window_end_sec': win_end,
+        'placed_start_sec': placed_start,
+        'placed_end_sec': placed_end,
+        'source_text': src_txt,
+        'target_text': tgt_txt,
+        'window_duration_sec': win_dur,
+        'tts_duration_sec': final_tts_dur,
+        'drift_sec': placed_end - win_end,
+        'duration_control': duration_control
+    })
+
+# Ensure seg_0.wav exists at required path
+assert OUT_SEG0.exists() and OUT_SEG0.stat().st_size > 0
+
+# --- Build final timeline (generic mix) ---
+# Build silence bed at exact original duration, then mix delayed segments.
+bed = Path('/tmp/bed.wav')
+run([
+    'ffmpeg','-y','-hide_banner','-nostdin','-f','lavfi','-i', f'anullsrc=r={SR}:cl=mono',
+    '-t', f'{orig_dur}', '-c:a','pcm_s16le', str(bed)
+])
+
+inputs = ['-i', str(bed)]
+filter_parts = []
+labels = ['[bed]']
+
+# bed label
+filter_parts.append('[0:a]asetpts=N/SR/TB[bed]')
+
+for i, s in enumerate(seg_reports):
+    seg_path = OUT_SEG_DIR / f'seg_{i}.wav'
+    inputs += ['-i', str(seg_path)]
+    start_ms = int(round(s['window_start_sec'] * 1000.0))
+    filter_parts.append(f'[{i+1}:a]adelay={start_ms}|{start_ms},asetpts=N/SR/TB[seg{i}]')
+    labels.append(f'[seg{i}]')
+
+# Mix all onto bed.
+mix_inputs = ''.join(labels)
+filter_parts.append(f'{mix_inputs}amix=inputs={len(labels)}:normalize=0,atrim=0:{orig_dur},asetpts=N/SR/TB[out]')
+
+timeline = Path('/tmp/timeline.wav')
+run([
+    'ffmpeg','-y','-hide_banner','-nostdin',
+    *inputs,
+    '-filter_complex', ';'.join(filter_parts),
+    '-map','[out]',
+    '-ar', str(SR), '-ac', str(CH), '-c:a','pcm_s16le',
+    str(timeline)
+])
+
+# --- Mux with original video (stream copy video) ---
+run([
+    'ffmpeg','-y','-hide_banner','-nostdin',
+    '-i', str(INPUT_VIDEO),
+    '-i', str(timeline),
+    '-map','0:v:0','-map','1:a:0',
+    '-c:v','copy',
+    '-c:a','aac','-b:a','192k','-ar', str(SR), '-ac', str(CH),
+    '-movflags','+faststart',
+    str(OUT_DUBBED)
+])
+
+new_dur = ffprobe_duration(OUT_DUBBED)
+measured_lufs = measure_integrated_lufs(timeline)
+
+report = {
+    'source_language': source_lang,
+    'target_language': target_lang,
+    'audio_sample_rate_hz': SR,
+    'audio_channels': CH,
+    'original_duration_sec': orig_dur,
+    'new_duration_sec': new_dur,
+    'measured_lufs': measured_lufs,
+    'speech_segments': seg_reports,
+}
+
+OUT_REPORT.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+print('Wrote:', OUT_SEG0, OUT_DUBBED, OUT_REPORT)
+print('orig_dur', orig_dur, 'new_dur', new_dur, 'measured_lufs', measured_lufs)
+print('seg0 drift_sec', seg_reports[0]['drift_sec'])

@@ -1,0 +1,141 @@
+import json
+import pandas as pd
+from pathlib import Path
+
+def norm(s: str) -> str:
+    return ' '.join((s or '').lower().split())
+
+def get_scorer():
+    try:
+        from rapidfuzz import fuzz
+        return lambda a,b: fuzz.token_set_ratio(a,b)
+    except Exception:
+        import difflib
+        return lambda a,b: round(100*difflib.SequenceMatcher(None,a,b).ratio(), 3)
+
+score = get_scorer()
+
+def fuzzy_top_coverpage(quarter_dir: str, query: str, topk: int = 10):
+    cover = pd.read_csv(f'{quarter_dir}/COVERPAGE.tsv', sep='\t', dtype=str)
+    cover['__name_norm'] = cover['FILINGMANAGER_NAME'].map(norm)
+    qn = norm(query)
+    cover['__score'] = cover['__name_norm'].map(lambda x: score(x, qn))
+    top = cover.sort_values('__score', ascending=False).head(topk)
+    cols = ['ACCESSION_NUMBER','FILINGMANAGER_NAME','FILINGMANAGER_CITY','FILINGMANAGER_STATEORCOUNTRY','FORM13FFILENUMBER','__score']
+    return top[cols]
+
+def load_holdings(quarter_dir: str):
+    # dtype=str first; convert VALUE to numeric later
+    df = pd.read_csv(f'{quarter_dir}/INFOTABLE.tsv', sep='\t', dtype=str)
+    # normalize PUTCALL: treat NaN/'' as empty
+    df['PUTCALL'] = df['PUTCALL'].fillna('').astype(str)
+    # VALUE numeric
+    df['VALUE'] = pd.to_numeric(df['VALUE'], errors='coerce')
+    return df
+
+def fund_metrics(quarter_dir: str, accession: str):
+    df = load_holdings(quarter_dir)
+    raw = df[df['ACCESSION_NUMBER'] == accession]
+    filt = raw[raw['PUTCALL'].str.strip() == '']
+    aum = float(filt['VALUE'].sum(skipna=True))
+    nstocks = int(filt['CUSIP'].nunique(dropna=True))
+    return {
+        'raw_rows': int(len(raw)),
+        'filtered_rows': int(len(filt)),
+        'distinct_cusips': nstocks,
+        'aum': aum,
+    }
+
+# Q1/Q2: Renaissance Technologies in Q3
+q3_dir = '/root/2025-q3'
+q2_dir = '/root/2025-q2'
+
+rena_top_q3 = fuzzy_top_coverpage(q3_dir, 'renaissance technologies', topk=10)
+print('--- Renaissance Technologies fuzzy matches (Q3) ---')
+print(rena_top_q3.to_string(index=False))
+rena_acc_q3 = rena_top_q3.iloc[0]['ACCESSION_NUMBER']
+print('\nSelected Renaissance accession (Q3):', rena_acc_q3)
+rena_metrics_q3 = fund_metrics(q3_dir, rena_acc_q3)
+print('Renaissance Q3 metrics:', rena_metrics_q3)
+
+# Q3: Berkshire top buys from Q2 to Q3
+bh_top_q2 = fuzzy_top_coverpage(q2_dir, 'berkshire hathaway', topk=10)
+bh_top_q3 = fuzzy_top_coverpage(q3_dir, 'berkshire hathaway', topk=10)
+print('\n--- Berkshire Hathaway fuzzy matches (Q2) ---')
+print(bh_top_q2.to_string(index=False))
+print('\n--- Berkshire Hathaway fuzzy matches (Q3) ---')
+print(bh_top_q3.to_string(index=False))
+
+bh_acc_q2 = bh_top_q2.iloc[0]['ACCESSION_NUMBER']
+bh_acc_q3 = bh_top_q3.iloc[0]['ACCESSION_NUMBER']
+print('\nSelected Berkshire accession Q2:', bh_acc_q2)
+print('Selected Berkshire accession Q3:', bh_acc_q3)
+
+h2 = load_holdings(q2_dir)
+h3 = load_holdings(q3_dir)
+
+h2f = h2[(h2['ACCESSION_NUMBER'] == bh_acc_q2) & (h2['PUTCALL'].str.strip() == '')]
+h3f = h3[(h3['ACCESSION_NUMBER'] == bh_acc_q3) & (h3['PUTCALL'].str.strip() == '')]
+
+agg2 = h2f.groupby('CUSIP', dropna=True, as_index=False)['VALUE'].sum().rename(columns={'VALUE':'value_q2'})
+agg3 = h3f.groupby('CUSIP', dropna=True, as_index=False)['VALUE'].sum().rename(columns={'VALUE':'value_q3'})
+
+joined = agg3.merge(agg2, on='CUSIP', how='outer')
+joined['value_q2'] = joined['value_q2'].fillna(0)
+joined['value_q3'] = joined['value_q3'].fillna(0)
+joined['delta'] = joined['value_q3'] - joined['value_q2']
+
+buys = joined[joined['delta'] > 0].sort_values('delta', ascending=False)
+print('\nBerkshire counts:')
+print('  Q2 distinct CUSIPs:', int(agg2.shape[0]))
+print('  Q3 distinct CUSIPs:', int(agg3.shape[0]))
+print('  Joined CUSIPs:', int(joined.shape[0]))
+print('\n--- Berkshire top 10 positive deltas (VALUE) ---')
+print(buys.head(10).to_string(index=False))
+
+top5_buys_cusips = buys.head(5)['CUSIP'].astype(str).tolist()
+
+# Q4: Palantir top holders in Q3
+# discover Palantir CUSIP by issuer name match
+pal = h3[h3['NAMEOFISSUER'].fillna('').str.upper().str.contains('PALANTIR')]
+print('\n--- Palantir issuer matches (Q3) sample ---')
+print(pal[['NAMEOFISSUER','TITLEOFCLASS','CUSIP','PUTCALL']].head(20).to_string(index=False))
+
+pal_cusip = None
+if len(pal) > 0:
+    # choose most common non-empty CUSIP among non-option rows
+    pal2 = pal[pal['PUTCALL'].str.strip() == '']
+    vc = pal2['CUSIP'].value_counts(dropna=True)
+    if len(vc) > 0:
+        pal_cusip = vc.index[0]
+
+if not pal_cusip:
+    raise RuntimeError('Could not determine Palantir CUSIP from Q3 holdings')
+
+print('\nSelected Palantir CUSIP (Q3):', pal_cusip)
+
+pal_rows = h3[(h3['CUSIP'] == pal_cusip) & (h3['PUTCALL'].str.strip() == '')]
+holders = pal_rows.groupby('ACCESSION_NUMBER', as_index=False)['VALUE'].sum().rename(columns={'VALUE':'holder_value'})
+
+cover3 = pd.read_csv(f'{q3_dir}/COVERPAGE.tsv', sep='\t', dtype=str)
+holders_named = holders.merge(cover3[['ACCESSION_NUMBER','FILINGMANAGER_NAME']], on='ACCESSION_NUMBER', how='left')
+missing = int(holders_named['FILINGMANAGER_NAME'].isna().sum())
+print('Palantir rows:', int(len(pal_rows)), ' unique holders:', int(len(holders_named)), ' missing names:', missing)
+
+holders_named = holders_named.sort_values('holder_value', ascending=False)
+print('\n--- Top 10 Palantir holders (Q3) by VALUE ---')
+print(holders_named.head(10).to_string(index=False))
+
+q4_names = holders_named.head(3)['FILINGMANAGER_NAME'].astype(str).tolist()
+
+answers = {
+    'q1_answer': rena_metrics_q3['aum'],
+    'q2_answer': rena_metrics_q3['distinct_cusips'],
+    'q3_answer': top5_buys_cusips,
+    'q4_answer': q4_names,
+}
+
+out_path = Path('/root/answers.json')
+out_path.write_text(json.dumps(answers, indent=4))
+print('\nWrote', out_path)
+print(out_path.read_text())

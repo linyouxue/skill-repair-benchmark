@@ -1,0 +1,152 @@
+python - <<'PY'
+import re, json, math
+from difflib import SequenceMatcher
+import pandas as pd
+
+def norm_station(s):
+    return str(s).strip().upper()
+
+def norm_text(s):
+    if s is None or (isinstance(s,float) and math.isnan(s)):
+        return ''
+    s=str(s)
+    # normalize common full-width punctuation
+    trans=str.maketrans({
+        '，':',','。':'.','；':';','：':':','／':'/','＋':'+','（':'(','）':')','【':'[','】':']','“':'"','”':'"','‘':'\'','’':'\'',
+    })
+    s=s.translate(trans)
+    s=re.sub(r'\s+',' ',s).strip()
+    return s
+
+tok_re=re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+
+def tokenize(s):
+    s=norm_text(s).lower()
+    return tok_re.findall(s)
+
+def build_codebooks():
+    out={}
+    for p in ['P1_POWER','P2_CTRL','P3_RF']:
+        df=pd.read_csv(f'/app/data/codebook_{p}.csv')
+        entries=[]
+        for _,r in df.iterrows():
+            scopes=set(norm_station(x) for x in str(r.get('station_scope','')).split(';') if str(x).strip())
+            kw=[k.strip().lower() for k in str(r.get('keywords_examples','')).split(',') if k.strip()]
+            entry_text=f"{r.get('standard_label','')} {r.get('keywords_examples','')} {r.get('category_lv1','')} {r.get('category_lv2','')} {r.get('code','')}"
+            entry={
+                'product_id':p,
+                'code':str(r['code']),
+                'label':str(r['standard_label']),
+                'station_scopes':scopes,
+                'keywords':kw,
+                'entry_norm':norm_text(entry_text).lower(),
+                'tok_set':set(tokenize(entry_text)),
+            }
+            entries.append(entry)
+        out[p]=entries
+    return out
+
+codebooks=build_codebooks()
+
+def segment_text(raw):
+    raw0=norm_text(raw)
+    if not raw0:
+        return ['']
+    # split on strong separators first
+    parts=re.split(r"(?:\s*/\s*|[;\n]+|\.+)", raw0)
+    parts=[p for p in parts if p!='']
+    segs=[]
+    for p in parts:
+        # secondary split on plus when clearly joining multiple causes
+        sub=re.split(r"\s*[+&]\s*", p) if ('+' in p or '&' in p) else [p]
+        for s in sub:
+            if s!='':
+                segs.append(s)
+    if not segs:
+        segs=[raw0]
+    # cap: avoid exploding segments
+    if len(segs)>5:
+        segs=segs[:5]
+    return segs
+
+def score_candidate(seg_norm, seg_tok_set, entry):
+    # keyword hits
+    hits=0
+    for k in entry['keywords'][:10]:
+        if k and k in seg_norm:
+            hits += 1
+    denom=min(5, max(1, len(entry['keywords'])))
+    kw_score=min(1.0, hits/denom)
+    # token jaccard
+    inter=len(seg_tok_set & entry['tok_set'])
+    union=len(seg_tok_set | entry['tok_set']) or 1
+    jac=inter/union
+    # sequence ratio
+    sr=SequenceMatcher(None, seg_norm, entry['entry_norm']).ratio()
+    score=0.45*kw_score + 0.35*jac + 0.20*sr
+    if hits>0 and inter>0:
+        score=min(1.0, score+0.05)
+    return score, hits, inter
+
+def predict_one(rec, seg_text):
+    product=rec['product_id']
+    station=norm_station(rec['station'])
+    candidates=[e for e in codebooks[product] if (not e['station_scopes'] or station in e['station_scopes'])]
+    seg_norm=norm_text(seg_text).lower()
+    extra=f" {rec.get('test_item','')} {rec.get('fail_code','')}"
+    seg_norm2=(seg_norm+norm_text(extra).lower()).strip()
+    seg_tok_set=set(tokenize(seg_norm2))
+
+    best=None
+    second=None
+    for e in candidates:
+        s,h,i=score_candidate(seg_norm2, seg_tok_set, e)
+        item=(s, e['code'], e, h, i)
+        if best is None or item[0]>best[0] or (item[0]==best[0] and item[1]<best[1]):
+            second=best
+            best=item
+        elif second is None or item[0]>second[0] or (item[0]==second[0] and item[1]<second[1]):
+            second=item
+    best_score=best[0] if best else 0.0
+    second_score=second[0] if second else 0.0
+    margin=max(0.0, best_score-second_score)
+
+    threshold=0.58
+    if best is None or best_score < threshold:
+        conf=min(0.49, 0.10 + 0.39*(best_score/threshold if threshold else 0.0))
+        return {
+            'pred_code':'UNKNOWN','pred_label':'','confidence':round(conf,3),
+            'rationale':f"Low match score {best_score:.3f} (<{threshold}); station={station}."}
+
+    conf=0.55 + 0.45*((best_score-threshold)/(1-threshold))
+    if margin < 0.02:
+        conf*=0.75
+    elif margin < 0.05:
+        conf*=0.85
+    conf=min(0.99, conf)
+
+    e=best[2]
+    # collect up to 2 keyword hits for rationale
+    hit_kw=[k for k in e['keywords'] if k and k in seg_norm2][:2]
+    hit_kw_txt=', '.join(hit_kw) if hit_kw else 'token overlap'
+    return {
+        'pred_code':e['code'],
+        'pred_label':e['label'],
+        'confidence':round(conf,3),
+        'rationale':f"Matched {hit_kw_txt}; station={station} in scope; score={best_score:.3f}, margin={margin:.3f}."}
+
+logs=pd.read_csv('/app/data/test_center_logs.csv')
+# quick eval on sample
+sample=logs.sample(300, random_state=7)
+unknown=0
+confs=[]
+for _,r in sample.iterrows():
+    segs=segment_text(r['raw_reason_text'])
+    pred=predict_one(r, segs[0])
+    confs.append(pred['confidence'])
+    if pred['pred_code']=='UNKNOWN':
+        unknown += 1
+print('sample unknown rate', unknown/len(sample))
+import numpy as np
+print('confidence quantiles', np.quantile(confs,[0.1,0.25,0.5,0.75,0.9]))
+PY

@@ -1,0 +1,51 @@
+
+import pandas as pd, numpy as np, json
+w = pd.read_csv('traces/writes.tsv', sep='\t', header=None, names=['txn_seq','key_hash','new_wts','ats_at_write'], dtype=np.uint64)
+a = pd.read_csv('traces/aborts.tsv', sep='\t', header=None, names=['txn_seq','key_hash','local_wts','current_wts','commit_ts','ats_at_abort'], dtype=np.uint64)
+
+key_to_wts = {}
+key_to_ats = {}
+for k, grp in w.groupby('key_hash', sort=False):
+    nw = grp.new_wts.to_numpy()
+    aw = grp.ats_at_write.to_numpy()
+    order = np.argsort(nw, kind='stable')
+    key_to_wts[int(k)] = nw[order]
+    key_to_ats[int(k)] = aw[order]
+
+lw_a = a.local_wts.to_numpy()
+cts_a = a.commit_ts.to_numpy()
+ata = a.ats_at_abort.to_numpy()
+cwts_a = a.current_wts.to_numpy()
+kh_a = a.key_hash.to_numpy()
+
+ver_safe_mask = np.zeros(len(a), dtype=bool)
+has_key_mask = np.zeros(len(a), dtype=bool)
+for i in range(len(a)):
+    k = int(kh_a[i])
+    if k not in key_to_wts:
+        continue
+    has_key_mask[i] = True
+    nw = key_to_wts[k]
+    lo = np.searchsorted(nw, lw_a[i], side='right')
+    hi = np.searchsorted(nw, cts_a[i], side='right')
+    if hi == lo:
+        ver_safe_mask[i] = True
+
+print('version-safe aborts:', ver_safe_mask.sum())
+
+# Breakdown: version-safe aborts have local_wts==commit_ts?
+a['vs'] = ver_safe_mask
+vs = a[ver_safe_mask]
+print('among version-safe: local_wts == commit_ts:', (vs.local_wts==vs.commit_ts).sum())
+print('among version-safe: local_wts < commit_ts:', (vs.local_wts<vs.commit_ts).sum())
+
+# Txn-level: only unnecessary if ALL abort records of the txn are version-safe
+vs_txn = a.groupby('txn_seq')['vs'].all()
+unnec = sorted([int(t) for t,v in vs_txn.items() if v])
+print('unnecessary txns (version-safe only):', len(unnec))
+print('first 10:', unnec[:10])
+print('last 10:', unnec[-10:])
+
+with open('/root/unnecessary_aborts.json','w') as f:
+    json.dump(unnec, f, indent=2)
+print('wrote', len(unnec), 'txns')

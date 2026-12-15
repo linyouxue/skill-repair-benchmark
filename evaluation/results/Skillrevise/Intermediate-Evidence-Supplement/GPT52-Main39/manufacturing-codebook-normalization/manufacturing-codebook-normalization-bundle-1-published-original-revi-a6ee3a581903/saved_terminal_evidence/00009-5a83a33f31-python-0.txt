@@ -1,0 +1,69 @@
+import re, math
+from difflib import SequenceMatcher
+import pandas as pd
+
+def norm_station(s):
+    return str(s).strip().upper()
+
+def norm_text(s):
+    if s is None or (isinstance(s,float) and math.isnan(s)):
+        return ''
+    s=str(s)
+    trans=str.maketrans({'，':',','。':'.','；':';','：':':','／':'/','＋':'+','（':'(','）':')'})
+    s=s.translate(trans)
+    s=re.sub(r'\s+',' ',s).strip()
+    return s
+
+tok_re=re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+
+def tokenize(s):
+    return tok_re.findall(norm_text(s).lower())
+
+def build_codebook(p):
+    df=pd.read_csv(f'/app/data/codebook_{p}.csv')
+    entries=[]
+    for _,r in df.iterrows():
+        scopes=set(norm_station(x) for x in str(r.get('station_scope','')).split(';') if str(x).strip())
+        kw=[k.strip().lower() for k in str(r.get('keywords_examples','')).split(',') if k.strip()]
+        entry_text=f"{r.get('standard_label','')} {r.get('keywords_examples','')}"
+        entries.append({
+            'code':r['code'],'label':r['standard_label'],
+            'scopes':scopes,
+            'keywords':kw,
+            'entry_norm':norm_text(entry_text).lower(),
+            'tok_set':set(tokenize(entry_text)),
+        })
+    return entries
+
+cbs={p:build_codebook(p) for p in ['P1_POWER','P2_CTRL','P3_RF']}
+
+def score(seg, rec, e):
+    station=norm_station(rec['station'])
+    if station not in e['scopes']:
+        return 0
+    seg_norm=norm_text(seg).lower()
+    extra=f" {rec['test_item']} {rec['fail_code']}"
+    seg2=(seg_norm+' '+norm_text(extra).lower()).strip()
+    hits=sum(1 for k in e['keywords'] if k and k in seg2)
+    denom=min(5,max(1,len(e['keywords'])))
+    kw_score=min(1.0,hits/denom)
+    seg_t=set(tokenize(seg2))
+    inter=len(seg_t & e['tok_set'])
+    union=len(seg_t | e['tok_set']) or 1
+    jac=inter/union
+    sr=SequenceMatcher(None, seg2, e['entry_norm']).ratio()
+    return 0.55*kw_score + 0.30*jac + 0.15*sr
+
+logs=pd.read_csv('/app/data/test_center_logs.csv')
+for idx in [0,1,2,3,4]:
+    r=logs.iloc[idx]
+    seg=r['raw_reason_text']
+    best=(0,None)
+    for e in cbs[r['product_id']]:
+        s=score(seg,r,e)
+        if s>best[0]:
+            best=(s,e)
+    print('record',r['record_id'],r['product_id'],r['station'])
+    print('raw',seg)
+    print('best score',best[0], 'code', best[1]['code'] if best[1] else None, 'label', best[1]['label'] if best[1] else None)
+    print('---')

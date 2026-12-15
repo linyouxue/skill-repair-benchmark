@@ -1,5 +1,15 @@
 # SkillRevise 中间过程补充材料
 
+## 2026-12-16：优先从已有文件提取，无实验重跑
+
+新进展见 `existing_file_recovery_20261216.md`。本轮模型、任务程序和评分调用均为0。从258条执行记录行中整理2463对终端请求/回复、2415段惰性Python命令源码、65次完整cat展示及7处同次文件文本匹配，原始/脱敏哈希分列。这些统计包含重复来源或不同批次行，不是独立任务数；源码提取不等于程序已执行成功。
+
+Suricata原始 `/root/local.rules` 已从同次评分归档找回，并与末次完整cat展示相互印证，明确关闭一个交付文件缺口。110项中剩余阻塞条目由32降为31；其他独立重执行、快照、补丁记录仍需终态验收，不因本轮提取自动改成完成。
+
+逐轮对照从原152行关联补至395/395行：116行通过读取原报告明确引用的结果/选版文件补回真实编号，另将127行关联至80份既有归档候选索引。未新建实验，也未改变历史选版。最后2条制造代码归一化记录复用同一个历史GPT-5.2输入；原选版reward为null、方法元数据为0.0，保留不一致，仅绑定身份，不认证有效原分数，也不计两个独立实验。索引见 `saved_round_identity_recovery_20261216.json`、`round_crosswalk.json` 与 `archived_round_records/`。
+
+`archived_round_inputs/` 同时补入80个历史候选执行保存的完整Skill输入包，共1270个文件，包含保存的脚本与附件；逐成员原件/脱敏哈希和包哈希在对应归档候选记录的 `saved_skill_package` 字段。它们不是重新生成的候选；保存输入包也不独立证明模型原生加载或实际遵循。
+
 ## 自动续补：当前准确状态
 
 本轮增加 `run_configuration_index.json`（277条保存配置/输入）、`editor_recovery_summary.json`（160条执行的426份工具时点文件状态）、`round_crosswalk.json`（395行保存方法报告的逐轮关联）、`trajectory_audit_summary.json`（277条当前规则校验）及 `notice_fulfilment_status.json`（逐执行限制）。汇总数不是独立任务数量，也不表示全部最终评分产物已恢复。自动过程日志见 `automatic_completion_log.md`。

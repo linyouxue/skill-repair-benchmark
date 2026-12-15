@@ -1,0 +1,135 @@
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
+import os
+src_prices='/root/data/gold-prices.xlsx'
+tpl='/root/data/test-rar.xlsx'
+out='/root/output/rar_result.xlsx'
+os.makedirs('/root/output', exist_ok=True)
+
+wb_prices=load_workbook(src_prices, data_only=False)
+ws_ext=wb_prices['External']
+# extract month->price
+prices={}
+for r in range(3, ws_ext.max_row+1):
+    m=ws_ext.cell(r,1).value
+    p=ws_ext.cell(r,2).value
+    if m and p is not None:
+        prices[str(m).strip()]=p
+
+wb=load_workbook(tpl, data_only=False)
+ws_gp=wb['Gold price']
+ws_ans=wb['Answer']
+
+# fill gold prices into column B matching month in col A
+for r in range(2, ws_gp.max_row+1):
+    m=ws_gp.cell(r,1).value
+    if not m:
+        continue
+    m=str(m).strip()
+    if m in prices:
+        ws_gp.cell(r,2).value=float(prices[m])
+
+# add formulas for log return and vol columns (C,D,E)
+last_row=0
+for r in range(2, ws_gp.max_row+1):
+    if ws_gp.cell(r,1).value not in (None,''):
+        last_row=r
+
+for r in range(2, last_row+1):
+    # log return
+    if r==2:
+        ws_gp.cell(r,3).value=""
+    else:
+        ws_gp.cell(r,3).value=f"=IF(OR(B{r}='',B{r-1}=''),'',LN(B{r}/B{r-1})*100)"
+
+    # 3-month volatility (trailing 3 monthly returns)
+    if r<5:
+        ws_gp.cell(r,4).value=""
+    else:
+        a=r-2
+        ws_gp.cell(r,4).value=f"=IF(COUNT(C{a}:C{r})<3,'',STDEV.S(C{a}:C{r}))"
+
+    # 12-month volatility (trailing 12 monthly returns)
+    if r<14:
+        ws_gp.cell(r,5).value=""
+    else:
+        a=r-11
+        ws_gp.cell(r,5).value=f"=IF(COUNT(C{a}:C{r})<12,'',STDEV.S(C{a}:C{r}))"
+
+# STEP 1 (Answer): fill C3:C6
+ws_ans['C3'].value='=NORM.S.INV(0.95)'
+ws_ans['C4'].value="=LOOKUP(2,1/('Gold price'!D:D<>""), 'Gold price'!D:D)"
+ws_ans['C5'].value='=C4*SQRT(12)'
+ws_ans['C6'].value="=LOOKUP(2,1/('Gold price'!E:E<>""), 'Gold price'!E:E)"
+
+# STEP 2: countries from Value row 18 headers row1
+ws_val=wb['Value']
+ws_vol=wb['Volume']
+
+value_countries=[]
+for c in range(3, ws_val.max_column+1):
+    hdr=ws_val.cell(1,c).value
+    v=ws_val.cell(18,c).value
+    if hdr and v is not None:
+        country=str(hdr).split(':',1)[0].strip()
+        value_countries.append((country, f"=Value!{get_column_letter(c)}18"))
+
+# additional from Volume row18 not in Value
+value_country_set={c for c,_ in value_countries}
+extra=[]
+for c in range(3, ws_vol.max_column+1):
+    hdr=ws_vol.cell(1,c).value
+    v=ws_vol.cell(18,c).value
+    if hdr and v is not None:
+        country=str(hdr).split(':',1)[0].strip()
+        if country not in value_country_set:
+            # value = volume * avg price Jan-Sep (Gold price B6:B14)
+            col=get_column_letter(c)
+            extra.append((country, f"=Volume!{col}18*AVERAGE('Gold price'!$B$6:$B$14)"))
+
+step2=value_countries+extra
+
+# write to Answer step2 area, row11 country names, row12 values, row13 exposure
+start_col=3  # C
+for i,(country,val_formula) in enumerate(step2):
+    col=get_column_letter(start_col+i)
+    ws_ans[f'{col}11'].value=country
+    ws_ans[f'{col}12'].value=val_formula
+    ws_ans[f'{col}13'].value=f"={col}12*$C$3*$C$5/100"
+
+# clear any remaining cells to the right up to K
+for c in range(start_col+len(step2), 12):
+    col=get_column_letter(c)
+    for r in (11,12,13):
+        ws_ans[f'{col}{r}'].value=""
+
+# STEP 3: include only countries with Total Reserves 2023 data available
+ws_tr=wb['Total Reserves']
+tr_headers=[(c,ws_tr.cell(1,c).value) for c in range(3, ws_tr.max_column+1)]
+tr_country_set=set()
+for c,h in tr_headers:
+    if h:
+        tr_country_set.add(str(h).split(':',1)[0].strip())
+
+step3=[(cty, valf) for cty,valf in step2 if cty in tr_country_set]
+
+for i,(country,val_formula) in enumerate(step3):
+    col=get_column_letter(start_col+i)
+    ws_ans[f'{col}20'].value=f"={col}11"  # replicate country from step2
+    ws_ans[f'{col}21'].value=f"={col}12"  # replicate value
+    ws_ans[f'{col}22'].value=f"={col}13"  # replicate exposure
+    # total reserves lookup (INDEX+MATCH wildcard)
+    ws_ans[f'{col}23'].value=(
+        f"=IFERROR(INDEX('Total Reserves'!$C$18:$Z$18,1,"
+        f"MATCH(\"*\"&{col}20&\"*\",'Total Reserves'!$C$1:$Z$1,0)),\"\")"
+    )
+    ws_ans[f'{col}24'].value=f"=IF({col}23=\"\",\"\",{col}22/{col}23*100)"
+
+# clear remaining columns in step3 area
+for c in range(start_col+len(step3), 12):
+    col=get_column_letter(c)
+    for r in range(20,25):
+        ws_ans[f'{col}{r}'].value=""
+
+wb.save(out)
+print('wrote', out)

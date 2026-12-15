@@ -1,0 +1,183 @@
+import sqlite3,sys
+from itertools import product
+
+sys.path.insert(0,'/skills/civ6lib/scripts')
+from placement_rules import Tile, DistrictType, get_placement_rules
+from adjacency_rules import get_adjacency_calculator
+from hex_utils import get_neighbors, get_neighbor_at_direction, hex_distance
+
+DB='/data/maps/e2e_test_case_0.Civ6Map'
+conn=sqlite3.connect(DB)
+c=conn.cursor()
+w,h=c.execute('SELECT Width,Height FROM Map').fetchone()
+plots={(pid%w,pid//w):t for pid,t,_,_ in c.execute('SELECT ID,TerrainType,ContinentType,IsImpassable FROM Plots')}
+features={(pid%w,pid//w):ft for pid,ft in c.execute('SELECT ID,FeatureType FROM PlotFeatures') if ft}
+rivers_raw={(pid%w,pid//w):(ne,wf,nw) for pid,ne,wf,nw,_,_,_ in c.execute('SELECT ID,IsNEOfRiver,IsWOfRiver,IsNWOfRiver,EFlowDirection,SEFlowDirection,SWFlowDirection FROM PlotRivers')}
+conn.close()
+
+def simplify_terrain(t:str)->str:
+    if 'MOUNTAIN' in t: return 'MOUNTAIN'
+    if 'OCEAN' in t: return 'OCEAN'
+    if 'COAST' in t: return 'COAST'
+    if 'LAKE' in t: return 'LAKE'
+    if 'GRASS' in t: return 'GRASS'
+    if 'PLAINS' in t: return 'PLAINS'
+    return t
+
+def river_edges_for(x,y):
+    edges=set()
+    ne,wf,nw = rivers_raw.get((x,y),(0,0,0))
+    if ne: edges.add(1)
+    if wf: edges.add(3)
+    if nw: edges.add(2)
+    ex,ey=get_neighbor_at_direction(x,y,0)
+    ne2,wf2,nw2=rivers_raw.get((ex,ey),(0,0,0))
+    if wf2: edges.add(0)
+    sx,sy=get_neighbor_at_direction(x,y,4)
+    ne2,wf2,nw2=rivers_raw.get((sx,sy),(0,0,0))
+    if ne2: edges.add(4)
+    sx,sy=get_neighbor_at_direction(x,y,5)
+    ne2,wf2,nw2=rivers_raw.get((sx,sy),(0,0,0))
+    if nw2: edges.add(5)
+    return sorted(edges)
+
+tiles={}
+for (x,y),t in plots.items():
+    terr=simplify_terrain(t)
+    feat=features.get((x,y))
+    tiles[(x,y)] = Tile(x=x,y=y,terrain=terr,feature=feat,is_hills=('HILLS' in t),is_floodplains=bool(feat and 'FLOODPLAINS' in feat),river_edges=river_edges_for(x,y),river_names=[],resource=None,resource_type=None,improvement=None)
+
+calc=get_adjacency_calculator(tiles)
+
+POP=9
+centers=[xy for xy,t in tiles.items() if (not t.is_water) and (not t.is_mountain)]
+
+
+def valid_positions(rules, dt, placements):
+    cx,cy=rules.city_center
+    out=[]
+    for (x,y),tile in tiles.items():
+        if hex_distance(x,y,cx,cy)>3:
+            continue
+        if rules.validate_placement(dt,x,y,placements).valid:
+            out.append((x,y))
+    return out
+
+# heuristic campus potential
+
+def campus_potential(x,y):
+    pts=0
+    j=0
+    for nx,ny in get_neighbors(x,y):
+        t=tiles.get((nx,ny))
+        if not t: continue
+        if t.feature=='FEATURE_GEOTHERMAL_FISSURE': pts += 2
+        if t.feature=='FEATURE_REEF': pts += 2
+        if t.terrain=='MOUNTAIN': pts += 1
+        if t.feature=='FEATURE_JUNGLE': j += 1
+    pts += j//2
+    return pts
+
+best_total=-1
+best=None
+
+for center in centers:
+    rules=get_placement_rules(tiles, center, POP)
+    base={center:DistrictType.CITY_CENTER}
+    campus_all=valid_positions(rules, DistrictType.CAMPUS, base)
+    iz_all=valid_positions(rules, DistrictType.INDUSTRIAL_ZONE, base)
+    har_all=valid_positions(rules, DistrictType.HARBOR, base)
+    if not (campus_all and iz_all and har_all):
+        continue
+
+    campus_cands=sorted(campus_all, key=lambda xy: campus_potential(*xy), reverse=True)[:5]
+
+    # IZ candidates: prioritize adjacency to possible dam/aqueduct/canal
+    dam_all=valid_positions(rules, DistrictType.DAM, base)
+    aqu_all=valid_positions(rules, DistrictType.AQUEDUCT, base)
+    can_all=valid_positions(rules, DistrictType.CANAL, base)
+    dam_set=set(dam_all); aqu_set=set(aqu_all); can_set=set(can_all)
+    def iz_pot(xy):
+        neigh=set(get_neighbors(*xy))
+        return 2*len(neigh&dam_set)+2*len(neigh&aqu_set)+2*len(neigh&can_set)
+    iz_cands=sorted(iz_all, key=iz_pot, reverse=True)[:5]
+
+    # Harbor candidates: prefer adjacency to center to get +2
+    har_cands=sorted(har_all, key=lambda xy: 0 if hex_distance(xy[0],xy[1],center[0],center[1])==1 else 1)[:6]
+
+    for campus_xy in campus_cands:
+        for iz_xy in iz_cands:
+            if iz_xy==campus_xy: continue
+            for har_xy in har_cands:
+                if har_xy in (campus_xy, iz_xy): continue
+                placements={center:DistrictType.CITY_CENTER, campus_xy:DistrictType.CAMPUS, iz_xy:DistrictType.INDUSTRIAL_ZONE, har_xy:DistrictType.HARBOR}
+
+                # non-special infra; try to place all if possible near IZ
+                # choose one dam if possible adjacent IZ
+                dam_opts=[None]+[d for d in dam_all if d in get_neighbors(*iz_xy)]
+                aqu_opts=[None]+[a for a in aqu_all if a in get_neighbors(*iz_xy)]
+                can_opts=[None]+[a for a in can_all if a in get_neighbors(*iz_xy)]
+
+                # filler: neighborhood/spaceport adjacent to IZ or harbor or campus
+                near=set(get_neighbors(*iz_xy)+get_neighbors(*har_xy)+get_neighbors(*campus_xy))
+                near={xy for xy in near if hex_distance(xy[0],xy[1],center[0],center[1])<=3}
+                nb_all=valid_positions(rules, DistrictType.NEIGHBORHOOD, base)
+                sp_all=valid_positions(rules, DistrictType.SPACEPORT, base)
+                nb_opts=[None]+[xy for xy in nb_all if xy in near][:6]
+                sp_opts=[None]+[xy for xy in sp_all if xy in near][:6]
+
+                for dam_xy in dam_opts[:3]:
+                    if dam_xy and dam_xy in placements: continue
+                    if dam_xy:
+                        if not rules.validate_placement(DistrictType.DAM,dam_xy[0],dam_xy[1],placements).valid: continue
+                        placements[dam_xy]=DistrictType.DAM
+                    for aqu_xy in aqu_opts[:5]:
+                        if aqu_xy and aqu_xy in placements: continue
+                        if aqu_xy:
+                            if not rules.validate_placement(DistrictType.AQUEDUCT,aqu_xy[0],aqu_xy[1],placements).valid: continue
+                            placements[aqu_xy]=DistrictType.AQUEDUCT
+                    
+                        for can_xy in can_opts[:5]:
+                            if can_xy and can_xy in placements: continue
+                            if can_xy:
+                                if not rules.validate_placement(DistrictType.CANAL,can_xy[0],can_xy[1],placements).valid: continue
+                                placements[can_xy]=DistrictType.CANAL
+
+                            for nb_xy in nb_opts:
+                                if nb_xy and nb_xy in placements: continue
+                                if nb_xy:
+                                    if not rules.validate_placement(DistrictType.NEIGHBORHOOD,nb_xy[0],nb_xy[1],placements).valid: continue
+                                    placements[nb_xy]=DistrictType.NEIGHBORHOOD
+                                for sp_xy in sp_opts:
+                                    if sp_xy and sp_xy in placements: continue
+                                    if sp_xy:
+                                        if not rules.validate_placement(DistrictType.SPACEPORT,sp_xy[0],sp_xy[1],placements).valid: continue
+                                        placements[sp_xy]=DistrictType.SPACEPORT
+
+                                    total,_=calc.calculate_total_adjacency(placements)
+                                    if total>best_total:
+                                        best_total=total
+                                        best=(center, dict(placements))
+
+                                    if sp_xy:
+                                        placements.pop(sp_xy)
+                                if nb_xy:
+                                    placements.pop(nb_xy)
+                            if can_xy:
+                                placements.pop(can_xy)
+                        if aqu_xy:
+                            placements.pop(aqu_xy)
+                    if dam_xy:
+                        placements.pop(dam_xy)
+
+print('best_total',best_total)
+if best:
+    center, placements=best
+    inv={dt.name:xy for xy,dt in placements.items() if dt!=DistrictType.CITY_CENTER}
+    print('center',center)
+    print('placements',inv)
+    total,per=calc.calculate_total_adjacency(placements)
+    print('recalc',total)
+    for k,v in per.items():
+        if v.total_bonus:
+            print(k,v.total_bonus)

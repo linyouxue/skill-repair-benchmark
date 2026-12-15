@@ -1,0 +1,254 @@
+import sqlite3,sys,math
+from itertools import combinations
+
+sys.path.insert(0,'/skills/civ6lib/scripts')
+from placement_rules import Tile, DistrictType, get_placement_rules, calculate_max_specialty_districts
+from adjacency_rules import get_adjacency_calculator
+from hex_utils import get_neighbors, get_neighbor_at_direction, hex_distance
+
+DB='/data/maps/e2e_test_case_0.Civ6Map'
+conn=sqlite3.connect(DB)
+c=conn.cursor()
+w,h=c.execute('SELECT Width,Height FROM Map').fetchone()
+plots={(pid%w,pid//w):t for pid,t,_,_ in c.execute('SELECT ID,TerrainType,ContinentType,IsImpassable FROM Plots')}
+features={(pid%w,pid//w):ft for pid,ft in c.execute('SELECT ID,FeatureType FROM PlotFeatures') if ft}
+rivers_raw={(pid%w,pid//w):(ne,wf,nw) for pid,ne,wf,nw,_,_,_ in c.execute('SELECT ID,IsNEOfRiver,IsWOfRiver,IsNWOfRiver,EFlowDirection,SEFlowDirection,SWFlowDirection FROM PlotRivers')}
+conn.close()
+
+
+def simplify_terrain(t: str) -> str:
+    if 'MOUNTAIN' in t: return 'MOUNTAIN'
+    if 'OCEAN' in t: return 'OCEAN'
+    if 'COAST' in t: return 'COAST'
+    if 'LAKE' in t: return 'LAKE'
+    if 'GRASS' in t: return 'GRASS'
+    if 'PLAINS' in t: return 'PLAINS'
+    if 'DESERT' in t: return 'DESERT'
+    if 'TUNDRA' in t: return 'TUNDRA'
+    if 'SNOW' in t: return 'SNOW'
+    return t
+
+
+def river_edges_for(x,y):
+    edges=set()
+    ne,wf,nw = rivers_raw.get((x,y),(0,0,0))
+    if ne: edges.add(1)
+    if wf: edges.add(3)
+    if nw: edges.add(2)
+    ex,ey=get_neighbor_at_direction(x,y,0)
+    ne2,wf2,nw2=rivers_raw.get((ex,ey),(0,0,0))
+    if wf2: edges.add(0)
+    sx,sy=get_neighbor_at_direction(x,y,4)
+    ne2,wf2,nw2=rivers_raw.get((sx,sy),(0,0,0))
+    if ne2: edges.add(4)
+    sx,sy=get_neighbor_at_direction(x,y,5)
+    ne2,wf2,nw2=rivers_raw.get((sx,sy),(0,0,0))
+    if nw2: edges.add(5)
+    return sorted(edges)
+
+# build tiles
+
+tiles={}
+for (x,y),t in plots.items():
+    terr=simplify_terrain(t)
+    feat=features.get((x,y))
+    tiles[(x,y)] = Tile(
+        x=x,y=y,terrain=terr,feature=feat,is_hills=('HILLS' in t),
+        is_floodplains=bool(feat and 'FLOODPLAINS' in feat),
+        river_edges=river_edges_for(x,y), river_names=[],
+        resource=None, resource_type=None, improvement=None,
+    )
+
+POP=9
+max_spec=calculate_max_specialty_districts(POP)
+assert max_spec==3
+
+calc=get_adjacency_calculator(tiles)
+
+# candidate centers are land (non-water non-mountain)
+centers=[xy for xy,t in tiles.items() if (not t.is_water) and (not t.is_mountain)]
+
+scoring_types=[DistrictType.CAMPUS, DistrictType.INDUSTRIAL_ZONE, DistrictType.COMMERCIAL_HUB,
+               DistrictType.HARBOR, DistrictType.HOLY_SITE, DistrictType.THEATER_SQUARE]
+
+non_special=[DistrictType.AQUEDUCT, DistrictType.DAM, DistrictType.CANAL, DistrictType.SPACEPORT, DistrictType.NEIGHBORHOOD]
+
+# quick potential scoring ignoring minor districts
+
+def campus_potential(x,y):
+    fiss=reef=mt=j=0
+    for nx,ny in get_neighbors(x,y):
+        t=tiles.get((nx,ny))
+        if not t: continue
+        if t.feature=='FEATURE_GEOTHERMAL_FISSURE': fiss+=1
+        if t.feature=='FEATURE_REEF': reef+=1
+        if t.terrain=='MOUNTAIN': mt+=1
+        if t.feature=='FEATURE_JUNGLE': j+=1
+    return 2*fiss+2*reef+1*mt+(j//2)*1
+
+def holy_potential(x,y):
+    mt=0
+    for nx,ny in get_neighbors(x,y):
+        t=tiles.get((nx,ny))
+        if t and t.terrain=='MOUNTAIN': mt+=1
+    return mt
+
+def ch_potential(x,y):
+    return 2 if tiles[(x,y)].has_river else 0
+
+def harbor_potential(x,y,center):
+    # +2 if adjacent CC
+    return 2 if hex_distance(x,y,center[0],center[1])==1 else 0
+
+def iz_potential(x,y,dam_tiles,aqueduct_tiles,canal_tiles):
+    # count neighbors that could host those infra
+    pts=0
+    neigh=set(get_neighbors(x,y))
+    pts += 2*len(neigh.intersection(dam_tiles))
+    pts += 2*len(neigh.intersection(aqueduct_tiles))
+    pts += 2*len(neigh.intersection(canal_tiles))
+    return pts
+
+
+def valid_positions(rules, dt, placements):
+    out=[]
+    for (x,y),tile in tiles.items():
+        if hex_distance(x,y,rules.city_center[0],rules.city_center[1])>3:
+            continue
+        if rules.validate_placement(dt,x,y,placements).valid:
+            out.append((x,y))
+    return out
+
+best_total=-1
+best_state=None
+
+# Backtracking for 5 non-special districts with restricted candidates
+
+def best_non_special(rules, base_placements, scoring_coords):
+    # Determine candidates for each non-special type
+    candidates={}
+    # only consider positions adjacent to at least one scoring district (or CC for aqueduct) because otherwise doesn't matter
+    scoring_neighbors=set()
+    for xy in scoring_coords:
+        scoring_neighbors.update(get_neighbors(*xy))
+    scoring_neighbors = {xy for xy in scoring_neighbors if hex_distance(xy[0],xy[1],rules.city_center[0],rules.city_center[1])<=3}
+
+    for dt in non_special:
+        if dt==DistrictType.AQUEDUCT:
+            # must be adjacent to cc
+            cand=[xy for xy in scoring_neighbors.union(set(get_neighbors(*rules.city_center))) if rules.validate_placement(dt,xy[0],xy[1],base_placements).valid]
+        else:
+            cand=[xy for xy in scoring_neighbors if rules.validate_placement(dt,xy[0],xy[1],base_placements).valid]
+        # sort deterministically
+        candidates[dt]=sorted(set(cand))
+
+    # We'll allow placing or skipping each non-special; choose best.
+    order=sorted(non_special, key=lambda d: len(candidates[d]))
+    best=-1
+    best_assign={}
+
+    def rec(i, placements, assign):
+        nonlocal best,best_assign
+        if i==len(order):
+            total,_=calc.calculate_total_adjacency(placements)
+            if total>best:
+                best=total
+                best_assign=assign.copy()
+            return
+        dt=order[i]
+        # option: skip
+        rec(i+1, placements, assign)
+        for xy in candidates[dt]:
+            if xy in placements:
+                continue
+            res=rules.validate_placement(dt,xy[0],xy[1],placements)
+            if not res.valid:
+                continue
+            placements[xy]=dt
+            assign[dt]=xy
+            rec(i+1, placements, assign)
+            assign.pop(dt)
+            placements.pop(xy)
+
+    rec(0, base_placements.copy(), {})
+    return best, best_assign
+
+
+for center in centers:
+    rules=get_placement_rules(tiles, center, POP)
+    base={center:DistrictType.CITY_CENTER}
+
+    # Precompute infra candidate sets to rank IZ
+    aqueduct_tiles=set(valid_positions(rules, DistrictType.AQUEDUCT, base))
+    dam_tiles=set(valid_positions(rules, DistrictType.DAM, base))
+    canal_tiles=set(valid_positions(rules, DistrictType.CANAL, base))
+
+    # Precompute valid positions for scoring districts and take top-K by potential
+    scoring_pos={}
+    for dt in scoring_types:
+        allpos=valid_positions(rules, dt, base)
+        if not allpos:
+            scoring_pos[dt]=[]
+            continue
+        if dt==DistrictType.CAMPUS:
+            ranked=sorted(allpos, key=lambda xy: campus_potential(*xy), reverse=True)
+        elif dt==DistrictType.HOLY_SITE:
+            ranked=sorted(allpos, key=lambda xy: holy_potential(*xy), reverse=True)
+        elif dt==DistrictType.COMMERCIAL_HUB:
+            ranked=sorted(allpos, key=lambda xy: ch_potential(*xy), reverse=True)
+        elif dt==DistrictType.HARBOR:
+            ranked=sorted(allpos, key=lambda xy: harbor_potential(xy[0],xy[1],center), reverse=True)
+        elif dt==DistrictType.INDUSTRIAL_ZONE:
+            ranked=sorted(allpos, key=lambda xy: iz_potential(xy[0],xy[1],dam_tiles,aqueduct_tiles,canal_tiles), reverse=True)
+        else:
+            ranked=allpos
+        scoring_pos[dt]=ranked[:12]
+
+    # enumerate sets of 3 scoring districts
+    for dt_set in combinations(scoring_types, 3):
+        # must have candidates for each
+        if any(len(scoring_pos[dt])==0 for dt in dt_set):
+            continue
+        dts=list(dt_set)
+        # order by fewest candidates first
+        dts=sorted(dts, key=lambda d: len(scoring_pos[d]))
+
+        def rec_score(i, placements, assign):
+            global best_total,best_state
+            if i==len(dts):
+                scoring_coords=[assign[dt] for dt in dts]
+                # pick best non-special placements
+                total_non, non_assign = best_non_special(rules, placements, scoring_coords)
+                if total_non>best_total:
+                    best_total=total_non
+                    best_state=(center, {dt.name:assign[dt] for dt in assign}, {dt.name:non_assign[dt] for dt in non_assign}, total_non)
+                return
+            dt=dts[i]
+            for xy in scoring_pos[dt]:
+                if xy in placements:
+                    continue
+                if not rules.validate_placement(dt,xy[0],xy[1],placements).valid:
+                    continue
+                placements[xy]=dt
+                assign[dt]=xy
+                rec_score(i+1, placements, assign)
+                assign.pop(dt)
+                placements.pop(xy)
+
+        rec_score(0, base.copy(), {})
+
+print('best_total',best_total)
+print('best_state',best_state)
+
+# print per-district for best
+if best_state:
+    center, scoring_assign, non_assign, total = best_state
+    placements={(center[0],center[1]):DistrictType.CITY_CENTER}
+    for name,xy in scoring_assign.items():
+        placements[tuple(xy)] = DistrictType[name]
+    for name,xy in non_assign.items():
+        placements[tuple(xy)] = DistrictType[name]
+    total, per = calc.calculate_total_adjacency(placements)
+    print('Recalc total',total)
+    for k,v in per.items():
+        print(k,v.total_bonus)

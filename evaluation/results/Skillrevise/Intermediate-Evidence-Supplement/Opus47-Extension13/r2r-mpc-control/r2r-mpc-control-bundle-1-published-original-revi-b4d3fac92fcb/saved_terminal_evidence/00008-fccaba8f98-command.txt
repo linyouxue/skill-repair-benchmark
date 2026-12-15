@@ -1,0 +1,67 @@
+cd /root && python3 - <<'PY'
+import numpy as np
+from scipy.linalg import expm, solve_discrete_are
+from r2r_simulator import R2RSimulator
+from mpc_design import build_continuous_model, discretize_zoh
+
+sim = R2RSimulator("/root/system_config.json")
+p = sim.get_params()
+EA, Jm, Rm, fb, L, dt = p["EA"], p["J"], p["R"], p["fb"], p["L"], p["dt"]
+n = p["num_sections"]
+T_op = sim.x_ref[:n, 0].copy()
+v_op = sim.x_ref[n:, 0].copy()
+
+A_c, B_c = build_continuous_model(EA, Jm, Rm, fb, L, T_op, v_op)
+A_d, B_d = discretize_zoh(A_c, B_c, dt)
+
+T_ref_final = np.array(sim.T_ref_final)
+step_time = sim.step_time
+
+def run(q_T, q_v, r_u, seed=0):
+    np.random.seed(seed)
+    Q = np.diag([q_T]*n + [q_v]*n)
+    Rc = np.diag([r_u]*n)
+    P = solve_discrete_are(A_d, B_d, Q, Rc)
+    K = np.linalg.solve(Rc + B_d.T @ P @ B_d, B_d.T @ P @ A_d)
+    max_Kt = np.max(np.abs(K[:, :n]))
+    max_Kv = np.max(np.abs(K[:, n:]))
+    sim2 = R2RSimulator("/root/system_config.json")
+    x = sim2.reset()
+    duration = 6.0
+    steps = int(duration/dt)
+    T_log = np.zeros((steps, n))
+    t_log = np.zeros(steps)
+    for k in range(steps):
+        x_ref, u_ref = sim2.get_reference()
+        u = u_ref - K @ (x - x_ref)
+        T_log[k] = x[:n]
+        t_log[k] = sim2.get_time()
+        x = sim2.step(u)
+    band = 0.02 * T_ref_final
+    in_band = np.all(np.abs(T_log - T_ref_final) <= band, axis=1)
+    settling = None
+    post = np.where(t_log >= step_time)[0]
+    for idx in post:
+        if np.all(in_band[idx:]):
+            settling = t_log[idx] - step_time
+            break
+    if settling is None:
+        settling = duration - step_time
+    ss_mask = t_log >= (duration - 1.0)
+    sse = np.mean(np.abs(T_log[ss_mask] - T_ref_final))
+    return max_Kt, max_Kv, settling, sse, T_log.max(), T_log.min()
+
+for q_T, q_v, r_u in [
+    (200, 1.0, 10),
+    (200, 0.1, 10),
+    (200, 0.01, 10),
+    (500, 0.01, 10),
+    (1000, 0.01, 10),
+    (1000, 0.001, 1),
+    (2000, 0.001, 1),
+    (500, 0.01, 1),
+    (500, 0.1, 1),
+]:
+    r = run(q_T, q_v, r_u)
+    print(f"q_T={q_T:6} q_v={q_v:6} r={r_u:4}  |K_T|={r[0]:7.2f} |K_v|={r[1]:8.2f}  settle={r[2]:.3f}s  sse={r[3]:.3f}  max={r[4]:.2f} min={r[5]:.2f}")
+PY

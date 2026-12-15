@@ -1,0 +1,154 @@
+import pandas as pd
+import numpy as np
+from collections import defaultdict
+
+Q2_DIR='/root/2025-q2'
+Q3_DIR='/root/2025-q3'
+
+REN_ACC_Q3='0001037389-25-000064'
+BRK_ACC_Q2='0000950123-25-008343'
+BRK_ACC_Q3='0001193125-25-282901'
+
+# Equity-like TITLEOFCLASS heuristic (since helper scripts are not present)
+EQUITY_TITLES={
+    'COM','COM NEW','COMMON STOCK','ORD SHS','ORD','ORDINARY SHARES',
+    'SHS','SHS NEW','CL A','CL B','CL C','CL A NEW','CAP STK CL A',
+    'COM CL A','COM CL C','COM SHS','CLASS A COM','CL A COM','SHS CL A',
+    'SPONSORED ADR','SPONSORED ADR NEW','SPONSORED ADS','SPON ADS','SPON ADR',
+    'ADS','ADR','SPONSORED ADS NEW'
+}
+
+def fund_stats(info_path, accession):
+    total_value=0.0
+    total_rows=0
+    stock_rows=0
+    putcall_rows=0
+    unique_cusips=set()
+    for chunk in pd.read_csv(
+        info_path,
+        sep='\t',
+        usecols=['ACCESSION_NUMBER','VALUE','CUSIP','TITLEOFCLASS','PUTCALL'],
+        dtype={'ACCESSION_NUMBER':str,'CUSIP':str,'TITLEOFCLASS':str,'PUTCALL':str},
+        chunksize=500_000,
+    ):
+        sub=chunk[chunk['ACCESSION_NUMBER']==accession]
+        if sub.empty:
+            continue
+        total_rows += len(sub)
+        # VALUE may be parsed as object due to mixed; coerce
+        v=pd.to_numeric(sub['VALUE'], errors='coerce').fillna(0)
+        total_value += float(v.sum())
+        # unique cusips among all rows
+        unique_cusips.update([c for c in sub['CUSIP'].dropna().astype(str).tolist()])
+
+        pc=sub['PUTCALL']
+        putcall_rows += int(pc.notna().sum())
+
+        # Stock row heuristic: no PUTCALL and TITLEOFCLASS in equity-like titles
+        sub_noopt=sub[pc.isna()]
+        stock_rows += int(sub_noopt['TITLEOFCLASS'].fillna('').isin(EQUITY_TITLES).sum())
+    return {
+        'aum': total_value,
+        'total_rows': total_rows,
+        'stock_rows': stock_rows,
+        'putcall_rows': putcall_rows,
+        'unique_cusips_all': len(unique_cusips),
+    }
+
+def fund_value_by_cusip(info_path, accession):
+    agg=defaultdict(float)
+    for chunk in pd.read_csv(
+        info_path,
+        sep='\t',
+        usecols=['ACCESSION_NUMBER','CUSIP','VALUE','TITLEOFCLASS','PUTCALL'],
+        dtype={'ACCESSION_NUMBER':str,'CUSIP':str,'TITLEOFCLASS':str,'PUTCALL':str},
+        chunksize=500_000,
+    ):
+        sub=chunk[chunk['ACCESSION_NUMBER']==accession]
+        if sub.empty:
+            continue
+        # apply same stock heuristic
+        sub=sub[sub['PUTCALL'].isna()]
+        sub=sub[sub['TITLEOFCLASS'].fillna('').isin(EQUITY_TITLES)]
+        if sub.empty:
+            continue
+        sub['VALUE']=pd.to_numeric(sub['VALUE'], errors='coerce').fillna(0)
+        for cusip,val in zip(sub['CUSIP'].fillna('').astype(str), sub['VALUE']):
+            if cusip:
+                agg[cusip]+=float(val)
+    return agg
+
+# Q1/Q2: Renaissance stats in Q3
+ren_stats = fund_stats(f'{Q3_DIR}/INFOTABLE.tsv', REN_ACC_Q3)
+
+# Q3: Berkshire top buys (value increase) from Q2 to Q3
+brk_q2 = fund_value_by_cusip(f'{Q2_DIR}/INFOTABLE.tsv', BRK_ACC_Q2)
+brk_q3 = fund_value_by_cusip(f'{Q3_DIR}/INFOTABLE.tsv', BRK_ACC_Q3)
+all_cusips = sorted(set(brk_q2) | set(brk_q3))
+changes=[]
+for c in all_cusips:
+    ch = brk_q3.get(c,0.0) - brk_q2.get(c,0.0)
+    if ch>0:
+        changes.append((c,ch))
+changes.sort(key=lambda x: x[1], reverse=True)
+top5 = [c for c,_ in changes[:5]]
+
+# Q4: Palantir CUSIP, then top-3 managers by VALUE in Q3
+# First find candidate cusips by issuer name match
+pal_cusips=set()
+for chunk in pd.read_csv(
+    f'{Q3_DIR}/INFOTABLE.tsv',
+    sep='\t',
+    usecols=['NAMEOFISSUER','CUSIP','PUTCALL','TITLEOFCLASS'],
+    dtype=str,
+    chunksize=500_000,
+):
+    sub=chunk[chunk['NAMEOFISSUER'].fillna('').str.contains('palantir', case=False, na=False)]
+    if sub.empty:
+        continue
+    # keep non-option common/equity-like
+    sub=sub[sub['PUTCALL'].isna()]
+    for c in sub['CUSIP'].dropna().astype(str):
+        pal_cusips.add(c.upper())
+
+if len(pal_cusips)!=1:
+    # If multiple, prefer known PLTR common equity cusip if present
+    if '69608A108' in pal_cusips:
+        pal_cusip='69608A108'
+    else:
+        pal_cusip=sorted(pal_cusips)[0] if pal_cusips else None
+else:
+    pal_cusip=next(iter(pal_cusips))
+
+# Aggregate value by accession for palantir
+val_by_acc=defaultdict(float)
+for chunk in pd.read_csv(
+    f'{Q3_DIR}/INFOTABLE.tsv',
+    sep='\t',
+    usecols=['ACCESSION_NUMBER','CUSIP','VALUE','PUTCALL'],
+    dtype={'ACCESSION_NUMBER':str,'CUSIP':str,'PUTCALL':str},
+    chunksize=500_000,
+):
+    sub=chunk[(chunk['CUSIP'].fillna('').str.upper()==pal_cusip) & (chunk['PUTCALL'].isna())]
+    if sub.empty:
+        continue
+    sub['VALUE']=pd.to_numeric(sub['VALUE'], errors='coerce').fillna(0)
+    for acc,val in zip(sub['ACCESSION_NUMBER'].astype(str), sub['VALUE']):
+        val_by_acc[acc]+=float(val)
+
+# Map accession -> manager name
+cp=pd.read_csv(f'{Q3_DIR}/COVERPAGE.tsv', sep='\t', dtype=str, usecols=['ACCESSION_NUMBER','FILINGMANAGER_NAME'])
+acc_to_name=dict(zip(cp['ACCESSION_NUMBER'], cp['FILINGMANAGER_NAME']))
+
+ranked=sorted(val_by_acc.items(), key=lambda x: x[1], reverse=True)
+top3_names=[]
+for acc,_ in ranked[:3]:
+    nm=acc_to_name.get(acc)
+    if nm is None:
+        nm=acc
+    top3_names.append(nm)
+
+print('Renaissance stats:', ren_stats)
+print('Berkshire top5 increases:', top5)
+print('Palantir cusip:', pal_cusip)
+print('Palantir top3 names:', top3_names)

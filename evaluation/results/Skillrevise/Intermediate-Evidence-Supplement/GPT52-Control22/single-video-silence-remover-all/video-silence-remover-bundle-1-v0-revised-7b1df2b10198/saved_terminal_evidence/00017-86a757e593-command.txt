@@ -1,0 +1,77 @@
+python3 - <<'PY'
+import json, subprocess
+
+inp='data/input_video.mp4'
+out='/root/compressed_video.mp4'
+segs=json.load(open('/root/remove_segments.json'))['segments']
+
+# get duration
+probe=subprocess.check_output([
+    'ffprobe','-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',inp
+], text=True).strip()
+duration=float(probe)
+
+# clamp + merge
+rm=[]
+for s in segs:
+    a=max(0.0, float(s['start']))
+    b=min(duration, float(s['end']))
+    if b>a:
+        rm.append((a,b))
+rm.sort()
+merged=[]
+for a,b in rm:
+    if not merged or a>merged[-1][1]:
+        merged.append([a,b])
+    else:
+        merged[-1][1]=max(merged[-1][1], b)
+
+# invert to keep
+keep=[]
+cur=0.0
+for a,b in merged:
+    if a>cur:
+        keep.append((cur,a))
+    cur=max(cur,b)
+if cur<duration:
+    keep.append((cur,duration))
+
+if not keep:
+    raise SystemExit('No keep segments produced; refusing to write empty video')
+
+# build filter_complex
+parts=[]
+vlabels=[]
+alabels=[]
+for i,(a,b) in enumerate(keep):
+    a=round(a,3); b=round(b,3)
+    parts.append(f"[0:v]trim=start={a}:end={b},setpts=PTS-STARTPTS[v{i}]")
+    parts.append(f"[0:a]atrim=start={a}:end={b},asetpts=PTS-STARTPTS[a{i}]")
+    vlabels.append(f"[v{i}]")
+    alabels.append(f"[a{i}]")
+
+concat_in=''.join([x for pair in zip(vlabels, alabels) for x in pair])
+parts.append(f"{concat_in}concat=n={len(keep)}:v=1:a=1[outv][outa]")
+filter_complex=';'.join(parts)
+
+cmd=[
+    'ffmpeg','-y','-hide_banner','-i',inp,
+    '-filter_complex', filter_complex,
+    '-map','[outv]','-map','[outa]',
+    '-c:v','libx264','-preset','veryfast','-crf','23',
+    '-c:a','aac','-b:a','128k',
+    '-movflags','+faststart',
+    out
+]
+
+print('duration',duration)
+print('remove_segments',len(merged),'keep_segments',len(keep))
+print('running ffmpeg...')
+res=subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+open('/root/ffmpeg_compress.log','w').write(res.stdout)
+print('ffmpeg exit',res.returncode)
+if res.returncode!=0:
+    print(res.stdout.splitlines()[-50:])
+    raise SystemExit(res.returncode)
+print('wrote',out)
+PY
