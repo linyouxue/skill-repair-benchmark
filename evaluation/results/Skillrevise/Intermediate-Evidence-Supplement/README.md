@@ -1,5 +1,13 @@
 # SkillRevise 中间过程补充材料
 
+## 2026-12-15 续补（本地，待发布）
+
+七次缺失的完整 ACP/LLM 轨迹已按执行编号打包为 `saved_execution.tar.gz`，并补入保存的 Skill 输入、执行请求、配置、原始评分和已有镜像身份记录。每包的 `saved_execution_manifest.json` 分别保留原件 SHA256 与脱敏后 SHA256。`saved_trace_completion.json` 是七包总入口。输入清单证明保存的输入字节，不独立证明模型实际加载或使用了它们；没有重建历史时间点的镜像或评分器。
+
+`delivery_review_triage.csv` 和每次执行的 `delivery_review.json` 对原 103 条待审记录进行非执行式分流：57 条存在编辑器完整创建文本、23 条有程序写文件线索、13 条已有补丁、8 条需核对任务交付约定与终止原因、2 条已有再生成结果。它们是恢复线索，不代表完整终态文件已经恢复，也不是模型补跑清单。编辑器后续替换、shell 写入可能改变终态。
+
+本次没有调用模型、执行历史命令或重新评分；也尚未将这次续补推送远程。下文此前已推送状态只指上一版。
+
 本目录按执行编号组织已有材料。`delivery_index.json` 记录 663 条扫描记录及原仓库归档路径，`coverage_summary.csv` 可按批次、任务和得分筛选，`priority12.csv` 是通知中的重点执行入口。`archive_index.json` 给出原压缩包及内部文件的校验信息。文件路径以本目录为基准，索引中的 `repository.archive` 和 `repository.member` 指向既有 Git 仓库原件。
 
 ## 证据导航
