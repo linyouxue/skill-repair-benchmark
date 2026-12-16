@@ -14,14 +14,16 @@
 |---|---:|---|---:|---:|---:|---:|
 | case_01 | 1 | [vh14-c01-r03](evidence/train/case_01/run_01/run.json) | 4 | 2 | 3 | 4/9（44.44%） |
 | case_01 | 2 | [vhr3d15-g00-c01-r02-retry2](evidence/train/case_01/run_02/run.json) | 6 | 0 | 8 | 6/14（42.86%） |
-| case_01 | 3 | [vhr3d15-g00-c01-r03-retry2](evidence/train/case_01/run_03/run.json) | 0 | 6 | 0 | 0/6（0.00%） |
+| case_01 | 3 | [vh16-g00-c01-r03-a001](evidence/train/case_01/run_03/run.json) | 5 | 1 | 8 | 5/14（35.71%） |
 | case_02 | 1 | [vh14-c02-r03](evidence/train/case_02/run_01/run.json) | 2 | 2 | 0 | 2/4（50.00%） |
 | case_02 | 2 | [vhr3d15-g00-c02-r02-retry2](evidence/train/case_02/run_02/run.json) | 3 | 1 | 0 | 3/4（75.00%） |
-| case_02 | 3 | [vhr3d15-g00-c02-r03-retry1](evidence/train/case_02/run_03/run.json)（停滞） | 3 | 1 | 0 | 3/4（75.00%） |
+| case_02 | 3 | [vh16-g00-c02-r03-a001](evidence/train/case_02/run_03/run.json) | 3 | 1 | 0 | 3/4（75.00%） |
 | case_03 | 1 | [vh14-c03-r03](evidence/train/case_03/run_01/run.json) | 7 | 4 | 2 | 7/13（53.85%） |
 | case_03 | 2 | [vhr3d15-g00-c03-r02-retry1](evidence/train/case_03/run_02/run.json) | 7 | 4 | 11 | 7/22（31.82%） |
 | case_03 | 3 | [vhr3d15-g00-c03-r03-retry2](evidence/train/case_03/run_03/run.json) | 7 | 4 | 3 | 7/14（50.00%） |
 
-第 1 次复用第 3 轮的三条选版轨迹，其余两次独立复测。三次合计分别为 13/26、16/40、10/24，平均 **43.89%**。第 3 次 case_01 缺交，case_02 执行停滞，按实际评分记录。核验口径与[泛化组](../../evaluation/results/methods/skillhone-gpt5.2/README.md)一致。
+第 1 次复用第 3 轮的三条选版轨迹，其余两次独立复测。三次合计分别为 13/26、16/40、15/32，均值 **45.62%**。仅统计两次独立复测时，均值为 **43.44%**。
+
+9 条训练轨迹均已归档。按表中运行编号进入对应目录，`trajectory/` 存放 ACP、ATIF、LLM 请求响应和执行器训练行。交付与复评说明见[修复依据](repair.md)。
 
 [各组对照](../../evaluation/results/README.md) · [逐次索引](../../evaluation/results/methods/skillhone-gpt5.2/runs.csv)
