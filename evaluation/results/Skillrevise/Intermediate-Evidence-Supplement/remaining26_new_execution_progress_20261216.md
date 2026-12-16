@@ -2,9 +2,9 @@
 
 |状态|条数|
 |---|---:|
-|new_deliverables_ready|4|
+|new_deliverables_ready|5|
 |attempted_not_yet_complete|7|
-|not_started|15|
+|not_started|14|
 
 逐条状态、原编号、新尝试、源码、程序输出和独立检查见 remaining26_new_execution_progress_20261216.json。
 新程序复现不是旧容器原件；旧评分与选版未改。失败/无效记录独立隔离，不当作健康模型结果。
@@ -30,7 +30,7 @@
 - `energy-ac-optimal-power-flow-bundle-1-published-original-revi-b8fd795cb854`：attempted_not_yet_complete；program_failed_with_captured_evidence
 - `energy-ac-optimal-power-flow-bundle-2-published-original-revi-4b9373ffea9d`：attempted_not_yet_complete；program_failed_with_captured_evidence
 - `pptx-reference-formatting-bundle-1-published-original-revi-012f2df62df2`：attempted_not_yet_complete；program_failed_with_captured_evidence
-- `bike-rebalance-bundle-1-published-original-revi-81e8e7db3fe6`：not_started；尚未启动
+- `bike-rebalance-bundle-1-published-original-revi-81e8e7db3fe6`：new_deliverables_ready；program_completed_with_captured_outputs
 - `fix-druid-loophole-cve-bundle-1-published-original-revi-15a45932e415`：not_started；尚未启动
 - `quantum-numerical-simulation-bundle-1-published-original-revi-b331b3c999c6`：not_started；尚未启动
 - `simpo-code-reproduction-bundle-1-published-original-revi-e2ce77a2164b`：not_started；尚未启动

@@ -73,7 +73,7 @@ readme=(E/'README.md').read_text();marker='<!-- NEW-REEXEC-PROGRESS -->'
 if marker not in readme:
  header=marker+'\n## 新增执行：剩余26条正在补跑（未全部完成）\n\n最新进度与新产物以 [新增执行清单](remaining26_new_execution_progress_20261216.md) 为准。下方“没有启动新实验”描述的是上一批纯提取的历史快照，本轮已按用户要求启动独立程序补跑。所有旧评分不变；失败尝试隔离保存，不冒充健康模型结果。\n\n'
  put(E/'README.md',readme.replace('# SkillRevise 中间过程补充材料\n','# SkillRevise 中间过程补充材料\n\n'+header,1).encode())
-for name in ['execute_remaining26_saved_programs.py','plan_remaining26_reexecutions.py','prepare_remaining26_materialized_runtime.py','publish_remaining26_reexecution_progress.py','continue_remaining26_batch.py','install_remaining26_bounded_dependencies.py','publish_remaining26_checkpoint.ps1']:
+for name in ['execute_remaining26_saved_programs.py','plan_remaining26_reexecutions.py','prepare_remaining26_materialized_runtime.py','publish_remaining26_reexecution_progress.py','continue_remaining26_batch.py','install_remaining26_bounded_dependencies.py','publish_remaining26_checkpoint.ps1','recheck_remaining26_saved_outputs.py']:
  put(E/'offline_recovery/tools'/name,(D/'scripts'/name).read_bytes())
 for name in ['additional_routes.json','additional_adapted_routes.json','additional_materialized_routes.json','materialized_runtime_routes.json','offline_dependencies.json']:
  if (O/name).exists():put(E/'New-Reexecutions-20261216'/name,(O/name).read_bytes())

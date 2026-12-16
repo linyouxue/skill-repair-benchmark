@@ -200,3 +200,6 @@ for plan in plans:
   all_records=[read(p) for p in O.glob('programs*/*/receipt.json')];save(O/'program_index.json',all_records)
   print('END',rec['state'],rec.get('error',''),flush=True)
 print('QUEUE ENDED: see program_index.json, not a completion claim',flush=True)
+if attempt=='r3':
+ with (O/'paratransit_verifier_only.log').open('ab',buffering=0) as log:
+  subprocess.run([sys.executable,'-B',str(D/'scripts/recheck_remaining26_saved_outputs.py')],stdout=log,stderr=subprocess.STDOUT,timeout=1800)
