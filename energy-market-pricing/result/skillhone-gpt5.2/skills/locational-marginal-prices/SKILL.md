@@ -18,17 +18,6 @@ Before reading any “dual values”, pin down:
 
 Once that is clear, dual extraction becomes mechanical.
 
-## Price-period indexing (common trap)
-
-Many task inputs include `horizon.price_period` as a **1-based** period number. Convert it to a 0-based index before indexing Python lists/arrays:
-
-```python
-t_star = int(data["horizon"]["price_period"]) - 1
-h_t = float(hours[t_star])
-```
-
-If the task text specifies a period directly (e.g., “second period”), still prefer the explicit field when it exists.
-
 ## LMP Extraction from CVXPY (when available)
 
 CVXPY can expose equality duals via `.dual_value`.
@@ -100,17 +89,6 @@ LMP_i,t  =  ( - Σ_state  dual_balance[state, t, i] ) / hours[t]
 
 (Adjust the sign based on how you wrote the constraint; see SciPy notes below.)
 
-### Common pitfall: taking only the intact-state dual
-
-If you only read the intact state’s balance dual, you are pricing a *different* product: “+1 MW load in the intact grid only”.
-That can coincidentally match the requested LMP when **no contingency constraints are binding**, and be wrong when
-N‑1 constraints are actually setting dispatch.
-
-Practical guardrail:
-
-- If your model has `n_state` balance rows per bus, your extraction code should visibly sum over `n_state` rows.
-- Spot‑check one bus by finite difference where you perturb the load **in every state** (see below).
-
 Why this matters:
 - In large LPs/MILPs, dual solutions can be **non-unique**. If you read only one state’s dual (e.g. intact),
   you can accidentally get the right answer in uncongested cases and the wrong answer when contingencies bind.
@@ -139,9 +117,7 @@ Assuming you built the LP rows yourself, keep a map `row_of_balance[(state, t, b
 
 HiGHS returns the derivative of the optimal objective with respect to the row bounds:
 
-- For an equality row `lower == upper == b`, `solution.row_dual[row]` equals `d(obj)/d(b)`.
-
-Note: the highspy Python API does **not** expose a `constrDual(...)` method; use the row duals from the solution object.
+- For an equality row `lower == upper == b`, `constrDual(row)` equals `d(obj)/d(b)`.
 
 So if your balance is assembled as:
 
@@ -153,13 +129,13 @@ b contains (-Pd_scaled_MW)
 then for a +1 MW increase in load (i.e. *decrease* in `b` by 1), the marginal cost is:
 
 ```text
-dcost/dMW = - row_dual[row]
+dcost/dMW = - constrDual(row)
 ```
 
 For a security-constrained model where the same load perturbation applies in every state:
 
 ```text
-LMP_$/MWh = ( - Σ_state row_dual[row_of_balance[(state, t*, i)]] ) / hours[t*]
+LMP_$/MWh = ( - Σ_state constrDual(row_of_balance[(state, t*, i)]) ) / hours[t*]
 ```
 
 Always validate sign/units with a small finite-difference perturbation on a few buses.
@@ -226,7 +202,7 @@ Use this as:
 The reserve MCP is the marginal settlement cost of tightening the reserve requirement by 1 MW in the priced period.
 
 - In CVXPY: it is the dual of `sum(Rg) >= R_req`.
-- In HiGHS: it is `-row_dual[row]` if you encoded the constraint as `-sum(Rg) <= -R_req`.
+- In HiGHS: it is `-constrDual(row)` if you encoded the constraint as `-sum(Rg) <= -R_req`.
 
 Always apply the **same unit conversion** rule as energy:
 
@@ -235,14 +211,6 @@ Always apply the **same unit conversion** rule as energy:
 ## Finding Binding Lines
 
 Lines at or near thermal limits (≥99% loading) cause congestion and LMP separation. See the `dc-power-flow` skill for line flow calculation details.
-
-### Branch rating column and emergency multipliers
-
-When tasks mention **intact** vs **outage** states, be explicit about which limits apply:
-
-- Intact state: use `RATE_A`.
-- Outage states: apply `emergency_limit_multiplier * RATE_A` to **surviving** lines.
-- Ignore `RATE_B`/`RATE_C` unless the task explicitly tells you otherwise.
 
 ```python
 BINDING_THRESHOLD = 99.0  # Percent loading

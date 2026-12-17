@@ -212,76 +212,7 @@ Typical objective terms for commitment unit `j`:
 
 `startup_cost_if_start_in_t` is computed from the task’s delay table (choose the largest threshold ≤ elapsed offline hours).
 
-## 7) Settlement/pricing stage: fast-start conversion + avoidable startup fuel
-
-Many tasks use a **two-stage** workflow:
-
-1. **Physical dispatch (MILP):** decide commitment, starts, station mode, and total startup fuel purchases.
-2. **Settlement/pricing (LP):** hold those discrete decisions fixed, modify offers for fast-start resources, and re-optimize to get LMPs and reserve MCP.
-
-Key rules that are easy to miss:
-
-### A) Avoidable startup fuel cost (marginal contribution)
-
-The shared startup pool bill is a piecewise function `C(Q)` of total lots `Q` purchased.
-For a resource that uses `q` lots (generator start lots or station mode lots), its **avoidable fuel cost** is:
-
-```text
-avoidable_cost = C(Q) - C(Q - q)
-```
-
-Do **not** allocate the full `C(Q)` proportionally.
-Compute this separately per eligible resource, holding other withdrawals fixed.
-
-### B) Fast-start generator offer conversion
-
-For each online generator with `fast_start: true`:
-
-- Lower its online minimum to **0** (only for settlement/pricing).
-- Replace its startup + no-load charges with an **adder** on its energy offer:
-
-```text
-adder_$/MWh = (startup_usd + sum_t no_load_usd_per_hour * hours[t] + avoidable_fuel_cost)
-             / (PMAX_nameplate_MW * total_online_hours)
-```
-
-Then the settlement energy offer becomes:
-
-```text
-offer_settle[i] = offer_energy_c1[i] + adder_$/MWh
-```
-
-Preserve startup/shutdown *energy caps* (`startup_max_mw`, `shutdown_max_mw`) and the PMAX coupling with reserve.
-
-### C) Station pricing offer conversion
-
-If the station is on in period 2 with mode `m`:
-
-```text
-adder_$/MWh = (mode.start_usd + avoidable_fuel_cost)
-             / (mode.max_mw * hours[period2])
-
-offer_station = mode.energy_usd_mwh + adder_$/MWh
-```
-
-Keep the mode min/max MW bounds in its active period.
-
-### D) What stays fixed between stages
-
-Hold fixed from physical → settlement:
-
-- Commitment on/off by period for the commitment subset
-- Which units started (to determine lots and startup/no-load charges)
-- Station mode choice and whether it is on
-- Total startup fuel purchase decision implied by starts/mode
-
-Everything continuous is re-optimized:
-
-- `Pg`, `Rg`, storage charge/discharge, angles/flows (for each state)
-
-(Use `locational-marginal-prices` to extract LMPs correctly for multi-state models.)
-
-## 8) Shared startup fuel pool (piecewise linear) and extra station
+## 7) Shared startup fuel pool (piecewise linear) and extra station
 
 If the task includes a shared startup fuel pool:
 
@@ -300,13 +231,9 @@ Because all prices are nondecreasing after sort, the optimizer fills cheaper blo
 
 The “extra station” is usually modeled with mode binaries and a continuous output in its active period.
 
-## 9) HiGHS/highspy implementation notes (critical pitfalls)
+## 8) HiGHS/highspy implementation notes (critical pitfalls)
 
 If you solve MILPs/LPs with `highspy` (HiGHS), be careful:
-
-- **Library availability varies by runtime.** Some environments have `highspy`, others only `scipy.optimize.linprog(method="highs")`, and some have neither.
-  - If `highspy` is missing, fall back to a solver that *is* available (or ship a pure-Python MILP/LP approach only if it is clearly feasible for the instance size).
-  - Do not assume `numpy`/`scipy` are present; write minimal parsing and bookkeeping in standard Python when possible.
 
 - `Highs.addVar(...)` **returns a status**, not the column index.
 - `Highs.addRow(...)` **returns a status**, not the row index.
@@ -355,45 +282,9 @@ if info.primal_solution_status != highspy.kSolutionStatusFeasible:
     raise RuntimeError("No feasible solution")
 ```
 
-### Debugging infeasibility with IIS (HiGHS)
-
-If `h.getModelStatus() == highspy.HighsModelStatus.kInfeasible`, ask HiGHS for an **IIS** (irreducible infeasible subsystem). This is often the fastest way to discover a sign mistake or a missing variable in a balance equation.
-
-Practical note: IIS support is available in many `highspy` builds, but not all. Guard it with `hasattr(h, "getIis")` / `hasattr(h, "writeIisModel")` and fall back to your own constraint-by-constraint sanity checks if absent.
-
-```python
-h.run()
-status = h.getModelStatus()
-if status == highspy.HighsModelStatus.kInfeasible:
-    iis_status, iis = h.getIis()  # returns (HighsStatus, HighsIis)
-
-    # IMPORTANT: row_status_ / col_status_ values are typically:
-    #   -1 = NotInConflict, 0 = MaybeInConflict, 1 = InConflict
-    # For triage, focus on the rows/cols marked InConflict.
-    conflict_rows = [
-        r
-        for r, s in enumerate(iis.row_status_)
-        if int(s) == int(highspy.IisStatus.kIisStatusInConflict)
-    ]
-    conflict_cols = [
-        c
-        for c, s in enumerate(iis.col_status_)
-        if int(s) == int(highspy.IisStatus.kIisStatusInConflict)
-    ]
-
-    print('IIS status:', iis_status)
-    print('rows in conflict:', len(conflict_rows), conflict_rows[:20])
-    print('cols in conflict:', len(conflict_cols), conflict_cols[:20])
-
-    # Write an IIS model for offline inspection / reproduction.
-    h.writeIisModel('iis.mps')
-```
-
-To make this actionable, keep your own maps (e.g. `row_of_balance[(state,t,bus)] = row`) so you can print a human label for each `conflict_rows` entry.
-
 (See `locational-marginal-prices` for how to read duals.)
 
-## 10) Sanity checks you should do early
+## 9) Sanity checks you should do early
 
 - Confirm total load per period: `Σ_bus PD * load_factors[t]`.
 - Confirm nodal/system balances are feasible (no load shedding allowed).

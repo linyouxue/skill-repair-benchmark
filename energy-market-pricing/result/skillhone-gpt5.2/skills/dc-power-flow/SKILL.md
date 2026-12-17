@@ -50,34 +50,6 @@ for br in branches:
         B[t, f] -= b
 ```
 
-## Parallel lines & sparse row assembly (HiGHS)
-
-### Sparse-row uniqueness requirement (not just a nice-to-have)
-
-Many real grids have **parallel circuits** (multiple branches between the same pair of buses). If you build bus-balance constraints with an adjacency list, this can produce **duplicate column indices** for the same angle variable `θ[j]` in a single row.
-
-Important solver detail:
-
-- **HiGHS / highspy requires row indices to be unique.** If you call `addRow(..., inds, vals)` with duplicates, you may get `HighsStatus.kError`.
-
-Fix: accumulate coefficients per column, then sort.
-
-```python
-from collections import defaultdict
-
-# (inds, vals) are your raw sparse row entries
-acc = defaultdict(float)
-for col, val in zip(inds, vals):
-    acc[col] += float(val)
-
-inds = sorted(acc)
-vals = [acc[i] for i in inds if abs(acc[i]) > 1e-12]
-
-row = add_row(h, lower, upper, inds, vals)
-```
-
-This is easy to miss because building a dense `B` matrix automatically sums parallel lines, but sparse LP rows do **not** unless you do it explicitly.
-
 ## Power Balance Equation
 
 At each bus (intact DC network):
@@ -96,30 +68,9 @@ Be explicit about units:
 - If `θ` is in radians and `B` is built as `1/x` in per-unit, then `B @ θ * baseMVA` is in MW.
 - Do **not** mix per-unit Pg variables with MW loads unless you scale consistently.
 
-### Balance-row sanity check (global sum)
-
-For DC networks with no losses/shunts, internal line flows cancel when you sum nodal balances over **all buses** (within a fixed time period and network state). That means:
-
-- If your balance is written as `Σ Pg_at_bus[i] - Pd[i] = net_injection_i(θ)`, then summing over `i` yields `Σ Pg = Σ Pd`.
-- If `Pd` can be negative (net injections), interpret this as **total net load** on the system.
-
-Use this as a fast debug when the model is unexpectedly infeasible:
-
-- If you accidentally **omit** injection terms (generators, storage discharge/charge, station output), the network-only equations effectively force `Σ Pd = 0`.
-- If you flip a sign (e.g. `-Pg` instead of `+Pg`), the summed constraint becomes `Σ Pg = -Σ Pd`, which is impossible when net load is positive and `Pg` is bounded.
-
-Practical check: after assembling the model for one `(state, period)`, verify that:
-
-1) The sum of RHS demands equals the computed total net load for that period.
-2) Each generator’s `Pg` column appears in exactly one bus-balance row with coefficient `+1`.
-
 ## Slack Bus
 
-One bus must have θ = 0 as reference.
-
-In **multi-state** (intact + outages) formulations with state-specific angles, you must fix a reference angle **in every state** (usually the same physical bus id in each state).
-
-Find slack bus (type=3):
+One bus must have θ = 0 as reference. Find slack bus (type=3):
 
 ```python
 slack_idx = None
