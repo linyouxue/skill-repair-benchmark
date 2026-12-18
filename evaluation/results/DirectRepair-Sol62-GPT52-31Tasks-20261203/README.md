@@ -8,7 +8,7 @@
 
 ## 修复记录与统计口径
 
-方法 ID 为 `solbase`。31 份 `repair_logs/<task_id>/repair_trajectory.jsonl` 与同目录的 `receipt.json` 共记录 577 次模型响应，其中原 29 题有 532 次，另两题有 45 次。时间线共 31 条修复前运行和 39 条修复后运行。日志已移除凭据、私有环境信息、内部推理和隐藏评分内容。两道安全相关任务仅保留修复过程元数据。
+方法 ID 为 `solbase`。31 份 `repair_logs/<task_id>/repair_trajectory.jsonl` 与同目录的 `receipt.json` 共记录 577 次模型响应，其中原 29 题有 532 次，另两题有 45 次。时间线共 31 条修复前运行和 39 条修复后运行。日志已移除凭据、私有环境信息、内部推理和隐藏评分内容。31 题均另存 `repair_logs/<task_id>/repair_trajectory_full.jsonl`，提供公开的完整修复调用记录。
 
 seismic-phase-picking 和 shock-analysis-supply 的执行请求保留 r001 编号，恢复后的结果与成绩表采用 r002，索引按最终结果记录。下文保留两组原始统计和恢复说明。两组均未登记仓库 Verified Fix Rate。
 

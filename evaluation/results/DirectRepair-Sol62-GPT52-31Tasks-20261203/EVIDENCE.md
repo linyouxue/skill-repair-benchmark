@@ -8,11 +8,11 @@
 
 ## Sol 原始调用
 
-29 个常规题的 `repair_logs/<task>/repair_trajectory_full.jsonl` 直接来自北大原始调用记录，首条记录含实际完整修复输入（原题、原始 Skill 正文、历史 ACP 和历史模型对话），其后为原始响应中的可公开字段、调用参数、工具返回和最终交付消息，共 532 次模型响应。公共副本清理了私有提供方标识、缓存标识、内部推理内容和私有工作区路径；两道安全相关题沿用此前公开的 45 次修复调用元数据，完整记录仍在北大。[完整调用索引](repair_logs/full_call_index.json) · [既有 31 题修复日志索引](repair_logs/index.csv)
+31 个题的 `repair_logs/<task>/repair_trajectory_full.jsonl` 均直接来自北大原始调用记录，首条记录含实际完整修复输入（原题、原始 Skill 正文、历史 ACP 和历史模型对话），其后为原始响应中的可公开字段、调用参数、工具返回和最终交付消息，共 577 次模型响应（原 29 题 532 次，Druid 与 Syzkaller 45 次）。公共副本清理了私有提供方标识、缓存标识、内部推理内容和私有工作区路径。[完整调用索引](repair_logs/full_call_index.json) · [既有 31 题修复日志索引](repair_logs/index.csv)
 
 ## 官方自动评测明细
 
-39 次执行均保存原始 reward.txt；34 次另有原始 CTRF 及公开的 verifier 日志。Druid 和 Syzkaller 的三次执行采用原 CTRF 的 summary 与逐项 name/status 投影。Python 转 Scala 的两次执行保留原生编译评分日志及现存 native-sbt-events.jsonl。下表 reward 逐项与 scores.json 核对相等。
+39 次执行均保存原始 reward.txt；37 次另有原始 CTRF 及公开的 verifier 日志，包括 Druid 和 Syzkaller 的三次执行。Python 转 Scala 的两次执行保留原生编译评分日志及现存 native-sbt-events.jsonl。下表 reward 逐项与 scores.json 核对相等。
 
 ## 两组完整 Skill 对照
 
