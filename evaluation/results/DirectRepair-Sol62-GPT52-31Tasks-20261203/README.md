@@ -4,6 +4,8 @@
 
 [逐题修复日志](repair_logs/index.csv) · [提交清单](submission.json) · [分数和运行编号](scores.json) · [用量](usage.json) · [时间线索引](trajectory_timelines/trajectory_timeline_index.json)
 
+[补充原始证据](EVIDENCE.md)：按原运行编号提供评分前交付文件、verifier 明细、完整可公开的修复调用及两组前后包差异。主轮和复测成绩沿用原记录。
+
 ## 修复记录与统计口径
 
 方法 ID 为 `solbase`。31 份 `repair_logs/<task_id>/repair_trajectory.jsonl` 与同目录的 `receipt.json` 共记录 577 次模型响应，其中原 29 题有 532 次，另两题有 45 次。时间线共 31 条修复前运行和 39 条修复后运行。日志已移除凭据、私有环境信息、内部推理和隐藏评分内容。两道安全相关任务仅保留修复过程元数据。
