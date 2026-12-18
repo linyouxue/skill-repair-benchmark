@@ -1,4 +1,37 @@
-# SkillHone · Claude Opus 4.7 · Gold15
+# SkillHone · Claude Opus 4.7 · 29 题
+
+## 29 题结果
+
+原 15 题有 6 题满分，新增 14 题有 12 题满分。合计 **18/29 题满分**，官方分数总和为 18，平均分为 0.6207。
+
+新增 14 题共 27 轮，每题最多 5 轮，满分即停。每轮沿用上一轮候选，没有外层 20 分钟修复时限。原批使用 Paratera，初始输出上限 16,384，部分续修为 32,768。新批使用 Tatu `claude-opus-4-7`，修复输出上限 128,000，未显式指定推理强度。评测日志未逐条记录输出上限。合计仅描述两批历史结果。
+
+[29 题索引](results-29.json) · [29 题提交](submission-29.json) · [新增轨迹索引](trajectory_timelines/trajectory_timeline_index-14.json) · [逐轮原生修复记录](repair_logs/)
+
+新增题沿用 [Opus 4.7 原始 79 题](../Opus47-OriginalSkill-79Tasks-20260920/) 的失败轨迹和完整输入。最终评测为每步最多 60 次父迭代，纯文本续跑最多 1 次。电力题第 3 轮原会话续跑后 ACP 不完整，制造调度题第 1 轮迭代核算标志不完整。两轮保留原分和限制，不作为完整训练轨迹。27 轮均为 0 次显式调用，正文预载证据另列。
+
+### 新增 14 题执行分数
+
+| 任务 | 基线 | 最终分 | 修复轮数 |
+| --- | ---: | ---: | ---: |
+| [adaptive-cruise-control](tasks/adaptive-cruise-control/) | 0 | 1 | 1 |
+| [debug-trl-grpo](tasks/debug-trl-grpo/) | 0.6 | 1 | 1 |
+| [energy-ac-optimal-power-flow](tasks/energy-ac-optimal-power-flow/) | 0 | 0 | 5 |
+| [fix-visual-stability](tasks/fix-visual-stability/) | 0 | 1 | 1 |
+| [hvac-control](tasks/hvac-control/) | 0 | 1 | 1 |
+| [latex-formula-extraction](tasks/latex-formula-extraction/) | 0 | 0 | 5 |
+| [manufacturing-fjsp-optimization](tasks/manufacturing-fjsp-optimization/) | 0 | 1 | 2 |
+| [paratransit-routing](tasks/paratransit-routing/) | 0 | 1 | 2 |
+| [pptx-reference-formatting](tasks/pptx-reference-formatting/) | 0 | 1 | 1 |
+| [r2r-mpc-control](tasks/r2r-mpc-control/) | 0 | 1 | 2 |
+| [suricata-custom-exfil](tasks/suricata-custom-exfil/) | 0 | 1 | 1 |
+| [threejs-to-obj](tasks/threejs-to-obj/) | 0 | 1 | 1 |
+| [tictoc-unnecessary-abort-detection](tasks/tictoc-unnecessary-abort-detection/) | 0.85 | 1 | 3 |
+| [travel-planning](tasks/travel-planning/) | 0 | 1 | 1 |
+
+历史 `submission.json` 及原 15 题报告沿用原范围。公开日志省略凭据、内部推理和隐藏评分内容。新增题仅报告执行分数。
+
+## 原 15 题历史记录
 
 11 月 19 日在服务器启动，11 月 20 日完成。15 个独立 worker 处理与 CausalFlow Opus 4.7 Gold15 相同的题目。首轮使用固定 commit 的 Original-Skill 归档轨迹。修复和 OpenHands 执行均使用 Paratera 的 Claude Opus 4.7，沿用已固定的 OpenHands CLI 和 SDK。每题最多修复 5 轮，满分即结束，取消 SkillHone 外层 20 分钟限制。基线使用 OpenRouter 的 Claude Opus 4.7。[Gold15 清单](../CausalFlow-Skill-Opus47-Gold15-20260922/gold.subset.json) · [固定的基线归档](https://github.com/linyouxue/skill-repair-benchmark/tree/745816c178cb1bb5c0f0e9900baaf9b698b36c49/evaluation/results/Opus47-OriginalSkill-79Tasks-20260920)
 
