@@ -23,7 +23,7 @@ def main():
         for paper in papers:
             with pdf.open(inputs / paper["file"]) as doc:
                 regions = matched(doc, paper, labels)
-                annotated[paper["file"]] = {"pages": len(doc), "regions": regions}
+                annotated[paper["file"]] = {"id": paper["source_id"], "pages": len(doc), "regions": regions}
         result = {"split": split, "papers": annotated}
         if args.write:
             reference.write_bytes((json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode())

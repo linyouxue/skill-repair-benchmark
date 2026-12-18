@@ -20,13 +20,19 @@ def matched(doc, paper, labels):
     for r in regions:
         if not r["pieces"]:
             raise ValueError(f"Empty field {r['id']}")
-        for p, *box in r["pieces"]:
-            if not 1 <= p <= len(doc) or not pdf.Rect(box).intersects(pages[p - 1]):
-                raise ValueError(f"Invalid page or box for {r['id']}")
+        for part in r["pieces"]:
+            p = part["page"]
+            if not 1 <= p <= len(doc) or not part["boxes"]:
+                raise ValueError(f"Missing page or boxes for {r['id']}")
+            for box in part["boxes"]:
+                if not pdf.Rect(box).intersects(pages[p - 1]):
+                    raise ValueError(f"Invalid page or box for {r['id']}")
             if r["id"] in inside and p != 1:
                 raise ValueError(f"Author block outside first page for {r['id']}")
         if r["kind"] == "preserve":
-            anchors.append(r["pieces"][0][0])
+            anchors.append(r["pieces"][0]["page"])
+        elif (r["location"] == "栏内") != (r["id"] in inside):
+            raise ValueError(f"Affiliation position mismatch for {r['id']}")
     if sorted(anchors) != list(range(1, len(doc) + 1)):
         raise ValueError(f"Expected one preservation region per page in {paper['file']}")
     return regions
