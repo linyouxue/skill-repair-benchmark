@@ -25,3 +25,7 @@
 24 份工作簿重新评分后，1,032 项对错判断均与原记录一致。各次均预加载了 Skill 正文，显式 Skill 工具调用次数均为 0。
 
 [SkillHone 冻结版](../../../result/skillhone-gpt5.2/skills/) · [MMG2Skill 冻结版](../../../result/mmg2skill-gpt5.2/skills/) · [WML 结果](wml-gpt5.2-azure/README.md)
+
+## SkillOpt · GPT-5.2 high
+
+[训练选版](../../../result/skillopt-gpt5.2/README.md)采用第 2 轮的 43/43。[三组测试](skillopt-gpt5.2/README.md)各计一次，依次为 43/43、43/43 和 36/43，合计 122/129（94.57%）。
