@@ -14,6 +14,7 @@
 - [SkillHone 测试](methods/skillhone-gpt5.2/README.md)三组各 3 次，合计 **361/387**。[第 5 轮冻结 Skill 和三次训练](../../result/skillhone-gpt5.2/README.md)。
 - [人工修复测试](manual/README.md)有三组各三次正式测试。[冻结 Skill、修复说明和三次训练](../../result/manual/README.md)。
 - [MMG2Skill 测试](methods/mmg2skill-gpt5.2/README.md)三组各 3 次，合计 **209/387**。[第 5 轮冻结 Skill、五轮修复和三次训练](../../result/mmg2skill-gpt5.2/README.md)。
+- [WML（GPT-5.2 AIHUBMIX，xhigh）](methods/wml-gpt5.2-aihubmix-xhigh/README.md)四组各采用 3 次独立运行，三组泛化合计 **276/387（71.32%）**。
 
 SkillHone 和 MMG2Skill 的训练成绩各含第 5 轮选版评测与两次独立复跑。三个泛化组均独立运行，每组正确率按 129 项计算，三组测试均值按 387 项计算。MMG2Skill 训练第 3 次的中断和续跑合计 1 次。
 
