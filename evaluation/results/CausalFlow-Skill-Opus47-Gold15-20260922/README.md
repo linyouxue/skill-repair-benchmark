@@ -1,4 +1,41 @@
-# CausalFlow → Skill / Claude Opus 4.7 / Gold 15
+# CausalFlow → Skill / Claude Opus 4.7 / 29 tasks
+
+## Execution results across the two batches
+
+The original 15 tasks had 3 full scores. Of the 14 additions, 13 passed the original replay checks and 8 earned full scores. The combined series has **11 full scores in 28 tasks**, with 11.1 points and a mean of 0.3964. The remaining task passed in a separate timing experiment.
+
+[29-task index](results-29.json) · [All submissions including the supplement](submission-29.json) · [New timelines](trajectory_timelines/trajectory_timeline_index-14.json) · [Action-level evidence](causalflow/)
+
+The new batch reused failed [Opus 4.7 baseline runs](../Opus47-OriginalSkill-79Tasks-20260920/), with two replay checks, one intervention per executable step, three proposals per causal step and one fresh evaluation per task. Only `debug-trl-grpo` changed its Skill bundle. A pass with an unchanged bundle does not establish a repair effect. Only `travel-planning` logged an explicit Skill invocation. The index also records preloading. On `fix-visual-stability`, intervention 44 failed to compile and has no internal score.
+
+The original batch used OpenRouter with a 32,768-token limit. The new batch used Tatu `claude-opus-4-7` with a 128,000-token repair limit and no explicit reasoning effort. The evaluation logs do not establish a per-request output limit. Fresh evaluations used up to 60 parent iterations and one text-only continuation per step. The aggregate is descriptive.
+
+### Separate 600-second replay
+
+On `paratransit-routing`, the 300-second replays produced different reports. With the solver limit raised to 600 seconds, the process wait to 660 seconds and the replay timeout to 1,200 seconds, both replays matched on all 13 files. Both scored 0. Interventions 12 and 17 changed the launch or wait command. The full time allowance need not have been used. All 25 interventions scored 0. The unchanged bundle passed 7/7 tests in its single fresh evaluation under the original task budget. Its score of 1 is excluded from the 28-task aggregate.
+
+### New execution scores
+
+| Task | Baseline | Fresh | Bundle |
+| --- | ---: | ---: | --- |
+| [adaptive-cruise-control](submission/tasks/adaptive-cruise-control/skills/) | 0 | 0 | unchanged |
+| [debug-trl-grpo](submission/tasks/debug-trl-grpo/skills/) | 0.6 | 1 | changed |
+| [energy-ac-optimal-power-flow](submission/tasks/energy-ac-optimal-power-flow/skills/) | 0 | 0 | unchanged |
+| [fix-visual-stability](submission/tasks/fix-visual-stability/skills/) | 0 | 1 | unchanged |
+| [hvac-control](submission/tasks/hvac-control/skills/) | 0 | 1 | unchanged |
+| [latex-formula-extraction](submission/tasks/latex-formula-extraction/skills/) | 0 | 0 | unchanged |
+| [manufacturing-fjsp-optimization](submission/tasks/manufacturing-fjsp-optimization/skills/) | 0 | 1 | unchanged |
+| [paratransit-routing](submission/tasks/paratransit-routing/skills/) | 0 | 1 (supplement) | unchanged |
+| [pptx-reference-formatting](submission/tasks/pptx-reference-formatting/skills/) | 0 | 1 | unchanged |
+| [r2r-mpc-control](submission/tasks/r2r-mpc-control/skills/) | 0 | 1 | unchanged |
+| [suricata-custom-exfil](submission/tasks/suricata-custom-exfil/skills/) | 0 | 0 | unchanged |
+| [threejs-to-obj](submission/tasks/threejs-to-obj/skills/) | 0 | 1 | unchanged |
+| [tictoc-unnecessary-abort-detection](submission/tasks/tictoc-unnecessary-abort-detection/skills/) | 0.85 | 0.1 | unchanged |
+| [travel-planning](submission/tasks/travel-planning/skills/) | 0 | 1 | unchanged |
+
+The original `submission.json` and Gold15 reports retain their original scope. Public logs omit credentials, private reasoning and hidden grading content. The additions report execution scores only.
+
+## Original 15-task archive
 
 Completed 2026-09-23: **3 PASS, 12 FAIL, 0 INFRA_ERROR under the explicitly revised AgentOps verifier matrix**, covering 15 tasks and 32 Gold defects. Verified execution pass rate is **20%**.
 
