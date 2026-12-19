@@ -111,6 +111,11 @@ for plan in plans:
      assert moved.count(arg['old_str'])==1;moved=moved.replace(arg['old_str'],arg['new_str'])
    state['/app/workspace/parse_receipts.py']=moved
    steps=[dict(argv=['/app/workspace/ocr_run.py']),dict(argv=['/app/workspace/parse_receipts.py'])]
+  elif plan['run'].endswith('a6ee3a581903') and (O/'codebook_verified_program.json').exists():
+   proof=read(O/'codebook_verified_program.json');selected=proof['selected'];code=Path(selected['path']).read_text()
+   assert selected['final_returncode']==0 and sha(code.encode())==selected['source_sha256'];ast.parse(code)
+   cwd='/app';budget=600;steps=[dict(body=code,line=selected['line'],call_id=selected['call_id'])]
+   rec['historical_program_completion_evidence']='codebook_verified_program.json';rec['historical_failed_blocks_not_reexecuted']=True
   elif plan['run'][-12:] in inline_lines:
    cwd='/app/workspace' if plan['task']=='jpg-ocr-stat' else '/root';selected=inline_lines[plan['run'][-12:]]
    if adaptation and adaptation.get('working_directory'):cwd=adaptation['working_directory']
@@ -136,7 +141,15 @@ for plan in plans:
   provision=O/'dependency_provisioning.json';extra_mount=[];dependency_path='/deps'
   if provision.exists() and read(provision)['state']=='ready':
    info=read(provision);extra_mount=['-v',info['target']+':/replay-deps:ro'];dependency_path='/replay-deps:/deps';rec['independent_runtime_dependencies']=info
-  call('create','--pull=never','--name',name,'--network','none','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','1g','--memory-swap','1g','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,nosuid,nodev,size=128m','-v',str(deps)+':/deps:ro',*extra_mount,'-v','benchflow-openhands-runtime-v2-glibc231:/opt/benchflow/openhands-runtime:ro','-e','PYTHONDONTWRITEBYTECODE=1','--entrypoint','/bin/sh',image,'-c','sleep 7200');created=True;call('start',name)
+  if (O/'extra_dependency_configuration.json').exists():
+   extra_cfg=read(O/'extra_dependency_configuration.json');extra_mount+=extra_cfg.get('docker_mount_args',[]);dependency_path=':'.join(extra_cfg.get('python_paths',[])+[dependency_path]);rec['extra_dependencies']=extra_cfg
+  memory='1g';cpus='1'
+  if plan['task']=='energy-unit-commitment':
+   available=int(next(l.split()[1] for l in Path('/proc/meminfo').read_text().splitlines() if l.startswith('MemAvailable:')))*1024
+   assert available>=5*1024**3,'Need5GiB available RAM before4GiB UC container; avoid host pressure'
+   memory='4g';cpus='2';rec['memory_adaptation']='Previous1GiB return137; now4GiB RAM with no swap,2 CPUs; source unchanged'
+  rec['container_resources']=dict(memory=memory,cpus=cpus,swap='disabled')
+  call('create','--pull=never','--name',name,'--network','none','--cap-drop','ALL','--security-opt','no-new-privileges','--memory',memory,'--memory-swap',memory,'--cpus',cpus,'--pids-limit','128','--tmpfs','/tmp:rw,nosuid,nodev,size=128m','-v',str(deps)+':/deps:ro',*extra_mount,'-v','benchflow-openhands-runtime-v2-glibc231:/opt/benchflow/openhands-runtime:ro','-e','PYTHONDONTWRITEBYTECODE=1','--entrypoint','/bin/sh',image,'-c','sleep 7200');created=True;call('start',name)
   if extra_mount or docker('exec',name,'python3','--version').returncode:py='/opt/benchflow/openhands-runtime/python/cpython-3.12.14-linux-x86_64-gnu/bin/python3'
   roots=['/app','/root','/output','/outputs','/workspace'];cap='/var/tmp/remaining26-capture'
   def snapshot(phase):
@@ -160,6 +173,7 @@ for plan in plans:
   for step in steps:
    if step.get('host_source'):call('cp',step['host_source'],name+':'+step['argv'][0])
   call('exec',name,'mkdir','-p',cwd)
+  if plan['task']=='manufacturing-codebook-normalization':call('exec',name,'mkdir','-p','/app/output')
   # Pure cached modules are explicit independent-runtime adaptations, not old dependency identity.
   env=['-e','PYTHONPATH='+dependency_path,'-e','PYTEST_DISABLE_PLUGIN_AUTOLOAD=1','-e','OPENBLAS_NUM_THREADS=1','-e','OMP_NUM_THREADS=1']
   rec['program_attempts']=[];started=time.monotonic()
@@ -176,12 +190,13 @@ for plan in plans:
    call('cp',str(task/'verifier'),name+':/verifier')
    task_text=(task/'task.md').read_text();front=task_text.split('---',2)[1];verifier_timeout=float(yaml.safe_load(front).get('verifier',{}).get('timeout_sec',300))
    rec['verifier_timeout_seconds']=verifier_timeout
-   res=execute(name,[*env,'-w','/tmp',name,py,'-m','pytest','/verifier','--junitxml=/tmp/replay-junit.xml','-p','no:cacheprovider','-rA','-v'],folder,'verifier',verifier_timeout)
+   rec['verification_workdir']=cwd
+   res=execute(name,[*env,'-w',cwd,name,py,'-m','pytest','/verifier','--junitxml=/tmp/replay-junit.xml','-p','no:cacheprovider','-rA','-v'],folder,'verifier',verifier_timeout)
    rec['verification']=res
    if res.get('stopped'):call('start',name)
    elif res['returncode'] in [0,1]:
     (folder/'replay-junit.xml').write_bytes(call('exec',name,'cat','/tmp/replay-junit.xml'))
-    tests=list(ET.parse(folder/'replay-junit.xml').getroot().iter('testcase'));rec['verification'].update(tests=len(tests),passed=sum(not any(x.tag in ['failure','error','skipped'] for x in t) for t in tests),scope='independent frozen assertions with cached pytest8.4.1, not historical score')
+    tests=list(ET.parse(folder/'replay-junit.xml').getroot().iter('testcase'));rec['verification'].update(tests=len(tests),passed=sum(not any(x.tag in ['failure','error','skipped'] for x in t) for t in tests),errors=sum(t.find('error') is not None for t in tests),skipped=sum(t.find('skipped') is not None for t in tests),scope='independent frozen assertions with cached pytest8.4.1, not historical score')
   snapshot('after_verifier')
   rec['state']='program_completed_with_captured_outputs' if all(a['returncode']==0 for a in rec['program_attempts']) else 'program_failed_with_captured_evidence'
  except Exception as ex:

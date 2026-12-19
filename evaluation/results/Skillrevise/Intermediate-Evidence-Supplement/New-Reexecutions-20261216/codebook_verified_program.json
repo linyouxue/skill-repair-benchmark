@@ -1,0 +1,89 @@
+{
+  "run": "manufacturing-codebook-normalization-bundle-1-published-original-revi-a6ee3a581903",
+  "selected": {
+    "line": 19,
+    "call_id": "call_2aSDwN40BeBfIqQ61SJUEy3m",
+    "source_sha256": "e8dee8cd0bf84814c973e76ce6b3254c1e2919ff749e9fa68e62d031aadd0810",
+    "syntax_error": null,
+    "immediate_returncode": null,
+    "observation_sha256": "9299489217d473c264c7e071b3216045d8582899f005aacc54217d9dbd17f4f7",
+    "source": "import json, math, re\nfrom difflib import SequenceMatcher\nimport pandas as pd\n\nOUTPUT_PATH = '/app/output/solution.json'\nTHRESHOLD = 0.22\n\n# ----------------- helpers -----------------\n\ndef norm_station(s):\n    return str(s).strip().upper()\n\ndef norm_text(s):\n    if s is None or (isinstance(s, float) and math.isnan(s)):\n        return ''\n    s = str(s)\n    trans = str.maketrans({\n        '，': ',',\n        '。': '.',\n        '；': ';',\n        '：': ':',\n        '／': '/',\n        '＋': '+',\n        '（': '(',\n        '）': ')',\n    })\n    s = s.translate(trans)\n    s = re.sub(r'\\s+', ' ', s).strip()\n    return s\n\nTOK_RE = re.compile(r\"[A-Za-z0-9_]+|[\\u4e00-\\u9fff]+\")\n\ndef tokenize(s):\n    return TOK_RE.findall(norm_text(s).lower())\n\n# Split segments on strong separators; newlines handled separately\nSEG_SPLIT_RE = re.compile(r\"(?:\\s*[\\\\/／]\\s*|[;；]+|[。\\.]+)\")\nPLUS_SPLIT_RE = re.compile(r\"\\s*[+＋&＆]\\s*\")\n\ndef split_segments(raw_reason_text, max_segments=5):\n    raw = '' if raw_reason_text is None else str(raw_reason_text)\n    if not raw.strip():\n        return ['']\n\n    # normalize newlines to ';' without using escape sequences in source\n    raw = raw.replace(chr(10), ';')\n\n    parts = [p for p in SEG_SPLIT_RE.split(raw) if p != '']\n    segs = []\n    for p in parts:\n        if ('+' in p) or ('＋' in p) or ('&' in p) or ('＆' in p):\n            subs = [x for x in PLUS_SPLIT_RE.split(p) if x != '']\n        else:\n            subs = [p]\n        segs.extend(subs)\n\n    if not segs:\n        segs = [raw]\n    if len(segs) > max_segments:\n        segs = segs[:max_segments]\n    return segs\n\ndef choose_span_text(raw, seg):\n    raw_s = '' if raw is None else str(raw)\n    seg_s = '' if seg is None else str(seg)\n    stripped = seg_s.strip()\n    if stripped and stripped in raw_s:\n        return stripped\n    return seg_s\n\n# ----------------- codebooks -----------------\n\ndef load_codebook(path):\n    df = pd.read_csv(path)\n    entries = []\n    for _, r in df.iterrows():\n        scopes = set(norm_station(x) for x in str(r.get('station_scope', '')).split(';') if str(x).strip())\n        keywords = [k.strip().lower() for k in str(r.get('keywords_examples', '')).split(',') if k.strip()]\n        entry_text = f\"{r.get('standard_label','')} {r.get('keywords_examples','')} {r.get('category_lv1','')} {r.get('category_lv2','')} {r.get('code','')}\"\n        entries.append({\n            'code': str(r['code']),\n            'label': str(r['standard_label']),\n            'scopes': scopes,\n            'keywords': keywords,\n            'entry_norm': norm_text(entry_text).lower(),\n            'tok_set': set(tokenize(entry_text)),\n        })\n    return entries\n\ncodebooks = {\n    'P1_POWER': load_codebook('/app/data/codebook_P1_POWER.csv'),\n    'P2_CTRL': load_codebook('/app/data/codebook_P2_CTRL.csv'),\n    'P3_RF': load_codebook('/app/data/codebook_P3_RF.csv'),\n}\n\n# ----------------- scoring / prediction -----------------\n\ndef score_entry(seg_norm, seg_tok_set, entry):\n    hits = 0\n    for k in entry['keywords'][:10]:\n        if k and k in seg_norm:\n            hits += 1\n\n    denom = min(5, max(1, len(entry['keywords'])))\n    kw_score = min(1.0, hits / denom)\n\n    inter = len(seg_tok_set & entry['tok_set'])\n    union = len(seg_tok_set | entry['tok_set']) or 1\n    jac = inter / union\n\n    sr = SequenceMatcher(None, seg_norm, entry['entry_norm']).ratio()\n\n    score = 0.55 * kw_score + 0.30 * jac + 0.15 * sr\n    if hits > 0 and inter > 0:\n        score = min(1.0, score + 0.05)\n    return float(score)\n\ndef calibrate_confidence(best_score, margin, is_unknown):\n    if is_unknown:\n        conf = 0.05 + 0.44 * (best_score / THRESHOLD if THRESHOLD else 0.0)\n        return float(min(0.49, max(0.01, conf)))\n\n    base = (best_score - THRESHOLD) / (1.0 - THRESHOLD)\n    conf = 0.55 + 0.44 * max(0.0, min(1.0, base))\n\n    if margin < 0.02:\n        conf *= 0.75\n    elif margin < 0.05:\n        conf *= 0.85\n    elif margin < 0.10:\n        conf *= 0.93\n\n    return float(min(0.99, max(0.52, conf)))\n\ndef predict_segment(rec, span_text):\n    product = rec['product_id']\n    station = norm_station(rec['station'])\n    entries = [e for e in codebooks.get(product, []) if (not e['scopes'] or station in e['scopes'])]\n\n    seg_norm = norm_text(span_text).lower()\n    seg_norm = (seg_norm + ' ' + norm_text(rec.get('test_item', '')).lower() + ' ' + norm_text(rec.get('fail_code', '')).lower()).strip()\n    seg_tok_set = set(tokenize(seg_norm))\n\n    best = None\n    second = None\n\n    for e in entries:\n        s = score_entry(seg_norm, seg_tok_set, e)\n        item = (s, e['code'], e)\n        if best is None or item[0] > best[0] or (item[0] == best[0] and item[1] < best[1]):\n            second = best\n            best = item\n        elif second is None or item[0] > second[0] or (item[0] == second[0] and item[1] < second[1]):\n            second = item\n\n    best_score = float(best[0]) if best else 0.0\n    second_score = float(second[0]) if second else 0.0\n    margin = max(0.0, best_score - second_score)\n\n    if (best is None) or (best_score < THRESHOLD):\n        conf = calibrate_confidence(best_score, margin, is_unknown=True)\n        return {\n            'pred_code': 'UNKNOWN',\n            'pred_label': '',\n            'confidence': round(conf, 3),\n            'rationale': f\"Low textual evidence (score={best_score:.3f} < {THRESHOLD}); station={station} enforced.\",\n        }\n\n    e = best[2]\n    hit_kw = [k for k in e['keywords'] if k and k in seg_norm][:2]\n    kw_txt = ', '.join(hit_kw) if hit_kw else 'token overlap'\n    conf = calibrate_confidence(best_score, margin, is_unknown=False)\n    return {\n        'pred_code': e['code'],\n        'pred_label': e['label'],\n        'confidence': round(conf, 3),\n        'rationale': f\"Matched {kw_txt}; station={station} in station_scope; score={best_score:.3f}, margin={margin:.3f}.\",\n    }\n\n# ----------------- run -----------------\nlogs = pd.read_csv('/app/data/test_center_logs.csv')\n\nrecords_out = []\nfor _, r in logs.iterrows():\n    raw_reason = '' if r.get('raw_reason_text') is None else str(r.get('raw_reason_text'))\n    segs = split_segments(raw_reason)\n\n    normalized = []\n    for i, seg in enumerate(segs, start=1):\n        span_text = choose_span_text(raw_reason, seg)\n        pred = predict_segment(r, span_text)\n        normalized.append({\n            'segment_id': f\"{r['record_id']}-S{i}\",\n            'span_text': span_text,\n            'pred_code': pred['pred_code'],\n            'pred_label': pred['pred_label'],\n            'confidence': pred['confidence'],\n            'rationale': pred['rationale'],\n        })\n\n    records_out.append({\n        'record_id': str(r['record_id']),\n        'product_id': str(r['product_id']),\n        'station': str(r['station']),\n        'engineer_id': str(r['engineer_id']),\n        'raw_reason_text': raw_reason,\n        'normalized': normalized,\n    })\n\nsolution = {'records': records_out}\n\nwith open(OUTPUT_PATH, 'w', encoding='utf-8') as f:\n    json.dump(solution, f, ensure_ascii=False, separators=(',', ':'))\n\n# ----------------- verify -----------------\nwith open(OUTPUT_PATH, 'r', encoding='utf-8') as f:\n    loaded = json.load(f)\n\nassert isinstance(loaded, dict) and 'records' in loaded\nassert len(loaded['records']) == len(records_out)\nrec0 = loaded['records'][0]\nfor k in ['record_id', 'product_id', 'station', 'engineer_id', 'raw_reason_text', 'normalized']:\n    assert k in rec0\nn0 = rec0['normalized'][0]\nfor k in ['segment_id', 'span_text', 'pred_code', 'pred_label', 'confidence', 'rationale']:\n    assert k in n0\n\nprint('WROTE', OUTPUT_PATH, 'records', len(loaded['records']))\n",
+    "path": "/mnt/d/project/skillrevise-handoff-experiments/runs/remaining26-reexecution-20261216-r1/codebook_saved_successful_program.py",
+    "bytes": 7633,
+    "source_command_sha256": "26c4a00434d598c5bb5faf472c6de85d0a675d916d09d5eeeb2ac8f60f76d784",
+    "final_returncode": 0,
+    "completion_observation_tool_line": 21,
+    "completion_observation_call_id": "call_aiFUApJeBLgNA0Wr3KgH8or0",
+    "completion_poll_chain": [
+      {
+        "tool_line": 20,
+        "call_id": "call_cBysLTDiXrfofmGQY3zjzeNE",
+        "acp_line": 22,
+        "observation": "Tool: terminal\nResult:\n\n⏳ Process still running (soft timeout)",
+        "sha256": "6b6d195fdc8736be84de51595dba8f7be29731cb9c4979fdd37abaaf62ea5911"
+      },
+      {
+        "tool_line": 21,
+        "call_id": "call_aiFUApJeBLgNA0Wr3KgH8or0",
+        "acp_line": 23,
+        "observation": "Tool: terminal\nResult:\nWROTE /app/output/solution.json records 12000\n\u001b[?2004h\n\n📁 Working directory: /app\n🐍 Python interpreter: /usr/local/bin/python\n✅ Exit code: 0",
+        "sha256": "ab2cfbad5acfa2e6eb591fcac014c2547b8fb6b862c4107b729e8d237c5ac472"
+      }
+    ],
+    "selection_reason": "Original line19 full heredoc AST parses and writes solution.json. Same uninterrupted terminal process is polled with empty input at20/21, returns0 and reports12000 written records; later22 reads actual file successfully. No algorithm modified."
+  },
+  "candidates": [
+    {
+      "line": 18,
+      "call_id": "call_AOT1Xj7fz2Cy5EGnePd2ngxe",
+      "source_sha256": "395317b9a5ab0aedc370b794622a8911d64f7071cb2f346d9162cc7ed7586157",
+      "syntax_error": "unterminated string literal (detected at line 20) (<unknown>, line 20)",
+      "immediate_returncode": 1,
+      "observation_sha256": "9562e3429995b6b66318d3da1f0b797f1061b6f068dba7897525c8ba0aeb3590",
+      "decision": "skip",
+      "reason": "Original malformed heredoc (not extraction truncation)"
+    },
+    {
+      "line": 19,
+      "call_id": "call_2aSDwN40BeBfIqQ61SJUEy3m",
+      "source_sha256": "e8dee8cd0bf84814c973e76ce6b3254c1e2919ff749e9fa68e62d031aadd0810",
+      "syntax_error": null,
+      "immediate_returncode": null,
+      "observation_sha256": "9299489217d473c264c7e071b3216045d8582899f005aacc54217d9dbd17f4f7",
+      "decision": "selected"
+    },
+    {
+      "line": 22,
+      "call_id": "call_Jslb2Y0S0HgfxF2jJzLG5RFq",
+      "source_sha256": "6975d7517989830f40c1472ed2f6ee718552bb6fa467376320a1175b35b349fc",
+      "syntax_error": null,
+      "immediate_returncode": 0,
+      "observation_sha256": "304db470507d1fca6adeefebc38907e83fbc186d09df9657a8ea89858e221540",
+      "decision": "skip",
+      "reason": "Not the final output-generating source; later read/check or prior draft"
+    },
+    {
+      "line": 23,
+      "call_id": "call_TGj63FRNcJG6YRbSbjxo8NyE",
+      "source_sha256": "379bd5b31997579db8dc7b615490c68d2a0ccca0c54eb59627fdccbc9eb5a361",
+      "syntax_error": null,
+      "immediate_returncode": 1,
+      "observation_sha256": "a6f9a15eb2975fec1023dcfefe942be0dca8a1e7aed439523582db608fe0fa9b",
+      "decision": "skip",
+      "reason": "Not the final output-generating source; later read/check or prior draft"
+    },
+    {
+      "line": 24,
+      "call_id": "call_aDeH7MgcYm8WuZhriEgnq1Xx",
+      "source_sha256": "913138a67a6f026148f26d582afae8ecd45e75a50fc0d0e774864806014702d8",
+      "syntax_error": null,
+      "immediate_returncode": 0,
+      "observation_sha256": "5f72d981723add14cc54ba4c6ce61c8bb55d12caa4531bfb0812f382693f72db",
+      "decision": "skip",
+      "reason": "Not the final output-generating source; later read/check or prior draft"
+    }
+  ],
+  "model_calls": 0,
+  "program_executions": 0,
+  "scope": "Saved original source and completion proof only. Failed drafts preserved, not rerun."
+}

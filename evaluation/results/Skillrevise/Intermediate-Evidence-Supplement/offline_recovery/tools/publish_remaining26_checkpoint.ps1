@@ -11,6 +11,8 @@ foreach ($stagedPath in (& git -C $publicationRepo diff --cached --name-only)) {
 if ($LASTEXITCODE -ne 0) { throw 'Historical outcome/provenance validation failed.' }
 & python -B scripts/validate_notice110_recovery_publication.py
 if ($LASTEXITCODE -ne 0) { throw 'Original evidence registry validation failed.' }
+& python -B scripts/validate_remaining26_new_evidence.py
+if ($LASTEXITCODE -ne 0) { throw 'New reexecution/split artifact verification failed.' }
 & python -B scripts/verify_trace_supplement.py
 if ($LASTEXITCODE -ne 0) { throw 'Evidence hash refresh failed.' }
 & python -B scripts/copy_supplement_long_paths.py
