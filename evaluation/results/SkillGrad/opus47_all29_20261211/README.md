@@ -41,3 +41,7 @@ Final specialized audit status is **CONDITIONAL_PASS**, accepted with disclosed 
 Publication copies redact local proxy capability tokens where necessary; source files remain unchanged. [REDACTION_LOG.json](REDACTION_LOG.json) records each affected copy and both source/publication hashes. Redacted copies are not claimed to be byte-identical originals. Skill bundles are unchanged.
 
 No SkillOpt diagnoses, repaired Skills, trajectories or results are included. PR #100 supplied only the agreed task roster; PR #110 informed the evidence layout.
+
+## Terminal deliverable closeout
+
+The [terminal deliverables register](terminal_deliverables/README.md) adds direct archive-member, size and SHA256 associations for 18 existing terminal outputs, including the processed PPTX and LaTeX file. Nine outstanding requirements across eight tasks are explicitly registered as NOT_RETAINED_IN_CHECKED_SOURCES, with production status UNKNOWN and exact task/stage/canonical-run bindings. The original host was inspected read-only; no task files were reconstructed, no other-stage file substituted, and no outputs were uploaded twice. Artifact availability does not change recorded experiment scores or prior model/input/permission observability limits.
