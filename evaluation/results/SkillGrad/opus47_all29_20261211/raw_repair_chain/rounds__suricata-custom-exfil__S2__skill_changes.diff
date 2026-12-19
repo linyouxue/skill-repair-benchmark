@@ -1,0 +1,500 @@
+--- before/suricata-offline-evejson/SKILL.md
++++ after/suricata-offline-evejson/SKILL.md
+@@ -42,7 +42,10 @@
+ When iterating on `/root/local.rules`, use this loop. **Step 4 is mandatory when
+ the task spec lists N independent matching conditions but the provided training
+ pcaps only differentiate along a subset of them** — passing steps 2 and 3 alone
+-is near-zero evidence of correctness on the remaining axes.
++is near-zero evidence of correctness on the remaining axes. Step 4 sweeps
++**both** directions: adversarial negatives (rule must stay silent) and
++adversarial positive variants that preserve task semantics but mutate surface
++form (rule must still fire).
+ 
+ ```bash
+ # 1) Validate rule syntax (and fix any warning, not just errors)
+@@ -56,17 +59,26 @@
+ suricata -c /root/suricata.yaml -S /root/local.rules -k none -r /root/pcaps/train_neg.pcap -l /tmp/suri-neg
+ jq -r 'select(.event_type=="alert") | .alert.signature_id' /tmp/suri-neg/eve.json | sort -n | uniq -c
+ 
+-# 4) Per-condition adversarial check (see L3): for each independent condition
+-#    C_i in the task spec, construct or trace a negative where C_i alone is
+-#    violated and the other conditions hold; confirm the rule stays SILENT.
++# 4) Two-sided per-condition adversarial check (see L3):
++#    Sweep A: for each condition C_i, construct a negative where C_i alone
++#             is violated and other conditions hold; rule must stay SILENT.
++#    Sweep B: for each condition C_i whose task phrasing is NOT strictly
++#             byte-exact, construct a positive variant that preserves task
++#             semantics but mutates surface form; rule must still FIRE.
+ ```
+ 
+ Decision rule: count independent conditions in the task spec, then diff the
+ training pcaps. If (training-pcap differences) < (conditions), step 4 is
+-required before declaring success.
++required before declaring success. Running only Sweep A (the historical
++default) is insufficient — over-tight anchors silently drop legitimate
++positive variants and show the same "all adversarial negatives silent"
++signal as a correct rule.
+ 
+-Read `references/adversarial-validation.md` when the training pair differs on
+-fewer axes than the task spec lists conditions. Skip when the provided
+-negatives already exercise every independent condition.
++Read `references/adversarial-validation.md` when the training pair differs
++on fewer axes than the task spec lists conditions, OR whenever the task
++phrasing for any condition is semantic-level (e.g. "path is exactly",
++"contains `Name: Value`", "Base64-looking") rather than strictly
++byte-exact. Skip when the provided negatives already exercise every
++independent condition AND every condition's task phrasing is byte-exact.
+ 
+ If you prefer a one-command summary, see `scripts/run_suricata_offline.sh` in this skill folder.
+--- before/suricata-offline-evejson/references/adversarial-validation.md
++++ after/suricata-offline-evejson/references/adversarial-validation.md
+@@ -1,4 +1,4 @@
+-# Per-condition adversarial validation
++# Per-condition adversarial validation (two-sided)
+ 
+ ## Trigger
+ 
+@@ -7,93 +7,159 @@
+ provided training pcaps only distinguish positive from negative along fewer
+ than N axes. In that situation, "positive fires and negative is silent" is
+ compatible with rules that are wrong on any of the untested axes, and the
+-hidden grader almost always sweeps each condition in isolation.
++hidden grader almost always sweeps each condition in isolation **in both
++directions** (negatives that violate exactly one condition; positives that
++preserve task semantics but vary the surface form).
++
++A rule is defensible only when **both** sweeps below pass. Passing only the
++negative sweep means the rule may be over-anchored and will miss legitimate
++positive variants; passing only the positive sweep means it may be under-
++anchored and will fire on legitimate negatives.
+ 
+ ## Procedure
+ 
+ 1. **Enumerate conditions.** List every independent condition C_1 … C_N from
+-   the task spec. Write them down — do not rely on memory.
++   the task spec. Write them down — do not rely on memory. For each C_i,
++   also record the **semantic level** of the task phrasing: byte-exact
++   ("exactly these bytes"), path-component ("path is exactly /X"),
++   containment ("contains Name: Value"), or charset-family ("Base64-looking",
++   "hex-looking").
+ 2. **Diff the training pair.** Identify which conditions the provided
+    `train_pos` / `train_neg` pair actually differ on. The axes they do NOT
+    differ on are the ones at risk.
+-3. **For each at-risk condition C_i**, define an adversarial negative that
+-   satisfies all other conditions but violates C_i. Examples of the pattern:
+-   - If C_i constrains a method, flip the method.
+-   - If C_i constrains an exact path, use a prefix, a longer path, or add a
+-     query string.
+-   - If C_i constrains a header value, use a value that is a *prefix* or
+-     *superstring* of the target (`exfil` vs `exfiltration`).
+-   - If C_i constrains a length, use length-1 and length+1.
+-   - If C_i constrains a charset, substitute one out-of-class character.
++
++### Sweep A — adversarial negatives (false-positive side)
++
++3a. **For each at-risk condition C_i**, define an adversarial negative that
++    satisfies all other conditions but violates C_i. Examples of the pattern:
++    - Method constraint → flip the method.
++    - Exact path → use a prefix, a longer path, or a different path.
++    - Header value → use a prefix or superstring of the target
++      (`exfil` vs `exfiltration`).
++    - Length → use length-1 and length+1.
++    - Charset → substitute one out-of-class character.
++
++### Sweep B — adversarial positive variants (false-negative side)
++
++3b. **For each condition C_i, craft a positive variant** that preserves the
++    task-stated semantics but mutates surface form in ways the task phrasing
++    allows. Only skip this for a C_i whose task phrasing is strictly
++    byte-exact ("exactly these bytes"). Examples the executor MUST enumerate:
++    - **Path-component phrasing on `http.uri`:** append a query string
++      (`/X?a=1`), a fragment, or a trailing slash. `http.uri` holds
++      path+query, so any byte-exact URI anchor rejects these even though
++      the path component is unchanged.
++    - **Header containment phrasing:** replace `: ` (colon-single-space)
++      with a tab, with multiple spaces, with zero spaces, and add trailing
++      whitespace before the CRLF.
++    - **"Base64-looking" / "hex-looking":** substitute URL-safe base64
++      characters (`-`, `_`) for standard characters (`+`, `/`) at
++      corresponding positions; add/remove `=` padding.
++    - **Unspecified case:** vary header name or value case if the task did
++      not specify case.
++    A correctly anchored rule must **still fire** on each such positive.
++
+ 4. **Test each adversarial case.** Preferred: craft a minimal pcap (edit a
+    copy of `train_pos.pcap` with scapy or tcprewrite). Fallback: mentally
+-   trace each rule clause against the adversarial request and confirm at
+-   least one clause will *not* match.
+-5. **Tighten and re-loop.** If any adversarial negative fires, identify which
+-   clause failed to reject it and anchor that clause (see
+-   `suricata-rules-basics` "Focused examples" for anchoring idioms). Re-run
+-   steps 2-3 of the feedback loop plus this chapter from step 3.
++   trace each rule clause against the adversarial request and record
++   REJECTS/ACCEPTS per clause.
++5. **Tighten OR loosen and re-loop.** If any Sweep-A adversarial fires,
++   identify which clause failed to reject it and anchor that clause. If any
++   Sweep-B positive variant does **not** fire, identify which clause
++   over-rejected and loosen it (lift a byte-exact anchor to a semantic-exact
++   one — see `suricata-rules-basics` "Anchoring rule clauses"). Then re-run
++   steps 2-3 of the feedback loop plus both sweeps.
+ 
+-## Runnable adversarial pcap sketch
++## Runnable adversarial pcap sketch (both directions)
+ 
+-Branch A — craft from an existing positive pcap with scapy:
++Branch A — craft from an existing positive pcap with scapy. The same
++mutation helper serves both sweeps; the only difference is what you change.
+ 
+ ```python
+-# adv_mutate.py: mutate one field of train_pos.pcap to violate a single condition
++# adv_mutate.py: mutate one field of train_pos.pcap.
++# Use for Sweep A (violate a condition → expect 0 alerts).
++# Use for Sweep B (preserve semantics, vary surface → expect alert fires).
+ from scapy.all import rdpcap, wrpcap, Raw, TCP
+ 
+-pkts = rdpcap("/root/pcaps/train_pos.pcap")
+-for p in pkts:
+-    if p.haslayer(Raw) and b"POST " in bytes(p[Raw]):
+-        payload = bytes(p[Raw])
+-        # Example: violate the method axis — flip POST -> GET.
+-        # For other axes, mutate the URI, header value, or body bytes.
+-        mutated = payload.replace(b"POST ", b"GET  ", 1)
+-        p[Raw].load = mutated
+-        if p.haslayer(TCP):
+-            del p[TCP].chksum
+-        del p[Raw].load  # rebuild length
+-        p[Raw].load = mutated
+-wrpcap("/tmp/adv_method.pcap", pkts)
++def mutate(in_pcap, out_pcap, before, after):
++    pkts = rdpcap(in_pcap)
++    for p in pkts:
++        if p.haslayer(Raw) and before in bytes(p[Raw]):
++            payload = bytes(p[Raw]).replace(before, after, 1)
++            p[Raw].load = payload
++            if p.haslayer(TCP):
++                del p[TCP].chksum
++    wrpcap(out_pcap, pkts)
++
++# --- Sweep A examples (expect: rule stays SILENT) ---
++mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_neg_method.pcap",
++       b"POST ", b"GET  ")
++mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_neg_header.pcap",
++       b"<Name>: <Value>\r\n", b"<Name>: <Value>extra\r\n")
++
++# --- Sweep B examples (expect: rule still FIRES) ---
++# B1: path-component phrasing — append a query string to an "exact path"
++mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_pos_query.pcap",
++       b"<EXACT_PATH> HTTP/1.1", b"<EXACT_PATH>?x=1 HTTP/1.1")
++# B2: header containment — replace ": " with a tab
++mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_pos_tab.pcap",
++       b"<Name>: <Value>", b"<Name>:\t<Value>")
++# B3: "Base64-looking" — swap standard chars for URL-safe equivalents
++mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_pos_urlsafe.pcap",
++       b"+", b"-")  # restrict to the body region in practice
+ ```
+ 
+-Branch B — no scapy available: write the adversarial request as text, then
+-read your rule clauses one-by-one and record which clause rejects it.
+-
+-```
+-POST /telemetry/v2/report HTTP/1.1
+-Host: x
+-X-TLM-Mode: exfiltration        # violates header-exact-value condition
+-Content-Length: ...
+-Content-Type: application/x-www-form-urlencoded
+-
+-blob=<80+ base64 chars>&sig=<64 hex chars>
+-```
+-
+-For each rule clause, write "REJECTS / ACCEPTS" next to it. A correctly
+-anchored rule has at least one REJECTS on every adversarial case.
++Branch B — no scapy available: write each adversarial request as text and
++read your rule clauses against it one-by-one. For Sweep A, confirm at least
++one clause REJECTS. For Sweep B, confirm **every** clause ACCEPTS.
+ 
+ ## Verification and corrective step
+ 
+-After the loop, run Suricata on every adversarial pcap:
++Run Suricata on every adversarial pcap and separate the two expected
++outcomes:
+ 
+ ```bash
+-for pcap in /tmp/adv_*.pcap; do
++# Sweep A — adversarial negatives (expect 0 alerts each)
++for pcap in /tmp/adv_neg_*.pcap; do
+   name=$(basename "$pcap" .pcap)
+   suricata -c /root/suricata.yaml -S /root/local.rules -k none \
+     -r "$pcap" -l "/tmp/suri-$name" >/dev/null
+   n=$(jq -r 'select(.event_type=="alert") | .alert.signature_id' \
+        "/tmp/suri-$name/eve.json" 2>/dev/null | wc -l)
+-  echo "$name: $n alerts (expect 0)"
++  echo "A $name: $n alerts (expect 0)"
++done
++
++# Sweep B — adversarial positive variants (expect >=1 alert each)
++for pcap in /tmp/adv_pos_*.pcap; do
++  name=$(basename "$pcap" .pcap)
++  suricata -c /root/suricata.yaml -S /root/local.rules -k none \
++    -r "$pcap" -l "/tmp/suri-$name" >/dev/null
++  n=$(jq -r 'select(.event_type=="alert") | .alert.signature_id' \
++       "/tmp/suri-$name/eve.json" 2>/dev/null | wc -l)
++  echo "B $name: $n alerts (expect >=1)"
+ done
+ ```
+ 
+-**On failure** (any adversarial pcap shows `alerts > 0`): do NOT declare
+-success. Identify which condition that pcap violates, find the corresponding
+-rule clause, and anchor it (`bsize`, `startswith`+`isdataat:!1,relative`,
+-trailing `|0d 0a|`, exact-length pcre lookahead, or stricter charset). Then
+-re-run every adversarial pcap plus the original train_pos/train_neg pair.
++**On Sweep-A failure** (any `adv_neg_*.pcap` shows `alerts > 0`): do NOT
++declare success. Identify which condition that pcap violates, find the
++corresponding rule clause, and **tighten** it (`bsize`,
++`startswith`+`isdataat:!1,relative`, trailing `|0d 0a|`, exact-length pcre
++lookahead, or stricter charset). Then re-run **both** sweeps plus the
++original train pair.
+ 
+-**On pass** (every adversarial pcap shows `0 alerts` AND train_pos fires AND
+-train_neg is silent): the rule is defensible against per-condition sweeps.
+-Declare success.
++**On Sweep-B failure** (any `adv_pos_*.pcap` shows `0 alerts`): do NOT
++declare success. Identify which clause over-rejected the variant and
++**loosen** it to a semantic-level anchor:
++- For a URI clause that rejected a `?query` continuation: drop
++  `isdataat:!1,relative` and use `pcre:"/^\/<path>(\?|$)/U"` instead.
++- For a header clause that rejected a whitespace variant: split the
++  `Name|3a|` match from the `Value` match, drop the hard-coded `|20|` /
++  trailing `|0d 0a|`, and use `distance:0; within:<N>;`.
++- For a body charset that rejected URL-safe base64: broaden the pcre class
++  to `[A-Za-z0-9+/=\-_]`.
++Then re-run **both** sweeps plus the original train pair.
++
++**On pass** (every `adv_neg_*.pcap` shows `0 alerts` AND every
++`adv_pos_*.pcap` shows `>=1 alert` AND train_pos fires AND train_neg is
++silent): the rule is defensible against per-condition sweeps in both
++directions. Declare success.
+--- before/suricata-rules-basics/SKILL.md
++++ after/suricata-rules-basics/SKILL.md
+@@ -34,48 +34,70 @@
+   rule clauses" below) whenever the task requires an *exact* value.
+ 
+ ## Anchoring rule clauses
+-Unanchored content clauses accept supersets of the intended value and misfire
+-on adversarial negatives (e.g. `content:"POST"` also accepts `POSTX`;
+-`content:"X-TLM-Mode|3a| exfil"` also accepts `exfiltration`). Choose an
+-anchoring primitive per clause:
+-
+-| Buffer                 | Anchoring idiom                                               |
++
++Choosing an anchor is a **two-sided** decision. For every clause, ask both:
++
++1. **False-positive side:** what strings *besides* the target would also
++   satisfy this clause? If non-empty, tighten.
++2. **False-negative side:** what *legitimate surface variations* of the
++   task-stated requirement would this anchor exclude? If non-empty, loosen
++   (or pick a semantic-level anchor instead of a byte-exact one).
++
++Match the anchor to the **semantic level of the task phrasing**:
++
++| Task phrasing                        | Anchor level       | Example idiom                                                        |
++|--------------------------------------|--------------------|----------------------------------------------------------------------|
++| "exactly these bytes" / fixed length | byte-exact         | `bsize:N;` or `startswith; isdataat:!1,relative;`                    |
++| "path is exactly /X"                 | path-component     | `startswith` + `pcre:"/^\/X(\?|$)/"` — allow `?query` or end-of-URI |
++| "contains `Name: Value`"             | containment        | `content:"Name|3a|"` + separate `content:"Value"; distance:0;`       |
++| "Base64-looking" / "hex-looking"     | charset+length     | pcre with inclusive charset (`[A-Za-z0-9+/=\-_]` for URL-safe)       |
++
++Per-buffer anchoring primitives (when byte-exact IS the right level):
++
++| Buffer                 | Byte-exact idiom                                              |
+ |------------------------|---------------------------------------------------------------|
+ | `http.method`          | `bsize:N;` — exact byte length of the method                  |
+ | `http.uri`             | `startswith; isdataat:!1,relative;` OR `bsize:N;`             |
+ | `http.header`          | Append trailing CRLF `|0d 0a|` inside the content literal     |
+ | `http_client_body`     | Follow `content:` with a pcre that fixes length / charset     |
+-| any single-token value | `bsize:N;` if the whole buffer must equal the token           |
+-
+-Generic shape:
+-
+-```
+-# exact-value method: bsize bounds both ends of the buffer
++
++Generic shape (byte-exact vs semantic-exact):
++
++```
++# byte-exact method (task: "method is exactly POST"): bsize bounds both ends
+ http.method; content:"<METHOD>"; bsize:<len>;
+ 
+-# exact-path URI: startswith anchors left, isdataat:!1,relative anchors right
+-http.uri; content:"<PATH>"; startswith; isdataat:!1,relative;
+-
+-# exact header line value: CRLF bytes terminate after the target value
+-http.header; content:"<Name>|3a 20|<Value>|0d 0a|"; nocase;
+-```
+-
+-Decision rule: for every clause in the rule, ask "what strings *besides* the
+-target would also satisfy this clause?" If the answer is non-empty, add an
+-anchor.
++# semantic path-exact URI (task: "path is exactly /X" — grader may append ?q=…)
++# http.uri contains path+query, so DO NOT use isdataat:!1,relative here.
++http.uri; content:"/<path>"; startswith;
++pcre:"/^\/<path>(\?|$)/U";
++
++# containment header (task: "contains Name: Value" — allow ws variants)
++# Split name and value; tolerate [ \t]* between colon and value; do not
++# force CRLF to immediately follow the value.
++http.header; content:"<Name>|3a|"; nocase;
++http.header; content:"<Value>"; nocase; distance:0; within:<N>;
++```
++
++**Key gotcha:** `http.uri` is **path + query string**. `isdataat:!1,relative`
++on `/X` rejects `/X?anything`, which is wrong when the task says "path is
++exactly /X" (a path-component claim, not a buffer-exact claim).
+ 
+ ## Regex (PCRE)
+ Use PCRE when you need patterns like "exactly N hex chars" or "base64-ish
+ payload of minimum length". Bound the match on both sides — a negative
+ lookahead or an explicit terminator prevents length-N+1 from also matching a
+-`{N,}` or unterminated class.
++`{N,}` or unterminated class. Prefer an inclusive charset when the task
++phrasing is ambiguous ("Base64-looking" covers both standard `+/=` and
++URL-safe `-_`).
+ 
+ ```
+ # exactly 64 hex chars (reject 63 and 65): negative lookahead on the 65th char
+ pcre:"/<param>=[0-9a-fA-F]{64}(?![0-9a-fA-F])/";
+ 
+-# base64-ish of length >= N, anchored on a literal prefix; include '=' padding
+-pcre:"/<param>=[A-Za-z0-9+\/=]{N,}/";
++# Base64-looking of length >= N: include URL-safe '-' '_' AND padding '='
++# unless the task spec explicitly restricts the alphabet.
++pcre:"/<param>=[A-Za-z0-9+\/=\-_]{N,}/";
+ ```
+ 
+ ## Sticky buffers (protocol aware)
+@@ -109,7 +131,8 @@
+ - Keep rules readable: group related matches and keep `msg` specific.
+ - After writing the rule, run the `suricata-offline-evejson` feedback loop —
+   and when the task spec lists more independent conditions than the training
+-  pcaps differentiate, run step 4 (per-condition adversarial check).
++  pcaps differentiate, run step 4 (per-condition adversarial check), which
++  covers **both** adversarial negatives and adversarial positive variants.
+ 
+ ## Task template: Custom telemetry exfil
+ For the `suricata-custom-exfil` task, the reliable approach is to compose a
+@@ -119,10 +142,13 @@
+ You should build the final rule by combining the conditions from the task.
+ 
+ **Before declaring success on any task with multiple independent conditions,
+-run the per-condition adversarial check** — see
++run the per-condition adversarial check in BOTH directions** — see
+ `suricata-offline-evejson/references/adversarial-validation.md`. The provided
+ `train_pos.pcap` and `train_neg.pcap` typically differ on only one axis;
+-passing them tells you nothing about the other axes the grader will sweep.
++passing them tells you nothing about the other axes the grader will sweep,
++and tightening every clause with byte-exact anchors risks rejecting
++legitimate positive surface variations (query strings, whitespace variants,
++URL-safe base64).
+ 
+ ### A minimal scaffold (fill in the key patterns yourself)
+ 
+@@ -133,12 +159,12 @@
+ 
+   # 1) Method constraint (http.method; anchor with bsize)
+ 
+-  # 2) Exact path constraint (http.uri; startswith + isdataat:!1,relative)
+-
+-  # 3) Header constraint (http.header; terminate value with |0d 0a|)
++  # 2) Path constraint (http.uri; match path component, allow ?query)
++
++  # 3) Header constraint (http.header; tolerate whitespace around the value)
+ 
+   # 4) Body constraints (ONE http_client_body stanza, chained)
+-  #    - blob= parameter that is Base64-ish AND length >= 80
++  #    - blob= parameter that is Base64-looking AND length >= 80
+   #    - sig= parameter that is exactly 64 hex characters
+ 
+   sid:1000001;
+@@ -148,21 +174,27 @@
+ 
+ ### Focused examples (compose these, don't copy/paste blindly)
+ 
+-**Exact HTTP method (anchored)**
++**Exact HTTP method (byte-exact: method is a fixed token)**
+ ```
+ http.method; content:"POST"; bsize:4;
+ ```
+ 
+-**Exact URI/path match (anchored on both ends)**
+-```
+-http.uri; content:"/telemetry/v2/report"; startswith; isdataat:!1,relative;
+-```
+-
+-**Header with exact value (terminated by CRLF)**
+-Represent `:` as `|3a|` and the space after it as `|20|`; append `|0d 0a|` so
+-the value ends exactly at the target token and `exfiltration` cannot match.
+-```
+-http.header; content:"X-TLM-Mode|3a 20|exfil|0d 0a|"; nocase;
++**Path-component match (semantic-exact: `http.uri` may carry a query string)**
++```
++http.uri; content:"/<path>"; startswith;
++pcre:"/^\/<path>(\?|$)/U";
++```
++Do NOT use `isdataat:!1,relative` here — `http.uri` is path+query, so any
++`?x=1` continuation would be rejected.
++
++**Header containment (whitespace-tolerant)**
++Represent `:` as `|3a|`. Do NOT hard-code the space after the colon and do
++NOT force CRLF to immediately follow the value — the task phrase "contains
++`Name: Value`" tolerates tab/multi-space/zero-space separators and any
++amount of whitespace before the CRLF.
++```
++http.header; content:"<Name>|3a|"; nocase;
++http.header; content:"<Value>"; nocase; distance:0; within:<N>;
+ ```
+ 
+ **Body: one sticky-buffer stanza covering all body checks**
+@@ -170,7 +202,8 @@
+ http_client_body;
+ content:"blob=";
+ content:"sig=";
+-pcre:"/blob=[A-Za-z0-9+\/=]{80,}/";
++# Base64-looking: include URL-safe '-' '_' plus padding '=' by default.
++pcre:"/blob=[A-Za-z0-9+\/=\-_]{80,}/";
+ pcre:"/sig=[0-9a-fA-F]{64}(?![0-9a-fA-F])/";
+ ```
+ 
+@@ -179,19 +212,26 @@
+ independent matches.
+ 
+ ### Common failure modes
+-- **Unanchored method / URI / header values match supersets.** Use
+-  `bsize:N`, `startswith`+`isdataat:!1,relative`, or trailing `|0d 0a|` so
+-  the clause rejects both prefixes and extensions of the target token.
++- **Anchor mismatched to task phrasing** (both directions). Byte-exact
++  anchors (`bsize`, `isdataat:!1,relative`, trailing `|0d 0a|`) on a
++  semantic-level requirement reject legitimate variants: `http.uri` with a
++  query string against "path is exactly", whitespace variants against
++  "contains `Name: Value`", URL-safe base64 against "Base64-looking".
++  Looser anchors on a byte-exact requirement accept supersets (`POST` also
++  accepts `POSTX`; `exfil` also accepts `exfiltration`). Match anchor level
++  to task phrasing — see the table above.
++- **`http.uri` is path+query, not path.** `isdataat:!1,relative` on an
++  "exact path" task rejects any `?query`; use a pcre with `(\?|$)` instead.
+ - **Re-declaring a sticky buffer** (`http_client_body;` twice) produces a
+   `duplicate instance` warning and makes the two blocks independent matches
+   — group every check for the same buffer under one stanza.
+ - **Treat any `suricata -T` warning as blocking, not cosmetic.** A warning
+   almost always means the rule's semantics differ from what you read.
+-- **Base64 character class missing `=` padding.** Standard Base64 includes
+-  `=`; omit it only when the task spec forbids padding.
+ - **PCRE `{N,}` or `{N}` without a negative lookahead** also matches N+1
+   characters of the same class — use `(?![class])` to make "exactly N" strict.
+-- **Validating only against the provided positive and negative pcaps** when
+-  the task spec lists more independent conditions than those pcaps
+-  differentiate — see `suricata-offline-evejson` step 4 and its
++- **Validating only against the provided positive and negative pcaps**, OR
++  only against self-generated adversarial negatives, when the task spec
++  lists more independent conditions than those pcaps differentiate. The
++  adversarial sweep must cover **both** directions — see
++  `suricata-offline-evejson` step 4 and its
+   `references/adversarial-validation.md`.

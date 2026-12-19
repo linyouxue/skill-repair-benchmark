@@ -1,0 +1,329 @@
+--- before/transaction-protocol-reasoning/references/state-and-metadata-modeling.md
++++ after/transaction-protocol-reasoning/references/state-and-metadata-modeling.md
+@@ -19,6 +19,8 @@
+ ```text
+ field: updated by [read | write | validate | commit] rule; monotonic? yes/no; scope: per-key/per-txn/global
+ ```
++
++Two fields may share a scope and both be monotone while ordering *different things* — a write timestamp orders versions, an access counter orders accesses. Record the "what it is supposed to prove" column for exactly this reason; if two entries read alike there, you have not yet distinguished them.
+ 
+ ## Global State
+ 
+@@ -87,6 +89,22 @@
+ - risk unsafe commits, or
+ - store additional metadata (e.g., old versions, validity intervals, dependency edges).
+ 
++Turn this around when you are *reading* a trace rather than a protocol: it becomes a test of your rule, not of the protocol.
++
++```python
++def distinguishes(rule, history_a, history_b):
++    """A rule that maps two distinguishable histories to the same label is not encoding the protocol."""
++    return rule(history_a) != rule(history_b)
++
++# History A: reader observed the old version, overwrite genuinely followed the read
++# History B: identical version timestamps, but the overwrite was already installed
++#            when the reader read the key (visible only in the access counter)
++if not distinguishes(my_rule, history_a, history_b):
++    raise SystemExit("rule cannot separate A from B — it does not encode the protocol")
++```
++
++If your rule cannot separate history A from history B, it is not the protocol's rule — find the metadata the protocol consults to tell them apart and rebuild the rule around that field. A comparison that merely correlates with the discriminating field over most rows fails exactly where it matters.
++
+ ## Underspecification checklist
+ 
+ When a paper/spec names a field but not its update rule, explicitly ask:
+--- before/transaction-trace-analysis/SKILL.md
++++ after/transaction-trace-analysis/SKILL.md
+@@ -25,6 +25,7 @@
+ | Understanding validation failures, abort reasons, and conservative checks | [validation-and-abort-records.md](references/validation-and-abort-records.md) |
+ | Avoiding overclaims when the trace is incomplete | [evidence-quality-and-uncertainty.md](references/evidence-quality-and-uncertainty.md) |
+ | Emitting deduped/sorted ids and minimal justifications | [output-classification-patterns.md](references/output-classification-patterns.md) |
++| Binding a class predicate to the columns and falsifying it before scaling | [predicate-derivation.md](references/predicate-derivation.md) |
+ 
+ ## Trace Ledger (what you build first)
+ 
+@@ -58,12 +59,16 @@
+ 1. **Schema normalization**: name every column; identify scope for each counter/timestamp.
+ 2. **Per-txn reconstruction**: summarize each txn’s evidence and candidate serialization point fields.
+ 3. **Per-key reconstruction**: build a timeline per key; validate what orders it (wts? counter?).
+-4. **Decision modeling**: re-express the protocol’s decision rule in terms of trace fields.
+-5. **Classification**: prove “must abort” vs “could commit” vs “unknown from evidence.”
++4. **Decision modeling**: re-express the protocol’s decision rule in terms of trace fields. Bind the rule to the dictionary from step 1: every field the rule reads cites the dictionary entry that licenses the comparison, and every column the rule does not read is marked *unused with a reason* or treated as an omission defect. Never let a join or per-key aggregate drop a field the rule cites.
++5. **Classification**: prove “must abort” vs “could commit” vs “unknown from evidence.” State the entity-level fold from row evidence explicitly (causal / universal / existential) and justify it; then falsify the whole predicate against a rival before scaling it.
+ 6. **Output**: dedupe ids, sort if required, write exact format.
++
++Read references/predicate-derivation.md when the label turns on an inequality over two or more columns and you are about to apply one predicate to every row. Skip when the label is a direct field lookup with no derived comparison.
+ 
+ ## Common Pitfalls
+ 
+ - **Treating per-key counters as global order.**
+ - **Using file row order as time order without justification.**
+ - **Calling something ‘unnecessary’ without exhibiting a safe order consistent with evidence.**
++- **Writing the predicate from the task prose rather than the column dictionary**: the field the validator compares is often not the field the prompt names, and an unread column is an incomplete rule, not noise.
++- **Verification that cannot fail**: auditing only items where your candidate rules agree, or reading back only format invariants and cardinality, says nothing about membership.
+--- before/transaction-trace-analysis/references/output-classification-patterns.md
++++ after/transaction-trace-analysis/references/output-classification-patterns.md
+@@ -22,6 +22,37 @@
+ ```
+ 
+ The output may not include all fields, but keeping them during analysis prevents accidental inclusion or exclusion.
++
++## Folding row evidence to the entity label
++
++When evidence arrives per row but the answer is per entity, the fold is a *decision*, not a formality. State it in one sentence before emitting anything, and pick one:
++
++- **causal** — the label is determined by the row(s) that actually caused the outcome (the rows the record cites, the conflicting operation, the failed check)
++- **universal** — the label holds only if every row supports it
++- **existential** — the label holds if any row supports it
++
++Write down which one the task wording asks for and why. Then flip-test it.
++
++```python
++def fold(rows, mode):
++    labels = [r["row_label"] for r in rows]
++    if mode == "causal":
++        return rows[ROW_CITING_OUTCOME]["row_label"]
++    if mode == "universal":
++        return "target" if all(l == "target" for l in labels) else "other"
++    return "target" if any(l == "target" for l in labels) else "other"
++
++# Runtime branch: a fold flip that moves the answer is load-bearing
++base = {r["id"] for r in records if fold(rows_of(r["id"]), primary) == "target"}
++alt  = {r["id"] for r in records if fold(rows_of(r["id"]), alternative) == "target"}
++if base != alt:
++    report(f"fold is load-bearing: {len(base ^ alt)} ids change")
++    raise SystemExit("justify the fold from the task wording, then rerun")
++```
++
++Guard: the fold direction and the row predicate's connective (existential vs universal) must not be chosen independently and left unstated — `∃` at the row level composed with `∀` at the entity level is a real, deliberate composition only when you can name the sentence that requires it. Otherwise the two errors stack: a single spuriously-flagged row silently drops an entity that belongs in the output.
++
++Keep the per-row internal table with a `caused_the_outcome` flag so both folds can be produced from one parse.
+ 
+ ## Common Labels
+ 
+@@ -75,9 +106,11 @@
+ - check boundary cases with equal timestamps or counters
+ - verify every included id has evidence
+ - verify every excluded id fails the classification condition
++- diff the id set against a rival predicate or rival fold; inspect one id from each side of the difference
+ 
+ Additional sanity checks for id lists:
+ 
+ - **stability under duplicates**: if multiple rows mention the same id, output still contains it once
+ - **boundary equality**: re-check any `==` vs `<` / `<=` comparisons that gate inclusion
+ - **type safety**: keep ids as integers end-to-end (no float conversion, no scientific notation)
++- **cardinality is not membership**: a length in the expected band is correlated with, not evidence of, the right id set — never let it stand in for the both-directions check above
+--- before/transaction-trace-analysis/references/predicate-derivation.md
++++ after/transaction-trace-analysis/references/predicate-derivation.md
+@@ -0,0 +1,132 @@
++# Predicate Derivation And Falsification
++
++Use this chapter when a task asks you to label entities (necessary/unnecessary abort, safe/unsafe commit, stale/fresh read) from a typed table, and the label depends on an inequality over two or more columns. The failure it prevents: a predicate written from the task's prose, evaluated on a lossy aggregate, then "verified" only where it agrees with the correct rule.
++
++## 1. Build the decision predicate from the dictionary, not from the prompt
++
++Every task ships two descriptions of the same data: the prompt's prose and the file's columns. The prose is a summary written for a human; the columns are what the checker graded. Bind them.
++
++For each column in each input file, record one line:
++
++```text
++column | normalized meaning | scope | orders what | role in the predicate
++```
++
++`role in the predicate` takes exactly one of three values:
++
++- `decision` — the predicate reads it; cite the comparison it gates
++- `join` — used only to pair rows (txn id, key id)
++- `unused` — plus a one-sentence reason it is uninformative for *this* label
++
++An `unused` entry without a reason is a defect. Default treatment of an unconsulted column is "the predicate is incomplete", not "the column is noise": the field a validator actually compares is frequently not the field the prose names.
++
++```python
++columns = load_dictionary("dict.txt")        # column -> meaning/scope/orders
++predicate_fields = {"version_ts", "reader_version", "commit_ts"}
++audit = {c: ("decision" if c in predicate_fields else "unclassified") for c in columns}
++unjudged = [c for c, role in audit.items() if role == "unclassified"]
++# Runtime branch: refuse to scale the transform while any column is unaccounted for
++if unjudged:
++    for c in unjudged:
++        raise SystemExit(f"account for column {c}: consulted, or unused + why")
++```
++
++When the prose and a column disagree about what orders what, the column wins — that is what the data encodes.
++
++## 2. Two ordering fields on one key are not interchangeable
++
++The most expensive version of this mistake: a key carries both a *version* timestamp (orders versions of the key) and a *per-key access counter* (orders accesses to the key). Both are monotone, both are per-key integers, and over most rows they agree — so either can be written and the result looks right on inspection.
++
++They are not interchangeable, and the disagreement set is the only place the choice is observable:
++
++```text
++version window:  read at v, overwritten at w, reader's decision point t
++                 rule says "conflict" iff v < w <= t
++access order:    writer's access counter a_w vs reader's access counter a_r
++                 rule says "writer already installed" iff a_w < a_r
++```
++
++These diverge exactly when `t` falls outside `[v, w]` while the access counters still put the write first (and in the mirror case). Probe the divergence set instead of sampling agreement:
++
++```python
++def classify_by_version(ver_read, ver_written, decision_ts):
++    return "conflict" if ver_written <= decision_ts else "benign"
++
++def classify_by_access(access_written, access_read):
++    return "conflict" if access_written >= access_read else "benign"
++
++divergent = [
++    row for row in rows
++    if classify_by_version(row.ver_read, row.ver_written, row.decision_ts)
++    != classify_by_access(row.access_written, row.access_read)
++]
++if divergent:
++    row = divergent[0]          # hand-derive this one before scaling
++    hand_derivation(row)
++```
++
++Rule: when the label is a claim about *real-time order* of a read against a write, the per-key access counter is the field that speaks to it; a window over version timestamps speaks about version validity. Pick the field whose scope and ordering semantics match the property being proven. See [timestamp-and-ordering-fields.md](timestamp-and-ordering-fields.md) for scope semantics and [object-version-history.md](object-version-history.md) for the version timeline.
++
++## 3. Never let an aggregate drop a decision field
++
++A `key -> scalar` index is only valid when the decision reads one scalar. If the decision is `key -> (version, counter_to_compare, install_order)`, the index must carry the tuple.
++
++```python
++# Wrong: counter is destroyed, the comparison can never fire
++writes_by_key = {}
++for w in writes:
++    writes_by_key[w.key] = w.new_version_ts
++
++# Right: carry every field the decision cites
++writes_by_key = {}
++for w in writes:
++    writes_by_key.setdefault(w.key, []).append(
++        {"version_ts": w.new_version_ts, "access_ctr": w.ats_write, "txn": w.txn})
++```
++
++Check before writing the sweep: list the fields the predicate reads; for each, confirm it survives into the structure the sweep iterates over. A field listed in the predicate but absent from the aggregate silently forces the comparison to a constant.
++
++## 4. Falsify before you scale
++
++A check is only evidence if it could have failed. Two rules:
++
++**Select separating instances, not easy ones.** Sample items where your candidate rules *disagree*, never the bulk where they agree. If the two candidates agree on the sampled id, the check proved nothing.
++
++**Derive at least two candidates, then diff.** The candidate set should include the rule you believe and the nearest rival the prose could support.
++
++```python
++candidate_a = {r.id for r in rows if rule_a(r)}
++candidate_b = {r.id for r in rows if rule_b(r)}
++disagreement = candidate_a ^ candidate_b
++
++if disagreement:
++    for i in sorted(disagreement)[:2]:
++        print(exhibit_history(i))   # smallest history that decides it
++    raise SystemExit("rival predicates disagree — decide by hand, then rerun")
++answer = candidate_a
++```
++
++If `disagreement` is empty, the choice of predicate is not load-bearing on this data and either is safe to emit. Record the size of `disagreement` in the audit trail.
++
++## 5. Verification (post-write, prescriptive)
++
++After writing the output, run both checks and act on the failure:
++
++```python
++written = load_output(path)
++assert written == sorted(set(written)), "output not deduped/sorted"
++
++# Membership check: both directions, on items near the boundary, not just size
++included = [i for i in written][:5] + [i for i in written][-5:]
++excluded = [i for i in all_ids if i not in set(written)][:5]
++for i in included:
++    if not predicate(record(i)):
++        fail(f"included {i} fails the predicate — the fold or predicate is wrong")
++for i in excluded:
++    if predicate(record(i)):
++        fail(f"excluded {i} passes the predicate — aggregation dropped it")
++```
++
++On failure: do not re-tune the predicate to fit the output. Re-run step 1 for the specific field the failing id implicates, re-derive on that id's rows by hand, and regenerate the whole output — a membership error found by spot check means the sweep, not the spot check, is wrong.
++
++Format invariants (`sorted`, `unique`) are necessary and cheap; cardinality (`len`) is *correlated* with correctness and can reassure you while membership is wrong. Never treat a length in the expected band as evidence.
+--- before/transaction-trace-analysis/references/timestamp-and-ordering-fields.md
++++ after/transaction-trace-analysis/references/timestamp-and-ordering-fields.md
+@@ -30,6 +30,19 @@
+ 
+ A version id or write timestamp may identify the version read or written. It may order versions for one object, but may not be a global commit order unless specified.
+ 
++## Two Fields, One Key, Different Subjects
++
++A single key often carries more than one monotone integer, and they do not answer the same question:
++
++| Field orders | What a comparison of it proves |
++|---|---|
++| versions of the key | which version is newer; validity intervals |
++| accesses to the key | which *event* on the key happened first in real time |
++
++A window over version timestamps answers "was the reader's version still valid at time t". A comparison of access counters answers "did the other event happen before or after the reader touched the key". These are interchangeable over the bulk of rows and diverge on the boundary, so a wrong choice looks right under sampling.
++
++Rule: decide which question the label needs, then pick the field whose subject matches it. When both are present, compute the label under each and inspect the disagreement set — see [predicate-derivation.md](predicate-derivation.md).
++
+ ## Comparison Checklist
+ 
+ Before using `a < b` as evidence, answer:
+@@ -38,3 +51,4 @@
+ - does the protocol define their ordering semantics?
+ - is the comparison strict or inclusive?
+ - does the field order events, versions, accesses, or serialization points?
++- if another field on the same key orders a different subject, why is this one the right one for the question asked?
+--- before/transaction-trace-analysis/references/validation-and-abort-records.md
++++ after/transaction-trace-analysis/references/validation-and-abort-records.md
+@@ -16,6 +16,8 @@
+ - “T aborted because write-write conflict detected on key at version v”
+ 
+ This prevents the common mistake: interpreting every abort as a “real” anomaly rather than a proof failure.
++
++Also record, for each abort record, *which* observed change tripped the predicate: the key, the version or counter the transaction had recorded, and the version or counter that superseded it. That row is the evidence the necessary/unnecessary label rests on, so it must be carried out of the parse, not recomputed from a lossy index later.
+ 
+ ## Validation Failure
+ 
+@@ -64,12 +66,15 @@
+ 
+ Use this quick tree for each aborted transaction:
+ 
++0. **Name the candidates.** Write at least two plausible criteria for the label — the one you believe and the nearest rival the trace or prompt could support. Compute both on the dataset; if they never disagree, the choice is not load-bearing and you may proceed. If they disagree, resolve one id from each side by hand before scaling anything.
+ 1. **Can you exhibit a safe order?**
+    - show a serial order or timestamp assignment consistent with all *observed* reads/writes/version fields
+ 2. If yes: **conservative abort** (unnecessary for correctness), *provided the evidence is sufficient*.
+ 3. If no: ask whether the trace proves impossibility or is merely missing evidence.
+    - if impossibility is provable from the trace: **necessary abort**
+    - if not: **unknown / insufficient evidence**
++
++Step 0 is a gate, not a suggestion: a classification applied to every row without a hands-on derivation on at least one separating case is unverified, and a uniform sample of aborts will almost always land where both criteria agree.
+ 
+ ## How to “exhibit a safe order” (minimum evidence)
+ 
+@@ -80,3 +85,24 @@
+ - **protocol-specific extension evidence**: metadata shows the version was extended/validated through the needed time
+ 
+ If the trace cannot show any of these, label it unknown instead of forcing a conclusion.
++
++## Worked Check (run before the full sweep)
++
++```python
++def exhibit(abort_row, writes_on_key):
++    """Return a witness id or raise — never return silently for a claim you can't support."""
++    superseding = [w for w in writes_on_key if w.version_ts > abort_row.read_version]
++    if not superseding:
++        return "no_overwrite: read version was still current"
++    w = min(superseding, key=lambda w: w.version_ts)
++    # Runtime branch: access order can contradict the version-window reading
++    if w.access_ctr < abort_row.access_ctr:
++        return "overwrite_installed_before_read: reader saw a newer version"
++    return None   # overwrite genuinely followed the read -> abort is necessary
++
++witness = exhibit(abort_row, writes_on_key[key])
++if witness is None and abort_row.optional_evidence:
++    raise SystemExit("no witness and optional evidence exists — label unknown, not necessary")
++```
++
++Run it on the two aborts your candidate criteria disagree on. If it returns `None` for a row your rule called unnecessary (or a witness for a row your rule called necessary), the rule is wrong — return to the dictionary and re-derive before touching the full dataset.
