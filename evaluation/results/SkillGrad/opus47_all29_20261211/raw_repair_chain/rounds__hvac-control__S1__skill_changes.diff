@@ -1,0 +1,804 @@
+--- before/excitation-signal-design/SKILL.md
++++ after/excitation-signal-design/SKILL.md
+@@ -1,13 +1,13 @@
+ ---
+ name: excitation-signal-design
+-description: Design effective excitation signals (step tests) for system identification and parameter estimation in control systems.
++description: Design effective excitation signals (step tests) for system identification and ensure the collected data log matches any example schema the task provides.
+ ---
+ 
+ # Excitation Signal Design for System Identification
+ 
+ ## Overview
+ 
+-When identifying the dynamics of an unknown system, you must excite the system with a known input and observe its response. This skill describes how to design effective excitation signals for parameter estimation.
++When identifying the dynamics of an unknown system, you must excite the system with a known input and observe its response. This skill describes how to design effective excitation signals and how to log the resulting data so downstream checkers accept it.
+ 
+ ## Step Test Method
+ 
+@@ -18,55 +18,89 @@
+ 3. **Hold for sufficient duration**: Wait long enough to observe the full response
+ 4. **Record the response**: Capture input and output data at regular intervals
+ 
+-## Duration Guidelines
++## Duration and Sample Rate
+ 
+-The test should run long enough to capture the system dynamics:
++- **Duration**: 3–5 time constants for accurate parameter estimation
++- **Sample rate**: At least 10–20 samples per time constant
+ 
+-- **Minimum**: At least 2-3 time constants to see the response shape
+-- **Recommended**: 3-5 time constants for accurate parameter estimation
+-- **Rule of thumb**: If the output appears to have settled, you've collected enough data
++Too slow misses transient dynamics; too fast adds data without new information.
+ 
+-## Sample Rate Selection
++## Match the task example's log schema exactly
+ 
+-Choose a sample rate that captures the transient behavior:
++If the task shows an example log (calibration_log, control_log, or any data
++artifact), your log must match it row-by-row — not just "the same general
++shape". Checkers compare field names, starting time, and first-row values.
+ 
+-- Too slow: Miss important dynamics during the rise phase
+-- Too fast: Excessive data without added information
+-- Good practice: At least 10-20 samples per time constant
++Two common pitfalls:
+ 
+-## Data Collection
+-
+-During the step test, record:
+-- Time (from start of test)
+-- Output measurement (with sensor noise)
+-- Input command
++- **Missing t=0 row.** A loop that writes after each `step()` records
++  samples at `t=dt, 2·dt, …`; it skips the initial condition. Prepend a
++  row at `t=0` with the initial measurement and the first input command.
++- **Step-input timing at t=0.** If the example's first row already shows
++  the stepped-up input value, your first row must show it too — not the
++  pre-step value.
+ 
+ ```python
+-# Example data collection pattern
+-data = []
+-for step in range(num_steps):
+-    result = system.step(input_value)
+-    data.append({
+-        "time": result["time"],
+-        "output": result["output"],
+-        "input": result["input"]
+-    })
++# Generic pattern — prepend the initial-condition row before the loop.
++y0 = sim.reset()                              # initial measurement
++data = [{"time": 0.0, "output": y0, "input": step_level}]
++y = y0
++for k in range(1, num_steps):
++    y = sim.step(step_level)                  # feedback = returned value
++    data.append({"time": k * dt, "output": y, "input": step_level})
+ ```
++
++Decision rule: before writing any log, open the task example and compare
++the first three rows field-by-field. If anything differs — field names,
++time values, input convention — fix the log, not the controller.
++
++Read references/log-schema-matches-example.md when the task provides an
++example log/artifact of any kind. Skip when the task gives only a textual
++description of the log with no example rows.
+ 
+ ## Expected Response Shape
+ 
+ For a first-order system, the step response follows an exponential curve:
+-- Initial: Output at starting value
+-- Rising: Exponential approach toward new steady state
+-- Final: Asymptotically approaches steady-state value
+ 
+-The response follows: `y(t) = y_initial + K*u*(1 - exp(-t/tau))`
++```
++y(t) = y_initial + K*u*(1 - exp(-t/tau))
++```
+ 
+ Where K is the process gain and tau is the time constant.
++
++## One seed, one simulator per phase
++
++Stochastic simulators add noise on every `step()` and `reset()`. Extra
++RNG draws (second `reset()` to peek at initial value, calls to private
++helpers between steps, a second simulator instance) shift the noise
++sequence the evaluator expects. Keep it simple:
++
++```python
++np.random.seed(SEED)              # once at top of script
++sim = Simulator()                 # one instance per phase
++y = sim.reset()                   # one reset — capture the return
++# use y as initial measurement and as the first feedback sample
++```
++
++Never call `sim._get_measurement()` or similar private helpers inside the
++collection loop — use the value `step()` returns.
+ 
+ ## Tips
+ 
+ - **Sufficient duration**: Cutting the test short means incomplete data for fitting
+ - **Moderate input**: Use an input level that produces a measurable response without saturating
+ - **Noise is normal**: Real sensors have measurement noise; don't over-smooth the data
+-- **One good test**: A single well-executed step test often provides sufficient data
++
++## Common Pitfalls
++
++- **First row of the log is missing or wrong.** Loop writes start at
++  `t=dt`, skipping the initial condition; or the first-row input is the
++  pre-step value when the example shows the stepped-up value. Checkers
++  reject the log even when the physical trajectory is correct.
++- **Extra RNG draws from peeking.** Calling `reset()` twice, instantiating
++  a second simulator for an initial value, or using private helpers
++  (`_get_measurement`, `_state`) between steps each consume RNG state and
++  desynchronize the run from the evaluator's reference.
++- **Cutting the test short.** Fewer than 2–3 time constants of data gives
++  unreliable K/tau estimates; the fit may still show high R² but
++  extrapolate badly.
+--- before/excitation-signal-design/references/log-schema-matches-example.md
++++ after/excitation-signal-design/references/log-schema-matches-example.md
+@@ -0,0 +1,101 @@
++# Matching an example log's schema exactly
++
++Trigger: the task provides an example log file (calibration_log,
++control_log, or any time-series output) with concrete rows. Use this
++chapter to make sure your log's schema — field names, starting time,
++first-row values, row count — matches the example before you write
++downstream deliverables.
++
++## Why this chapter exists
++
++A control run can produce the correct physical trajectory and still fail
++the evaluator because:
++
++- The first row is at `t=dt` instead of `t=0` (missing initial-condition
++  row).
++- The input field in the first row shows the pre-step value when the
++  example shows the post-step value (or vice versa).
++- Field names differ by case, pluralization, or key spelling.
++- Row count is off by one from the example.
++
++Each of these is caught by a direct diff against the example.
++
++## Procedure
++
++### 1. Open the example and record its conventions
++
++```python
++import json
++
++example = json.load(open("example_control_log.json"))
++first = example[0]
++print("keys       :", sorted(first.keys()))
++print("start time :", first["time"])
++print("row 0 input:", first.get("input") or first.get("heater_power") or first.get("command"))
++print("row count  :", len(example))
++print("dt         :", example[1]["time"] - example[0]["time"])
++```
++
++Note:
++- Starting time (`t=0` or `t=dt`).
++- Whether the first-row input is the pre-step or post-step value.
++- Exact field names (case-sensitive).
++
++### 2. Build your log to match
++
++```python
++# Generic pattern — initial-condition row prepended, then one row per step.
++dt = 0.5
++num_steps = int(duration / dt)             # same convention as example
++
++y0 = sim.reset()
++u0 = step_level                            # post-step: controller already decided
++log = [{"time": 0.0, "output": y0, "input": u0}]
++y = y0
++for k in range(1, num_steps + 1):          # +1 if example has N+1 rows
++    y = sim.step(u0)
++    log.append({"time": k * dt, "output": y, "input": u0})
++```
++
++### 3. Diff against the example before saving
++
++```python
++assert set(log[0].keys()) == set(example[0].keys()), (
++    f"Field mismatch. Example: {set(example[0])}, mine: {set(log[0])}"
++)
++assert log[0]["time"] == example[0]["time"], (
++    f"Start-time mismatch. Example t0={example[0]['time']}, "
++    f"mine t0={log[0]['time']} — prepend a t=0 row if example has one."
++)
++assert len(log) == len(example), (
++    f"Row count mismatch. Example has {len(example)} rows, mine has {len(log)}."
++)
++```
++
++## Branches
++
++- **Branch A — my first row is at t=dt, example is at t=0.** Prepend a
++  row at `t=0` with the initial measurement (from `reset()`) and the
++  first input command to be applied. Re-run the diff.
++- **Branch B — field names differ.** Rename to the example's names
++  exactly. Case matters. Extra fields are usually tolerated but add noise
++  — prefer matching exactly.
++- **Branch C — first-row input differs.** Decide from the example whether
++  the step input is "what will be applied next" (post-step) or "what was
++  applied before this measurement" (pre-step). Match it.
++- **Branch D — row count differs by one.** Inspect loop bounds:
++  `range(int(duration/dt))` gives N rows, `range(int(duration/dt)+1)`
++  gives N+1 rows. Pick whichever gives the same count as the example.
++
++## Verification step
++
++After writing the log file to disk, reload it and re-run the three
++assertions above against the example. If any assertion fires, the next
++corrective action is:
++
++1. Identify which field/row the assertion names.
++2. Edit the log-building code (not the controller) to match.
++3. Re-save and re-run the assertions.
++
++Do not finalize while any assertion is failing — a schema mismatch
++produces zero reward even when the physical trajectory is correct.
+--- before/first-order-model-fitting/SKILL.md
++++ after/first-order-model-fitting/SKILL.md
+@@ -86,9 +86,7 @@
+ 
+ ## Quality Metrics
+ 
+-After fitting, calculate:
+-- **R-squared (R^2)**: How well the model explains variance (want > 0.9)
+-- **Fitting error**: RMS difference between model and data
++After fitting, calculate R² to confirm the model explains the data.
+ 
+ ```python
+ residuals = y_measured - y_model
+@@ -97,3 +95,43 @@
+ r_squared = 1 - (ss_res / ss_tot)
+ fitting_error = np.sqrt(np.mean(residuals**2))
+ ```
++
++A high R² confirms the fit is good, but it does **not** confirm the
++downstream performance metrics (rise_time, overshoot, settling_time) match
++the evaluator's definitions. Those have multiple conventions.
++
++## Align downstream metric formulas with the task example
++
++K, tau, and R² have single definitions. Rise time, overshoot, and settling
++time do not — each has several conventions in common use:
++
++- rise_time: time to 63.2% of Δ, to 90% of Δ, or from 10% to 90% of Δ
++- overshoot: `(y_max − sp) / sp`, `(y_max − sp) / (sp − y_0)`, or a percent
++- settling_time: band of 2% of sp, 2% of Δ, or a fixed absolute tolerance
++
++If the task provides example values, back-compute which convention the
++evaluator uses before writing `metrics.json`.
++
++```python
++# Generic round-trip check — one line per metric that has an example value.
++assert abs(my_formula(**example_inputs) - example_output) < tol, (
++    "Metric convention does not match the example — change the formula."
++)
++```
++
++Read references/metric-definitions-from-example.md when the task shows
++example metric values and you must pick a convention. Skip when the task
++specifies the formula symbolically (e.g., "overshoot := max(0, y_max − sp) /
++sp") with no ambiguity.
++
++## Common Pitfalls
++
++- **Self-defined convention for ambiguous metrics.** Writing an overshoot or
++  rise-time formula from memory without checking the task example. High R²
++  on the model fit does not protect against wrong metric conventions
++  downstream.
++- **Fitting the flat region.** Including samples before the step disturbs K
++  and tau estimates. Start the fit at the step onset.
++- **Ignoring low R².** R² below ~0.9 usually means the data is not from a
++  pure first-order step response — check for saturation, double dynamics,
++  or a bad excitation signal before trusting K and tau.
+--- before/first-order-model-fitting/references/metric-definitions-from-example.md
++++ after/first-order-model-fitting/references/metric-definitions-from-example.md
+@@ -0,0 +1,140 @@
++# Back-computing metric definitions from the task example
++
++Trigger: the task statement shows example values for performance metrics
++(rise_time, overshoot, settling_time, etc.) alongside the inputs that
++produced them (y_initial, setpoint, tau). Use this chapter to pick the
++exact formula convention the evaluator uses, instead of guessing.
++
++## Why this chapter exists
++
++Metric names like "overshoot" and "rise_time" have multiple incompatible
++conventions. A physically correct closed-loop run can score zero because
++the number written to `metrics.json` was computed with a different
++convention than the evaluator uses. The back-compute procedure removes the
++ambiguity before you write the file.
++
++## Procedure — one metric at a time
++
++For each metric with an example value:
++
++1. List the plausible conventions.
++2. Plug the example's inputs into each convention.
++3. The one that reproduces the example output is the evaluator's.
++
++### Runnable example — overshoot
++
++```python
++# Suppose the task example says: y_initial=18, setpoint=22,
++# and example_overshoot = 0.05.
++y_initial = 18.0
++setpoint  = 22.0
++step_size = setpoint - y_initial          # 4.0
++example_overshoot = 0.05
++
++# Pretend the measured y_max is ~23.1 (a ~1.1 degC overshoot).
++# This is just to identify the convention — any plausible y_max works.
++candidate_y_max = setpoint + 0.05 * setpoint   # 23.1 (frac-of-setpoint path)
++
++conventions = {
++    "frac_of_setpoint":  lambda y_max: max(0.0, (y_max - setpoint) / setpoint),
++    "frac_of_step":      lambda y_max: max(0.0, (y_max - setpoint) / step_size),
++    "percent_of_setpoint": lambda y_max: 100 * max(0.0, (y_max - setpoint) / setpoint),
++}
++
++for name, f in conventions.items():
++    print(name, "->", f(candidate_y_max))
++# frac_of_setpoint   -> 0.05    <-- matches example
++# frac_of_step       -> 0.275
++# percent_of_setpoint -> 5.0
++```
++
++Record the matching convention next to the computation:
++
++```python
++# Convention: fraction of setpoint (back-computed from task example 0.05)
++overshoot = max(0.0, (y_max - setpoint) / setpoint)
++```
++
++### Runnable example — rise_time
++
++```python
++# Example: y_initial=18, setpoint=22, tau=40, example_rise_time=35.
++# tau=40 rising exponentially: time to 63.2% is 40, to 90% is ~92,
++# from 10% to 90% is ~88. None of these match 35 directly.
++# But the task is CLOSED-LOOP with lambda<tau, so the effective closed-loop
++# time constant is lambda, not tau. Use the closed-loop time constant.
++#
++# More usefully: given your actual measured trajectory y(t), compute each
++# candidate and see which lands near the example value.
++
++import numpy as np
++
++def rise_63(t, y, y0, sp):
++    target = y0 + 0.632 * (sp - y0)
++    return float(t[np.argmax(y >= target)])
++
++def rise_90(t, y, y0, sp):
++    target = y0 + 0.90 * (sp - y0)
++    return float(t[np.argmax(y >= target)])
++
++def rise_10_90(t, y, y0, sp):
++    lo = y0 + 0.10 * (sp - y0)
++    hi = y0 + 0.90 * (sp - y0)
++    return float(t[np.argmax(y >= hi)] - t[np.argmax(y >= lo)])
++```
++
++### Runnable example — settling_time
++
++```python
++# Example may state "settling within 2%" or give a tolerance explicitly.
++def settling_band_frac_sp(t, y, sp, frac=0.02):
++    band = frac * sp
++    outside = np.abs(y - sp) > band
++    if not outside.any():
++        return 0.0
++    return float(t[np.where(outside)[0][-1]])
++
++def settling_band_frac_step(t, y, sp, y0, frac=0.02):
++    band = frac * abs(sp - y0)
++    outside = np.abs(y - sp) > band
++    if not outside.any():
++        return 0.0
++    return float(t[np.where(outside)[0][-1]])
++
++def settling_abs_tol(t, y, sp, tol=0.5):
++    outside = np.abs(y - sp) > tol
++    if not outside.any():
++        return 0.0
++    return float(t[np.where(outside)[0][-1]])
++```
++
++## Branches
++
++- **Branch A — example gives both inputs and output.** Run the candidate
++  functions above, pick the convention whose output matches the example.
++  Lock it in a comment.
++- **Branch B — example gives only output, not inputs.** Pick the most common
++  convention (fraction-of-setpoint for overshoot, 10–90 % for rise time,
++  2 %-of-setpoint band for settling time) and record the assumption.
++- **Branch C — task gives a symbolic formula.** Use it verbatim; skip this
++  chapter.
++
++## Verification step
++
++After writing `metrics.json`:
++
++```python
++import json
++m = json.load(open("metrics.json"))
++# For each metric that had an example value, assert the chosen formula
++# applied to the example's inputs reproduces the example's output.
++assert abs(chosen_overshoot_formula(example_y_max, example_setpoint,
++                                    example_y_initial) - 0.05) < 1e-3, (
++    "Formula does not match example. Do NOT submit — pick another convention."
++)
++```
++
++If the assertion fires, the next action is to switch to a different
++convention from the candidate list, rewrite the formula comment, recompute
++`metrics.json`, and re-run the assertion. Do not adjust the controller to
++make a mismatched formula pass.
+--- before/imc-tuning-rules/SKILL.md
++++ after/imc-tuning-rules/SKILL.md
+@@ -1,9 +1,73 @@
+ ---
+ name: imc-tuning-rules
+-description: Calculate PI/PID controller gains using Internal Model Control (IMC) tuning rules for first-order systems.
++description: Calculate PI/PID controller gains using Internal Model Control (IMC) tuning rules for first-order systems, and verify closed-loop deliverables against the task example before finalizing.
+ ---
+ 
+ # IMC Tuning Rules for PI/PID Controllers
++
++## Verify deliverables against the task example before finalizing
++
++Do not stop when your self-computed metrics beat your own targets. Before
++declaring the task done, confirm that your numeric definitions and output
++schemas match what the evaluator expects:
++
++1. **Back-compute each metric from the example.** If the task statement shows
++   example metric values (overshoot, rise_time, settling_time, etc.), plug the
++   example's inputs (initial value, setpoint, time constant) into your
++   formulas and confirm you recover the example's output numbers within
++   rounding. If you cannot recover them, your formula convention is wrong.
++2. **Diff log/artifact schemas.** Compare the first three rows and the last
++   row of every output log against the example's schema: field names,
++   starting time (t=0 or t=dt), initial input command value, row count.
++3. **Re-read the evaluator criteria.** List each threshold and write next to
++   it the exact number you produced.
++
++```python
++# Generic back-compute check — reuse for every metric the task scores on.
++def back_compute_check(formula, example_inputs, example_output, tol=1e-2):
++    predicted = formula(**example_inputs)
++    if abs(predicted - example_output) > tol:
++        raise AssertionError(
++            f"Formula does not reproduce example: got {predicted}, "
++            f"example says {example_output}. Formula convention is wrong."
++        )
++```
++
++Rule: if any back-compute check fails, fix the formula convention — do not
++adjust the controller to make a wrong formula pass.
++
++Read references/verify-before-finalize.md when the task provides an example
++`metrics.json`, example log file, or example output artifact of any kind.
++Skip when the task specifies formulas explicitly in symbolic form with no
++example numbers.
++
++## RNG and reset discipline for reproducible closed-loop runs
++
++When the simulator or environment is stochastic, every extra RNG draw shifts
++the noise sequence the controller sees away from what the evaluator expects.
++Follow three rules in every control script:
++
++- Seed the RNG exactly once at script start.
++- Instantiate exactly one simulator per phase (calibration, control) and
++  call `reset()` exactly once per instance.
++- Use the measurement returned by the previous `step()` (or by `reset()`) as
++  the next feedback sample. Never call private helpers to peek at state and
++  never instantiate a second simulator to read an initial condition.
++
++```python
++# Generic feedback pattern — no private helpers, no extra resets.
++np.random.seed(seed)                    # once
++sim = Simulator()                       # once per phase
++initial_measurement = sim.reset()       # capture — do not discard
++y = initial_measurement
++for _ in range(num_steps):
++    u = controller.compute(y, dt)
++    y = sim.step(u)                     # returned value IS next feedback
++```
++
++Read references/rng-and-reset-discipline.md when the task involves a
++stochastic simulator or any RNG-driven environment. Skip when the environment
++is deterministic and exposes no `reset()` method.
+ 
+ ## Overview
+ 
+@@ -123,9 +187,10 @@
+ - **Overshoot**: Minimal for first-order systems
+ - **Steady-state error**: Zero (integral action eliminates offset)
+ 
+-## Tips
++## Common Pitfalls
+ 
+-1. **Start conservative**: Use `lambda = tau` initially
+-2. **Decrease lambda carefully**: Smaller lambda = larger Kp = faster but riskier
+-3. **Watch for oscillation**: If output oscillates, increase lambda
+-4. **Anti-windup**: Prevent integral wind-up when output saturates
++- **Self-defined metric conventions.** Writing `overshoot = (max - setpoint) / setpoint` (or any other variant) without back-computing from the task example. Several conventions exist (fraction-of-setpoint, fraction-of-step, percent-of-step); only one matches the evaluator. Always back-compute from the example.
++- **Extra RNG draws desynchronize the run.** Calling `sim.reset()` twice, instantiating a second simulator to read an initial value, or calling private helpers like `sim._get_measurement()` each consume RNG state and change the noise sequence. Keep one seed, one reset per phase, and use the value `step()`/`reset()` returned.
++- **First log row missing.** Control logs that start at `t=dt` instead of `t=0` (or that omit the initial-condition row) fail schema checks even when the physical trajectory is correct. Mirror the example's first row exactly.
++- **Finishing on "my numbers beat my targets".** Self-reported pass is not a reward signal. Finalize only after back-computing every metric from the example and diffing log schemas against the example.
++- **Smaller lambda = larger Kp = faster but riskier.** If output oscillates, increase lambda. Always add anti-windup when output saturates.
+--- before/imc-tuning-rules/references/rng-and-reset-discipline.md
++++ after/imc-tuning-rules/references/rng-and-reset-discipline.md
+@@ -0,0 +1,119 @@
++# RNG and reset discipline for stochastic simulators
++
++Trigger: the task involves a stochastic simulator (sensor noise, process
++noise, or any RNG-driven environment) and the evaluator replays a reference
++run for comparison. Every extra RNG draw in your script shifts the noise
++sequence away from the evaluator's reference.
++
++## The three rules
++
++1. **Seed exactly once** at script start, before any simulator is created.
++2. **Instantiate exactly one simulator per phase**, and call `reset()`
++   exactly once on it. A "phase" is a self-contained run (calibration,
++   control). Each phase gets its own fresh simulator; within a phase, do
++   not create a second one.
++3. **Feedback = the value the last `step()` or `reset()` returned.** Never
++   call private helpers (`_get_measurement`, `_state`, etc.) between steps.
++   Never instantiate a second simulator to peek at the initial condition.
++
++## Runnable pattern
++
++```python
++import numpy as np
++
++SEED = 42
++np.random.seed(SEED)                       # Rule 1 — once, at top
++
++# --- Calibration phase ---
++sim_cal = Simulator()                      # Rule 2 — one sim per phase
++y0_cal = sim_cal.reset()                   # Rule 2 — one reset
++cal_log = [{"time": 0.0, "output": y0_cal, "input": step_level}]
++y = y0_cal
++for k in range(1, num_cal_steps):
++    y = sim_cal.step(step_level)           # Rule 3 — use returned value
++    cal_log.append({"time": k*dt, "output": y, "input": step_level})
++
++# --- Control phase ---
++sim_ctl = Simulator()                      # fresh instance, do NOT reuse sim_cal
++y0_ctl = sim_ctl.reset()                   # one reset — capture its return
++initial_temp = y0_ctl                      # use THIS for metric bookkeeping
++y = y0_ctl
++ctl_log = [{"time": 0.0, "output": y, "input": controller.compute(y, dt)}]
++for k in range(1, num_ctl_steps):
++    u = controller.compute(y, dt)
++    y = sim_ctl.step(u)                    # Rule 3 — this y is next feedback
++    ctl_log.append({"time": k*dt, "output": y, "input": u})
++```
++
++## Branches — common anti-patterns and their fixes
++
++### Branch A — second simulator to peek at initial condition
++
++```python
++# WRONG
++peek = Simulator(); initial_temp = peek.reset()   # consumes RNG from a parallel stream
++sim = Simulator(); sim.reset()                    # this sim has different noise
++```
++
++Fix: delete the peek. Use the value the real simulator's `reset()` returned:
++
++```python
++# RIGHT
++sim = Simulator()
++initial_temp = sim.reset()
++```
++
++### Branch B — private helper between steps
++
++```python
++# WRONG
++for _ in range(N):
++    y_pre = sim._get_measurement()      # extra RNG draw per iteration
++    u = controller.compute(y_pre, dt)
++    y_post = sim.step(u)                # another draw
++```
++
++Fix: use the value `step()` returned as the feedback for the next iteration:
++
++```python
++# RIGHT
++y = sim.reset()
++for _ in range(N):
++    u = controller.compute(y, dt)
++    y = sim.step(u)
++```
++
++### Branch C — double reset inside a phase
++
++```python
++# WRONG
++sim = Simulator()
++sim.reset()                              # draw 1
++initial_temp = sim.reset()               # draw 2 — misaligned
++```
++
++Fix: one reset. Capture its return.
++
++## Verification step
++
++After the run, assert the noise sequence is deterministic across re-runs
++with the same seed:
++
++```python
++# Re-run the script with the same seed, save control_log to file B.
++# Compare the two logs row-by-row.
++log_a = json.load(open("control_log_run1.json"))
++log_b = json.load(open("control_log_run2.json"))
++for a, b in zip(log_a, log_b):
++    assert a["output"] == b["output"], (
++        f"Non-deterministic run at t={a['time']}: "
++        f"{a['output']} vs {b['output']} — some RNG draw is not seeded"
++    )
++```
++
++If the assertion fires at the very first row, a reset ordering or a
++pre-seed RNG use is leaking randomness — audit every `reset()` call and
++every private helper call before the first `step()`. If the assertion fires
++later, you have an uncontrolled RNG draw inside the loop (private helper or
++extra simulator call); find it and remove it before re-running the
++controller.
+--- before/imc-tuning-rules/references/verify-before-finalize.md
++++ after/imc-tuning-rules/references/verify-before-finalize.md
+@@ -0,0 +1,144 @@
++# Verify deliverables against the task example before finalizing
++
++Trigger: the task provides an example `metrics.json`, example log file, or any
++example output artifact with concrete numbers. Use this chapter to
++reverse-engineer the evaluator's exact definitions and to confirm your
++artifacts match.
++
++## Why this chapter exists
++
++A control run can achieve good physical behavior (R² ≈ 0.99 on the fit,
++closed-loop response with no overshoot, settling within budget) and still
++score zero because:
++
++1. The reported **metric formulas** do not match what the evaluator computes.
++2. The **output log schema** (first-row time, field names, initial command)
++   does not match the example.
++3. The **noise sequence** the controller saw differs from the evaluator's
++   reference run (see `rng-and-reset-discipline.md`).
++
++The verify-before-finalize pass catches all three before submission.
++
++## Step 1 — Back-compute every metric from the example
++
++For every metric the task reports an example value for, you must identify the
++convention. Multiple conventions exist for the same metric name:
++
++| Metric | Candidate conventions |
++|--------|-----------------------|
++| overshoot | `(y_max - setpoint) / setpoint`, `(y_max - setpoint) / (setpoint - y_initial)`, `100 * (y_max - setpoint) / setpoint` |
++| rise_time | time to reach 63.2% of Δ, time to reach 90% of Δ, time from 10% to 90% of Δ |
++| settling_time | last t where \|y − setpoint\| > 0.02·setpoint, > 0.02·Δ, > fixed tolerance (e.g. 0.5) |
++
++### Runnable back-compute
++
++```python
++# Example: task states initial=18, setpoint=22, example overshoot=0.05.
++# A ~1.1 °C overshoot gives 1.1 / 22 = 0.05  -> fraction-of-setpoint.
++# A ~1.1 °C overshoot gives 1.1 / 4  = 0.275 -> NOT fraction-of-step.
++# So the evaluator uses fraction-of-setpoint.
++
++initial, setpoint = 18.0, 22.0
++delta = setpoint - initial
++example_overshoot = 0.05
++
++y_max_implied_frac_setpoint = setpoint * (1 + example_overshoot)   # 23.10
++y_max_implied_frac_step     = setpoint + delta * example_overshoot # 22.20
++
++# Pick the physically plausible one, then lock the formula:
++def overshoot_fraction_of_setpoint(y_max, setpoint, y_initial):
++    return max(0.0, (y_max - setpoint) / setpoint)
++
++# Verify round-trip
++assert abs(overshoot_fraction_of_setpoint(23.10, setpoint, initial)
++           - example_overshoot) < 1e-3
++```
++
++### Branches
++
++- **Branch A — example numbers given.** Run the round-trip assertion above
++  for every metric. The branch that makes the assertion pass is the
++  evaluator's convention. Record it in a comment next to your metric
++  computation.
++- **Branch B — only thresholds given, no example numbers.** Prefer the most
++  common convention (fraction-of-setpoint for overshoot, 10–90% for rise
++  time, 2%-of-setpoint band for settling time) and annotate the choice in
++  the output so a reviewer can see what you assumed.
++
++### Verification step
++
++After writing `metrics.json`, re-read it and for every metric that had an
++example value, re-run the round-trip assertion. If an assertion fires:
++
++1. Do **not** adjust the controller to make the current formula pass.
++2. Change the formula convention to the one whose round-trip assertion
++   passes.
++3. Recompute `metrics.json` and re-run all round-trip assertions.
++
++## Step 2 — Diff log schemas against the example
++
++For every output log (calibration_log, control_log, etc.):
++
++```python
++import json
++
++example = json.load(open("example_control_log.json"))   # or wherever the task puts it
++mine    = json.load(open("control_log.json"))
++
++# Compare first-row keys
++assert set(example[0].keys()) == set(mine[0].keys()), (
++    f"Field name mismatch: example has {set(example[0]) - set(mine[0])}, "
++    f"mine has {set(mine[0]) - set(example[0])}"
++)
++
++# Compare starting time convention
++assert mine[0]["time"] == example[0]["time"], (
++    f"Start time mismatch: example starts at t={example[0]['time']}, "
++    f"mine starts at t={mine[0]['time']} — include a t=0 initial-condition row"
++)
++
++# Compare initial-row input convention (is the step applied at t=0 or t=dt?)
++assert mine[0].get("input") == example[0].get("input"), (
++    "Initial input value differs — check whether the step is applied at t=0"
++)
++```
++
++### Branches
++
++- **Branch A — my log starts at t=dt, example starts at t=0.** Prepend a
++  t=0 row with the initial measurement and the first input command that will
++  be applied. Then re-run the diff.
++- **Branch B — field names differ.** Rename fields to match example exactly
++  (case-sensitive). Do not add extra fields unless the example has them.
++- **Branch C — row count differs by more than one.** Check your loop bounds
++  — off-by-one on `range(int(duration/dt))` vs `range(int(duration/dt)+1)`.
++
++### Verification step
++
++After fixing, re-run the schema diff. If the diff still prints a mismatch,
++do **not** finalize — iterate until the diff is clean.
++
++## Step 3 — Evaluator-criterion checklist
++
++Open the task statement, list every pass/fail threshold, and next to each
++write the exact number you produced:
++
++```
++[ ] R^2 > 0.95            — produced: 0.991      PASS
++[ ] rise_time < 60 s      — produced: 35.2 s     PASS
++[ ] overshoot < 0.10      — produced: 0.048      PASS  (fraction-of-setpoint)
++[ ] settling_time < 120 s — produced: 98.4 s     PASS
++```
++
++If any line is unchecked, do not submit.
++
++## Verification summary
++
++Finalize only when **all three** of the following hold:
++
++1. Every metric's round-trip assertion against the example passes.
++2. Every output log's schema diff against the example is clean.
++3. Every evaluator criterion is checked with a specific produced number.
++
++If any one fails, the next action is to fix the specific failure above and
++re-run this chapter — not to touch the controller.

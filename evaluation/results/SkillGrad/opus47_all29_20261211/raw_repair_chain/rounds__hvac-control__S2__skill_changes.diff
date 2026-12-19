@@ -1,0 +1,436 @@
+--- before/first-order-model-fitting/references/metric-definitions-from-example.md
++++ after/first-order-model-fitting/references/metric-definitions-from-example.md
+@@ -85,27 +85,52 @@
+ 
+ ### Runnable example — settling_time
+ 
++**Critical guard: settling_time is "last exit from the band AFTER the
++trajectory has first reached the setpoint", not "first entry into the band".
++For a sluggish response that approaches setpoint monotonically and never
++leaves the band once entered, a naive `np.where(outside)[0][-1]` scan from
++t=0 silently returns the first-entry time — a rise-time-like quantity. If
++your settling_time ever comes out numerically ≤ your rise_time, you have
++computed first-entry, not settling. Fix the formula, not the controller.**
++
++Candidate ordering guidance: when the setpoint and y_initial are close so
++that `0.02·sp` is smaller than typical sensor noise (e.g. sp=22,
++2%-of-sp = 0.44 while noise σ ≈ 0.1–0.3), the fraction-of-setpoint band
++becomes dominated by noise. In that regime, prefer `settling_abs_tol`
++(±0.5 absolute by common convention) or `settling_band_frac_step`
++(2% of Δ) over `settling_band_frac_sp`.
++
+ ```python
+-# Example may state "settling within 2%" or give a tolerance explicitly.
+-def settling_band_frac_sp(t, y, sp, frac=0.02):
+-    band = frac * sp
+-    outside = np.abs(y - sp) > band
++# All three candidates share the same guard: require the trajectory to
++# have first crossed (or reached >= 99% of) the setpoint before the band
++# test fires. If it never crossed, settling is undefined on this horizon —
++# return the full duration so the number is honestly out-of-budget, NOT
++# the first-entry time.
++
++def _first_cross_idx(y, sp, y0, frac=0.99):
++    """Index where y first reaches `frac` of the way from y0 to sp."""
++    target = y0 + frac * (sp - y0)
++    crossed = y >= target if sp >= y0 else y <= target
++    return int(np.argmax(crossed)) if crossed.any() else None
++
++def settling_abs_tol(t, y, sp, y0, tol=0.5):
++    outside = np.abs(y - sp) > tol
+     if not outside.any():
+-        return 0.0
+-    return float(t[np.where(outside)[0][-1]])
++        return 0.0                           # already inside band at t=0
++    cross = _first_cross_idx(y, sp, y0)
++    if cross is None:
++        return float(t[-1])                  # never reached sp — undefined
++    # Scan for last-exit only from the crossing point onward:
++    tail = outside[cross:]
++    if not tail.any():
++        return float(t[cross])               # entered band at crossing, stayed
++    return float(t[cross + int(np.where(tail)[0][-1])])
+ 
+ def settling_band_frac_step(t, y, sp, y0, frac=0.02):
+-    band = frac * abs(sp - y0)
+-    outside = np.abs(y - sp) > band
+-    if not outside.any():
+-        return 0.0
+-    return float(t[np.where(outside)[0][-1]])
++    return settling_abs_tol(t, y, sp, y0, tol=frac * abs(sp - y0))
+ 
+-def settling_abs_tol(t, y, sp, tol=0.5):
+-    outside = np.abs(y - sp) > tol
+-    if not outside.any():
+-        return 0.0
+-    return float(t[np.where(outside)[0][-1]])
++def settling_band_frac_sp(t, y, sp, y0, frac=0.02):
++    return settling_abs_tol(t, y, sp, y0, tol=frac * abs(sp))
+ ```
+ 
+ ## Branches
+@@ -132,9 +157,19 @@
+                                     example_y_initial) - 0.05) < 1e-3, (
+     "Formula does not match example. Do NOT submit — pick another convention."
+ )
++
++# Cross-metric sanity — see references/verify-before-finalize.md Step 1b
++# for the full block. Minimum required here:
++assert m["rise_time"] <= m["settling_time"], (
++    "rise_time > settling_time is impossible under any sensible convention. "
++    "Your settling_time is computing first-entry — switch to a guarded "
++    "formula that requires the trajectory to have first crossed sp."
++)
+ ```
+ 
+-If the assertion fires, the next action is to switch to a different
+-convention from the candidate list, rewrite the formula comment, recompute
+-`metrics.json`, and re-run the assertion. Do not adjust the controller to
+-make a mismatched formula pass.
++If the round-trip assertion fires, the next action is to switch to a
++different convention from the candidate list, rewrite the formula comment,
++recompute `metrics.json`, and re-run the assertion. Do not adjust the
++controller to make a mismatched formula pass. If the rise_time ≤
++settling_time assertion fires, the settling formula is wrong (first-entry
++masquerading as settle) — replace it with the guarded form above.
+--- before/imc-tuning-rules/SKILL.md
++++ after/imc-tuning-rules/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: imc-tuning-rules
+-description: Calculate PI/PID controller gains using Internal Model Control (IMC) tuning rules for first-order systems, and verify closed-loop deliverables against the task example before finalizing.
++description: Calculate PI/PID controller gains using Internal Model Control (IMC) tuning rules for first-order systems, size lambda against the evaluator's settling-time budget, and verify closed-loop deliverables against the task example before finalizing.
+ ---
+ 
+ # IMC Tuning Rules for PI/PID Controllers
+@@ -9,32 +9,33 @@
+ 
+ Do not stop when your self-computed metrics beat your own targets. Before
+ declaring the task done, confirm that your numeric definitions and output
+-schemas match what the evaluator expects:
++schemas match what the evaluator expects, AND that related metrics are
++internally consistent:
+ 
+ 1. **Back-compute each metric from the example.** If the task statement shows
+-   example metric values (overshoot, rise_time, settling_time, etc.), plug the
+-   example's inputs (initial value, setpoint, time constant) into your
+-   formulas and confirm you recover the example's output numbers within
+-   rounding. If you cannot recover them, your formula convention is wrong.
+-2. **Diff log/artifact schemas.** Compare the first three rows and the last
+-   row of every output log against the example's schema: field names,
+-   starting time (t=0 or t=dt), initial input command value, row count.
+-3. **Re-read the evaluator criteria.** List each threshold and write next to
+-   it the exact number you produced.
+-
+-```python
+-# Generic back-compute check — reuse for every metric the task scores on.
+-def back_compute_check(formula, example_inputs, example_output, tol=1e-2):
++   example metric values, plug the example's inputs into your formulas and
++   confirm you recover the example's output numbers.
++2. **Cross-metric consistency.** Assert `0 <= rise_time <= settling_time <=
++   duration` and `overshoot >= 0`. A `rise_time > settling_time` is ALWAYS
++   a formula bug (your settling formula is computing first-entry, not
++   last-exit) — fix the formula, do not re-tune.
++3. **Diff log/artifact schemas.** First three rows, last row, field names,
++   t=0 vs t=dt start, initial input command.
++4. **Criterion margin check.** For each threshold write `produced /
++   threshold`; any ratio above 0.9 is fragile — re-tune for headroom.
++
++```python
++# Generic back-compute + cross-metric check — reuse at the end of every run.
++def verify_metrics(formula, example_inputs, example_output, metrics, tol=1e-2):
+     predicted = formula(**example_inputs)
+-    if abs(predicted - example_output) > tol:
+-        raise AssertionError(
+-            f"Formula does not reproduce example: got {predicted}, "
+-            f"example says {example_output}. Formula convention is wrong."
+-        )
+-```
+-
+-Rule: if any back-compute check fails, fix the formula convention — do not
+-adjust the controller to make a wrong formula pass.
++    assert abs(predicted - example_output) < tol, "formula convention wrong"
++    rt, st, dur = metrics["rise_time"], metrics["settling_time"], metrics["duration"]
++    assert 0 <= rt <= st <= dur, f"inconsistent: rt={rt}, st={st}, dur={dur}"
++    assert metrics["overshoot"] >= 0, "overshoot sign/convention bug"
++```
++
++Rule: if any check fails, fix the formula convention or re-tune per Step 3
++— do not adjust the controller to make a wrong formula pass.
+ 
+ Read references/verify-before-finalize.md when the task provides an example
+ `metrics.json`, example log file, or example output artifact of any kind.
+@@ -102,49 +103,83 @@
+ - `Kd` = Derivative gain (zero for first-order)
+ - `lambda` = Desired closed-loop time constant (tuning parameter)
+ 
+-## Choosing Lambda (λ)
+-
+-Lambda controls the trade-off between speed and robustness:
+-
+-| Lambda | Behavior |
+-|--------|----------|
+-| `lambda = 0.1 * tau` | Very aggressive, fast but sensitive to model error |
+-| `lambda = 0.5 * tau` | Aggressive, good for accurate models |
+-| `lambda = 1.0 * tau` | Moderate, balanced speed and robustness |
+-| `lambda = 2.0 * tau` | Conservative, robust to model uncertainty |
+-
+-**Default recommendation**: Start with `lambda = tau`
+-
+-For noisy systems or uncertain models, use larger lambda.
+-For precise models and fast response needs, use smaller lambda.
++## Choose λ against the settling-time budget (before consulting the λ table)
++
++The evaluator's settling-time budget `T_s` dictates a λ ceiling. The IMC
++closed-loop response is first-order with time constant λ, so
++
++```
++expected_rise_time   ≈ 2.2 · λ      (10%→90% of Δ)
++expected_settle_time ≈ 4   · λ      (2% band)
++```
++
++Require 40 % headroom for noise, overshoot, and metric-convention slack:
++
++```
++4 · λ ≤ 0.6 · T_s      →      λ ≤ 0.15 · T_s
++```
++
++Starting rule (use this before touching the τ-based table below):
++
++```
++λ_start = max(0.1 · τ, 2 · dt, T_s / 8)
++```
++
++Only increase λ if the closed-loop oscillates or saturates persistently.
++**Do not raise λ as a workaround for saturation — add anti-windup first.**
++
++```python
++def choose_lambda(tau, dt, settling_budget):
++    lam = max(0.1 * tau, 2 * dt, settling_budget / 8.0)
++    ceiling = 0.15 * settling_budget
++    assert lam <= ceiling, (
++        f"lambda={lam:.3g} exceeds budget ceiling 0.15*T_s={ceiling:.3g}; "
++        "settle budget too tight relative to tau — cannot IMC-tune with "
++        "headroom, consider cascade or feedforward"
++    )
++    return lam
++```
++
++Decision rule: if after the control run `rise_time > 0.4 · T_s` OR
++`settling_time > 0.7 · T_s`, re-run with a smaller λ before submitting —
++you have no headroom against convention or noise.
++
++## Lambda table (use only after the budget check above passes)
++
++Lambda controls the trade-off between speed and robustness, parameterised
++on τ. Each row is only valid when the stated budget condition holds:
++
++| Lambda       | Behavior                                                                       |
++|--------------|--------------------------------------------------------------------------------|
++| `0.1 · τ`    | Very aggressive, fast but sensitive to model error                             |
++| `0.5 · τ`    | Aggressive — **only safe when settling budget T_s ≥ 4 · τ**                    |
++| `1.0 · τ`    | Moderate — **only safe when settling budget T_s ≥ 8 · τ**                      |
++| `2.0 · τ`    | Conservative, robust to model uncertainty — needs T_s ≥ 16 · τ                 |
++
++For noisy systems or uncertain models, use larger λ. For precise models and
++tight settling budgets, the budget rule above overrides this table.
+ 
+ ## Implementation
+ 
+ ```python
+-def calculate_imc_gains(K, tau, lambda_factor=1.0):
++def calculate_imc_gains(K, tau, lambda_cl):
+     """
+     Calculate IMC-tuned PI gains for a first-order system.
+ 
+     Args:
+         K: Process gain
+         tau: Time constant
+-        lambda_factor: Multiplier for lambda (default 1.0 = lambda equals tau)
++        lambda_cl: Desired closed-loop time constant (sized against T_s;
++                   see 'Choose λ against the settling-time budget' above)
+ 
+     Returns:
+         dict with Kp, Ki, Kd, lambda
+     """
+-    lambda_cl = lambda_factor * tau
+-
+     Kp = tau / (K * lambda_cl)
+     Ki = Kp / tau
+     Kd = 0.0
+ 
+-    return {
+-        "Kp": Kp,
+-        "Ki": Ki,
+-        "Kd": Kd,
+-        "lambda": lambda_cl
+-    }
++    return {"Kp": Kp, "Ki": Ki, "Kd": Kd, "lambda": lambda_cl}
+ ```
+ 
+ ## PI Controller Implementation
+@@ -189,8 +224,9 @@
+ 
+ ## Common Pitfalls
+ 
+-- **Self-defined metric conventions.** Writing `overshoot = (max - setpoint) / setpoint` (or any other variant) without back-computing from the task example. Several conventions exist (fraction-of-setpoint, fraction-of-step, percent-of-step); only one matches the evaluator. Always back-compute from the example.
++- **Self-defined metric conventions.** Writing `overshoot = (max - setpoint) / setpoint` (or any other variant), or `settling_time = last t outside band` scanned from t=0, without back-computing from the task example. Several conventions exist for each metric name; only one matches the evaluator. Always back-compute, and always assert `rise_time ≤ settling_time` — the reverse ordering is ALWAYS a formula bug (first-entry masquerading as settle), not a controller issue.
+ - **Extra RNG draws desynchronize the run.** Calling `sim.reset()` twice, instantiating a second simulator to read an initial value, or calling private helpers like `sim._get_measurement()` each consume RNG state and change the noise sequence. Keep one seed, one reset per phase, and use the value `step()`/`reset()` returned.
+ - **First log row missing.** Control logs that start at `t=dt` instead of `t=0` (or that omit the initial-condition row) fail schema checks even when the physical trajectory is correct. Mirror the example's first row exactly.
+-- **Finishing on "my numbers beat my targets".** Self-reported pass is not a reward signal. Finalize only after back-computing every metric from the example and diffing log schemas against the example.
+-- **Smaller lambda = larger Kp = faster but riskier.** If output oscillates, increase lambda. Always add anti-windup when output saturates.
++- **Finishing on "my numbers beat my targets".** Self-reported pass is not a reward signal. Finalize only after back-computing every metric, asserting cross-metric consistency, diffing log schemas, AND checking each criterion's margin (ratio ≤ 0.9) against evaluator thresholds.
++- **λ sized against τ alone, ignoring the settling budget.** Picking `λ = 0.5·τ` or `λ = τ` from the table without first checking `4·λ ≤ 0.6·T_s` yields a response that consumes most of the budget rising, with no headroom for the settling tail or convention slack. Apply the budget rule first; consult the τ-table only when it is compatible.
++- **Raising λ to cure saturation.** Larger λ reduces Kp but also slows the loop below budget. Saturation is cured by anti-windup (clamp integral when the output clips), not by detuning.
+--- before/imc-tuning-rules/references/verify-before-finalize.md
++++ after/imc-tuning-rules/references/verify-before-finalize.md
+@@ -12,12 +12,17 @@
+ score zero because:
+ 
+ 1. The reported **metric formulas** do not match what the evaluator computes.
+-2. The **output log schema** (first-row time, field names, initial command)
++2. Related metrics are **internally inconsistent** (e.g., rise_time >
++   settling_time), revealing a wrong convention that a per-metric
++   round-trip did not catch.
++3. The **output log schema** (first-row time, field names, initial command)
+    does not match the example.
+-3. The **noise sequence** the controller saw differs from the evaluator's
++4. The **noise sequence** the controller saw differs from the evaluator's
+    reference run (see `rng-and-reset-discipline.md`).
+-
+-The verify-before-finalize pass catches all three before submission.
++5. Produced metrics pass by a **narrow margin** (<10 %) that collapses
++   under a convention shift the agent did not anticipate.
++
++The verify-before-finalize pass catches all five before submission.
+ 
+ ## Step 1 — Back-compute every metric from the example
+ 
+@@ -28,7 +33,7 @@
+ |--------|-----------------------|
+ | overshoot | `(y_max - setpoint) / setpoint`, `(y_max - setpoint) / (setpoint - y_initial)`, `100 * (y_max - setpoint) / setpoint` |
+ | rise_time | time to reach 63.2% of Δ, time to reach 90% of Δ, time from 10% to 90% of Δ |
+-| settling_time | last t where \|y − setpoint\| > 0.02·setpoint, > 0.02·Δ, > fixed tolerance (e.g. 0.5) |
++| settling_time | last t where \|y − setpoint\| > 0.02·setpoint, > 0.02·Δ, > fixed tolerance (e.g. 0.5) — **with the guard that the trajectory must first cross setpoint** |
+ 
+ ### Runnable back-compute
+ 
+@@ -75,6 +80,52 @@
+    passes.
+ 3. Recompute `metrics.json` and re-run all round-trip assertions.
+ 
++## Step 1b — Cross-metric consistency
++
++Per-metric round-trip only catches conventions for metrics whose example
++value you have. A wrong convention on a metric with no example value
++(settling_time is the common offender) escapes that check. Catch it with
++cross-metric sanity assertions.
++
++```python
++import json
++m = json.load(open("metrics.json"))
++
++rt = m["rise_time"]
++st = m["settling_time"]
++os = m["overshoot"]
++dur = m["duration"]   # or however the task names the simulated horizon
++
++assert rt >= 0,                       f"rise_time must be non-negative, got {rt}"
++assert st >= 0,                       f"settling_time must be non-negative, got {st}"
++assert os >= 0,                       f"overshoot is non-negative by convention, got {os}"
++assert rt <= st, (
++    f"rise_time={rt} > settling_time={st} is impossible under any sensible "
++    "settling definition. Your settling_time formula is computing FIRST-ENTRY, "
++    "not last-exit. Switch to a guarded formula (see "
++    "metric-definitions-from-example.md) that requires the trajectory to "
++    "have first reached setpoint before the band test fires."
++)
++assert st <= dur,                     f"settling_time={st} exceeds trace duration {dur}"
++assert all(np.isfinite([rt, st, os])), "a metric is NaN or inf"
++```
++
++### Branches
++
++- **Branch A — `rt > st` fires.** The settling formula is the one at fault.
++  Replace with the guarded form from `metric-definitions-from-example.md`
++  (settling_time section) and recompute. Do NOT re-tune the controller.
++- **Branch B — `os < 0` or `rt < 0` fires.** A sign/offset bug in the
++  formula. Re-read the convention and fix.
++- **Branch C — `st > dur` fires.** The response never actually settled;
++  the controller is too slow. Re-tune with smaller λ per
++  `imc-tuning-rules` budget rule before resubmitting.
++
++### Verification step
++
++Re-read `metrics.json` after any fix and re-run the whole assertion block.
++If any line still fires, do not finalize.
++
+ ## Step 2 — Diff log schemas against the example
+ 
+ For every output log (calibration_log, control_log, etc.):
+@@ -118,27 +169,48 @@
+ After fixing, re-run the schema diff. If the diff still prints a mismatch,
+ do **not** finalize — iterate until the diff is clean.
+ 
+-## Step 3 — Evaluator-criterion checklist
++## Step 3 — Evaluator-criterion checklist with margin
+ 
+ Open the task statement, list every pass/fail threshold, and next to each
+-write the exact number you produced:
+-
+-```
+-[ ] R^2 > 0.95            — produced: 0.991      PASS
+-[ ] rise_time < 60 s      — produced: 35.2 s     PASS
+-[ ] overshoot < 0.10      — produced: 0.048      PASS  (fraction-of-setpoint)
+-[ ] settling_time < 120 s — produced: 98.4 s     PASS
+-```
+-
+-If any line is unchecked, do not submit.
++write the exact number you produced AND the margin ratio `produced /
++threshold` (for "must be less than" thresholds; invert for "must be greater
++than"). Any margin above 0.9 is FRAGILE — a convention shift or noise
++realization can push it over.
++
++```
++[ ] R^2 > 0.95            — produced: 0.991      ratio: 0.991/0.95 = 1.04   OK
++[ ] rise_time  < 60 s     — produced: 35.2 s     ratio: 35.2/60  = 0.59     OK
++[ ] overshoot  < 0.10     — produced: 0.048      ratio: 0.048/0.10 = 0.48   OK
++[ ] settling_time < 120 s — produced: 98.4 s     ratio: 98.4/120 = 0.82     OK
++```
++
++### Branches
++
++- **Branch A — all ratios ≤ 0.9.** Submit.
++- **Branch B — any ratio in (0.9, 1.0).** FRAGILE. Re-tune (typically with a
++  smaller λ per `imc-tuning-rules` budget rule) to create headroom before
++  resubmitting. In particular, if `rise_time > 0.4 · settling_budget`,
++  decrease λ: the response is consuming most of the settle budget just
++  rising.
++- **Branch C — any ratio ≥ 1.0.** Fails that criterion. Fix the root cause
++  (controller tuning, metric convention, or log schema) and re-run the
++  entire verify pass from Step 1.
++
++### Verification step
++
++If you re-tuned in Branch B or Branch C, Step 1 and Step 1b must be re-run
++on the new metrics.json before resubmitting.
+ 
+ ## Verification summary
+ 
+-Finalize only when **all three** of the following hold:
+-
+-1. Every metric's round-trip assertion against the example passes.
+-2. Every output log's schema diff against the example is clean.
+-3. Every evaluator criterion is checked with a specific produced number.
++Finalize only when **all four** of the following hold:
++
++1. Every metric's round-trip assertion against the example passes (Step 1).
++2. The cross-metric consistency block passes (Step 1b).
++3. Every output log's schema diff against the example is clean (Step 2).
++4. Every evaluator criterion is checked with a specific produced number
++   AND a margin ratio ≤ 0.9 (Step 3).
+ 
+ If any one fails, the next action is to fix the specific failure above and
+-re-run this chapter — not to touch the controller.
++re-run this chapter — not to touch the controller unless Step 3 explicitly
++directs you to re-tune.
