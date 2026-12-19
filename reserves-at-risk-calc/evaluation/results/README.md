@@ -19,3 +19,8 @@
 SkillHone 和 MMG2Skill 的训练成绩各含第 5 轮选版评测与两次独立复跑。三个泛化组均独立运行，每组正确率按 129 项计算，三组测试均值按 387 项计算。MMG2Skill 训练第 3 次的中断和续跑合计 1 次。
 
 [逐次索引 CSV](runs.csv)记录分组、运行编号和证据路径，[汇总 JSON](summary.json)记录逐次正确数和均值。每次保留实际输出 Excel、评分、执行器记录、ACP、ATIF 与完整 LLM 请求响应。LLM 使用无损 XZ 压缩。
+
+<!-- skillopt-xhigh-20261219:reserves-at-risk-calc -->
+## SkillOpt GPT-5.2 xhigh（三组各3次）
+
+[完整结果与运行索引](methods/skillopt-gpt5.2-xhigh/README.md)。历史 high 训练选版，新增九次 xhigh 冻结 Skill 泛化测试，完整轨迹、评分及实际输出均随包提供。
