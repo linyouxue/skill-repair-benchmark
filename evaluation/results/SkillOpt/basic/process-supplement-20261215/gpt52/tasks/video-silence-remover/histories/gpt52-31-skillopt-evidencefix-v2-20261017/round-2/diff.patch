@@ -1,0 +1,427 @@
+--- before/energy-calculator/SKILL.md
++++ candidate/energy-calculator/SKILL.md
+@@ -27,6 +27,11 @@
+ - `--output`: Path to output JSON file
+ - `--window-seconds`: Window size for energy calculation (default: 1 second)
+ 
++
++  - Recommended values:
++    - `1.0`: Stable coarse analysis for long-form loudness trends.
++    - `0.25-0.5`: Better for pause/opening detection where pauses may only last 2-5 seconds.
++  - Smaller windows increase timestamp precision and typically improve downstream pause-detector recall and segment IoU, but may require stronger smoothing or merging of nearby detections.
+ ### Output Format
+ 
+ ```json
+@@ -49,6 +54,12 @@
+ 1. Load audio file
+ 2. Split into 1-second windows
+ 3. Calculate RMS energy for each window: `sqrt(mean(samples^2))`
++
++Window size directly affects temporal precision:
++- Larger windows (for example `1.0s`) produce smoother energy curves with less noise, but short pauses can be blurred together or shifted at boundaries.
++- Smaller windows (for example `0.25-0.5s`) improve pause sensitivity and boundary alignment for short 2-5s pauses, because detectors receive higher-resolution energy changes.
++- Higher-resolution energy can increase false positives from brief quiet words, breaths, or background fluctuations, so downstream detectors may need smoothing, hysteresis, or segment merging.
++
+ 4. Output array of energy values
+ 
+ ## Dependencies
+@@ -65,8 +76,30 @@
+     --output energies.json
+ ```
+ 
++
++### Higher-resolution example for pause detection
++
++For lecture or teaching videos with short pauses, use sub-second windows:
++
++```bash
++python3 /root/.claude/skills/energy-calculator/scripts/calc_energy.py \
++    --audio audio.wav \
++    --window-seconds 0.25 \
++    --output energies.json
++```
++
++This produces 4 energy samples per second, which helps downstream detectors:
++- detect brief 2-5s pauses more reliably
++- place cut boundaries closer to actual silence transitions
++- reduce under-segmentation where speech and silence share the same 1s bucket
++
++When using smaller windows, downstream pause detectors should usually merge adjacent low-energy spans separated by very short gaps (for example <0.5-1.0s).
+ ## Notes
+ 
+ - RMS energy correlates with perceived loudness
+ - Higher values = louder audio, lower values = quieter/silence
+ - Output can be used by opening-detector and pause-detector skills
++- `window_seconds` should match the detection goal:
++  - `1.0s` windows are usually sufficient for broad opening detection.
++  - `0.25-0.5s` windows are typically better for precise silence trimming and short-pause removal.
++- Higher-resolution energy often improves downstream recall and boundary IoU for pause detection, but detectors may need smoothing, rolling averages, or post-processing merges to avoid noisy micro-segments.
+--- before/pause-detector/SKILL.md
++++ candidate/pause-detector/SKILL.md
+@@ -83,8 +83,106 @@
+ | `min_duration` | Shorter pauses | Longer pauses only |
+ | `window_size` | Local context | Broader context |
+ 
++
++
++## Lecture Video Preset + Practical Tuning Loop (recommended for video-silence-remover)
++
++Lecture/teaching audio often has variable volume, quiet speech, and short pauses (2–5s). Use this loop to avoid **missed pauses (low recall)** and **borderline-speech false positives (low precision)**.
++
++### Starting preset (good first try)
++
++```bash
++python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
++  --energies energies.json \
++  --start-time 0 \
++  --threshold-ratio 0.45 \
++  --window-size 45 \
++  --min-duration 2 \
++  --output pauses.json
++```
++
++### Parameter sweep ranges (what to try next)
++
++Run a small sweep and inspect outputs; pick the setting that best matches your target segments.
++
++- `--threshold-ratio`: **0.35–0.60**
++  - Lower (0.35–0.45) = higher recall (detect more pauses) but risks cutting quiet speech.
++  - Higher (0.50–0.60) = higher precision (safer) but can miss 2–5s pauses.
++- `--window-size`: **20–60**
++  - Smaller = reacts faster to local changes; can be noisy.
++  - Larger = more stable across long lectures with drifting loudness.
++- `--min-duration`: **>= 2** (commonly 2–4)
++  - 2 = catches typical “thinking/board-writing” pauses.
++  - 3–4 = safer if you see many false positives.
++
++Suggested quick grid (keep it small):
++- threshold_ratio ∈ {0.40, 0.45, 0.50, 0.55}
++- window_size ∈ {30, 45, 60}
++- min_duration ∈ {2, 3}
++
++### How to diagnose and adjust
++
++Use these symptoms to decide what to change:
++
++**A) Missing obvious pauses (under-detection / low recall)**
++- Decrease `--threshold-ratio` (e.g., 0.50 → 0.45 → 0.40)
++- Increase `--window-size` if volume drifts over time (e.g., 30 → 45/60)
++- Keep `--min-duration` at 2 (don’t raise it while chasing recall)
++
++**B) Cutting into quiet speech (over-detection / low precision)**
++- Increase `--threshold-ratio` (e.g., 0.45 → 0.50 → 0.55)
++- Increase `--min-duration` (2 → 3 or 4) to drop short borderline segments
++- Consider reducing `--window-size` if the “local average” is too high due to nearby loud peaks
++
++### Quick inspection helpers
++
++Show longest detected pauses:
++```bash
++jq '.segments | sort_by(-.duration)[:15]' pauses.json
++```
++
++See count and total removed time:
++```bash
++jq '{n:(.segments|length), total:([.segments[].duration]|add)}' pauses.json
++```
+ ## Notes
+ 
+ - Requires energy data from energy-calculator skill
+ - Use --start-time to skip detected opening
+ - Local threshold adapts to varying speaker volume
++
++
++## Post-processing for Better IoU / Cleaner Cuts (merge + pad + drop)
++
++For evaluator-style matching (IoU-based) and smoother video edits, post-process detected pauses before cutting.
++
++### 1) Merge pauses separated by small gaps
++If two pauses are separated by a tiny gap (often a breath/noise spike), merge them to avoid rapid jump-cuts.
++
++- Merge gap threshold: **<= 0.5–1.0s**
++
++Rule: if `next.start - prev.end <= gap`, replace with `{start: prev.start, end: next.end}`.
++
++### 2) Optional padding to improve alignment
++Detectors often start/end slightly inside the true pause. Padding helps IoU.
++
++- Pad each segment by **0.2–0.5s** on both sides.
++- Cap padding so you do not clip speech:
++  - Do not pad across a non-silent region longer than your merge gap.
++  - Clamp to `[0, media_duration]`.
++
++Practical default: **pad=0.3s**, **cap=0.5s**.
++
++### 3) Drop micro / low-confidence segments
++To reduce false positives:
++- Drop segments shorter than your target (already controlled by `--min-duration`).
++- Also consider dropping segments very close to the threshold (if you track confidence externally) or segments that appear as single isolated dips.
++
++### 4) Opening interaction (avoid double-removal)
++If you also remove an opening segment (common in this benchmark), handle overlaps explicitly:
++
++- If a detected pause overlaps the opening removal interval, either:
++  - **clip** it to start at `opening_end`, or
++  - **discard** it if it lies fully inside the opening.
++
++This prevents double-counting removed time and avoids cutting away the first teaching words right after the opening.
+--- before/segment-combiner/SKILL.md
++++ candidate/segment-combiner/SKILL.md
+@@ -15,6 +15,40 @@
+ 
+ ## Usage
+ 
++
++
++## Recommended Normalization (best practice)
++
++When combining outputs from multiple detectors (e.g., **opening** + **pause** detectors), do **not** just concatenate lists. Normalize first to avoid fragmented/overlapping segments that hurt downstream cutting quality and IoU-based evaluation.
++
++### Normalization steps (endorsed)
++
++1. **Load all segments** from all inputs.
++2. **Coerce types**: ensure `start`/`end` are floats in seconds.
++3. **Clamp to media bounds**: `start = max(0, start)`, `end = min(video_duration, end)`.
++4. **Ensure valid intervals**: drop any segment where `end <= start`.
++5. **Optional padding** (seconds): expand cuts slightly to remove residual silence:
++   - `start = max(0, start - pad_start)`
++   - `end = min(video_duration, end + pad_end)`
++6. **Deduplicate & resolve detector overlap**:
++   - If you have an explicit opening segment, **remove or clip** pauses that fall **inside** the opening to avoid double-counting and fragmentation.
++7. **Sort by start time**.
++8. **Merge overlaps and near-adjacent segments** using a configurable **merge-gap** (seconds):
++   - If `next.start <= current.end + merge_gap`, merge into `[current.start, max(current.end, next.end)]`.
++9. **Drop tiny segments** below a minimum duration (e.g., `min_duration = 0.2–0.5s`), unless you intentionally want micro-cuts.
++10. **Recompute duration** for each output segment: `duration = end - start`.
++
++### Why this matters (IoU / precision / recall)
++
++- **merge-gap too small** → many small segments → lower IoU per segment and more false positives (precision drops).
++- **merge-gap too large** → merges across real teaching content → over-cutting (precision drops, content loss).
++- **padding too large** → cuts into speech around pauses (precision/content retention drops).
++- **no padding** → may leave short residual silence that looks like missed GT (recall drops).
++
++Typical starting points for lecture videos:
++- `merge_gap`: **0.3–1.0s**
++- `pad_start/pad_end`: **0.05–0.2s** (often pad end a bit more than start)
++- `min_duration`: **0.3–1.0s** (keep >2s pauses, drop micro noise)
+ ```bash
+ python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
+     --segments /path/to/segments1.json /path/to/segments2.json \
+@@ -58,6 +92,114 @@
+ 
+ ## Example
+ 
++
++### Example pipeline: combine `opening.json` + `pauses.json` into normalized `segments.json`
++
++Assume:
++- `opening.json` is from an opening detector (usually one segment starting at 0)
++- `pauses.json` is from a pause detector (many segments)
++
++```bash
++python3 - <<'PY'
++import json
++from math import isfinite
++
++opening_path = 'opening.json'
++pauses_path  = 'pauses.json'
++out_path     = 'segments.json'
++
++# Tunables
++MERGE_GAP   = 0.5   # seconds: merge segments separated by <= this gap
++MIN_DUR     = 0.5   # seconds: drop segments shorter than this after merging
++PAD_START   = 0.1   # seconds
++PAD_END     = 0.1   # seconds
++VIDEO_DUR   = None  # set if known; otherwise leave None to skip clamping
++
++opening = json.load(open(opening_path)).get('segments', [])
++pauses  = json.load(open(pauses_path)).get('segments', [])
++
++# helper: normalize numeric times
++def norm_seg(s):
++    st = float(s['start']); en = float(s['end'])
++    if not (isfinite(st) and isfinite(en)):
++        return None
++    if VIDEO_DUR is not None:
++        st = max(0.0, min(st, VIDEO_DUR))
++        en = max(0.0, min(en, VIDEO_DUR))
++    # optional padding
++    st = max(0.0, st - PAD_START)
++    en = en + PAD_END if VIDEO_DUR is None else min(VIDEO_DUR, en + PAD_END)
++    if en <= st:
++        return None
++    return {'start': st, 'end': en}
++
++segs = []
++for s in opening:
++    ns = norm_seg(s)
++    if ns: segs.append(ns)
++for s in pauses:
++    ns = norm_seg(s)
++    if ns: segs.append(ns)
++
++# filter/clip pauses inside opening (if opening exists)
++# Strategy: if a pause overlaps the opening interval, clip it to only the part AFTER opening.
++if segs and opening:
++    op = norm_seg(opening[0])
++    if op:
++        op_s, op_e = op['start'], op['end']
++        filtered = []
++        for s in segs:
++            # keep opening as-is
++            if s is op:
++                filtered.append(s)
++                continue
++            # if entirely inside opening, drop
++            if s['start'] >= op_s and s['end'] <= op_e:
++                continue
++            # if overlaps opening, clip to outside
++            if s['start'] < op_e and s['end'] > op_s:
++                # keep only the part after opening (most common desired behavior)
++                if s['end'] > op_e:
++                    s = {'start': max(s['start'], op_e), 'end': s['end']}
++                else:
++                    continue
++            if s['end'] > s['start']:
++                filtered.append(s)
++        segs = filtered
++
++# sort and merge with MERGE_GAP
++segs.sort(key=lambda x: x['start'])
++merged = []
++for s in segs:
++    if not merged:
++        merged.append(s)
++        continue
++    last = merged[-1]
++    if s['start'] <= last['end'] + MERGE_GAP:
++        last['end'] = max(last['end'], s['end'])
++    else:
++        merged.append(s)
++
++# drop tiny segments and compute duration
++out = []
++for s in merged:
++    dur = s['end'] - s['start']
++    if dur >= MIN_DUR:
++        out.append({'start': round(s['start'], 3), 'end': round(s['end'], 3), 'duration': round(dur, 3)})
++
++json.dump({'segments': out, 'total_segments': len(out),
++           'total_duration_seconds': round(sum(x['duration'] for x in out), 3)},
++          open(out_path, 'w'), indent=2)
++print('Wrote', out_path, 'segments=', len(out))
++PY
++```
++
++This produces a single `segments.json` that is:
++- sorted
++- non-overlapping (after merge)
++- de-fragmented (merge-gap)
++- free of tiny/noisy cuts (min duration)
++- consistent for downstream cutters and evaluators (durations recomputed)
+ ```bash
+ # Combine segments from multiple detectors
+ python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
+@@ -67,6 +209,8 @@
+ 
+ ## Notes
+ 
+-- Segments are sorted by start time
+-- Compatible with video-processor --remove-segments input
+-- All input files must have `segments` array
++- This tool **combines** segments; for best results in multi-detector workflows, apply the **normalization** steps above (merge overlaps/near-adjacent, drop tiny segments, optional padding, and resolve overlaps between detectors).
++- Always ensure output segments are **sorted**, **non-overlapping**, and have `duration = end - start`.
++- If you have both an **opening** detector and a **pause** detector, avoid double-removing by **dropping or clipping** pauses that fall inside the opening segment.
++- Compatible with `video-processor --remove-segments` input.
++- All input files must have a `segments` array.
+--- before/silence-detector/SKILL.md
++++ candidate/silence-detector/SKILL.md
+@@ -25,9 +25,9 @@
+ 
+ - `--energies`: Path to energy JSON file (from energy-calculator)
+ - `--output`: Path to output JSON file
+-- `--threshold-multiplier`: Energy threshold multiplier (default: 1.5)
+-- `--initial-window`: Seconds for baseline calculation (default: 60)
+-- `--smoothing-window`: Moving average window (default: 30)
++- `--threshold-multiplier`: Energy threshold multiplier (default: 1.5). For teaching videos with noisy/quiet intros, start at **1.7–2.3**.
++- `--initial-window`: Seconds for baseline calculation (default: 60). For lecture openings, use **20–60s** (avoid including early speech in the baseline).
++- `--smoothing-window`: Moving average window (default: 30). For lecture transitions, use **10–25s** (smaller reacts faster; larger is more stable).
+ 
+ ### Output Format
+ 
+@@ -54,6 +54,36 @@
+ 3. Apply smoothing with moving average
+ 4. Find where smoothed energy exceeds baseline x multiplier
+ 
++
++
++## Opening Detection Recipe (Teaching Videos / Noisy Room-Tone Intros)
++
++Teaching videos often start with a title slide or static frame plus HVAC/room tone, then a brief bump (chair noise) before sustained speech. A single threshold crossing can end the opening too early or too late.
++
++### Recommended starting preset
++
++- `--initial-window`: **30–45s**
++- `--smoothing-window`: **12–20s**
++- `--threshold-multiplier`: **1.8–2.2**
++
++Why: shorter `initial-window` reduces the chance the “baseline” includes early speech; moderate smoothing dampens brief bumps.
++
++### Safeguard heuristic: end on sustained non-silence
++
++When interpreting the detector’s transition point for an opening, use this rule to set the end boundary more safely:
++
++- Define a frame/second as “non-silent” when `smoothed_energy > baseline × threshold_multiplier`.
++- Choose the opening end as the **first time** you get **N consecutive seconds** of non-silence.
++  - Recommended: **N = 2–4 seconds** for lectures.
++
++This avoids ending the opening on a one-off spike (door click) and helps with “noisy intro then speech” patterns.
++
++### Plausibility limits + spot-check
++
++Before cutting video, sanity-check the predicted opening end:
++
++- Plausibility: typical lecture openings are often **5–120s**. If you see **>180s**, suspect mis-calibration.
++- Spot-check around the boundary: quickly listen or inspect energy in a small window (e.g., boundary ±5s) to ensure you are not cutting into the first spoken sentence.
+ ## Dependencies
+ 
+ - Python 3.11+
+@@ -73,11 +103,18 @@
+ 
+ ## Parameters Tuning
+ 
+-| Parameter | Lower Value | Higher Value |
+-|-----------|-------------|--------------|
+-| threshold_multiplier | More sensitive | More conservative |
+-| initial_window | Shorter baseline | Longer baseline |
+-| smoothing_window | Less smoothing | More smoothing |
++| Parameter | If opening is too short (misses intro) | If opening is too long (cuts into speech) |
++|-----------|----------------------------------------|------------------------------------------|
++| `threshold_multiplier` | Decrease slightly (e.g., 2.0 → 1.7) | Increase (e.g., 1.8 → 2.3–2.8) |
++| `initial_window` | Increase a bit if baseline is unstable (e.g., 20 → 40) | Decrease if baseline includes early speech (e.g., 60 → 20–30) |
++| `smoothing_window` | Increase to ignore brief spikes (e.g., 10 → 20–30) | Decrease to reduce detection lag (e.g., 30 → 10–15) |
++
++Ordered troubleshooting (recommended):
++1) Adjust `threshold_multiplier` first.
++2) If the opening boundary still looks wrong, adjust `initial_window` to ensure baseline is truly “pre-speech”.
++3) Use `smoothing_window` last to handle spikes vs. lag.
++
++Tip: For noisy room-tone intros, prefer **raising** `threshold_multiplier` and using the **sustained non-silence** rule (N consecutive seconds above threshold) before you consider very large smoothing windows.
+ 
+ ## Notes
+ 
+@@ -85,3 +122,13 @@
+ - Works best when initial period has distinctly lower energy
+ - Returns empty segments list if no clear transition found
+ - Output format compatible with segment-combiner
++
++
++## Quick Verification (recommended)
++
++To avoid cutting into early instruction, verify the transition point:
++
++- **Quick listen**: play 5–10 seconds before/after the detected `end`.
++- **Energy inspection**: print a small window of energies around the boundary (or plot) to confirm a sustained rise rather than a single spike.
++
++If you must choose conservatively, err on leaving **0.5–1.0s** extra before speech rather than risking removal of the first spoken words; you can later remove micro-gaps with pause detection.

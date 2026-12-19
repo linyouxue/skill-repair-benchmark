@@ -1,0 +1,89 @@
+--- a/pause-detector/SKILL.md
++++ b/pause-detector/SKILL.md
+@@ -26,7 +26,7 @@
+ - `--energies`: Path to energy JSON file (from energy-calculator)
+ - `--output`: Path to output JSON file
+ - `--start-time`: Start analyzing from this second (default: 0)
+-- `--threshold-ratio`: Detect pauses when `energy < local_avg * threshold_ratio` (default: 0.5). Higher values detect more pauses because more audio falls below the threshold; lower values are more conservative and keep more quiet speech.
++- `--threshold-ratio`: Detect pauses when `energy < local_avg * threshold_ratio` (default: 0.5). **Higher** ratios are **more aggressive** (the cutoff is higher, so more audio falls below it); **lower** ratios are **more conservative** (protects quiet speech). Tuning: start near **0.5**; increase toward **0.7** if pauses are missed; decrease toward **0.3** if quiet teaching content is being removed.
+ - `--min-duration`: Minimum pause duration in seconds (default: 2)
+ - `--window-size`: Local average window size (default: 30)
+ 
+@@ -95,4 +95,3 @@
+ - Requires energy data from energy-calculator skill
+ - Use --start-time to skip detected opening
+ - Local threshold adapts to varying speaker volume
+-- Preserve pauses whose duration equals `--min-duration`; the threshold is inclusive
+--- a/silence-detector/SKILL.md
++++ b/silence-detector/SKILL.md
+@@ -32,6 +32,8 @@
+ 
+ 
+ `threshold_multiplier`, `initial_window`, and `smoothing_window` interact during opening detection. The baseline energy is estimated from the first `initial_window` seconds, then compared against smoothed energy values. Larger `threshold_multiplier` values require a clearer energy increase before content is considered started, while larger `smoothing_window` values reduce short spikes but can delay the detected transition.
++
++ Increasing `initial_window` stabilizes the baseline estimate when openings contain intermittent noise or music, but overly large values can absorb quiet early speech into the baseline and push the transition later. Because thresholding is performed on smoothed energy rather than raw frames, the detected crossing reflects averaged energy over time instead of an instantaneous spike.
+ ### Output Format
+ 
+ ```json
+@@ -61,6 +63,8 @@
+ 
+ 
+ The moving average uses a centered interpretation of each valid smoothing window. The detected transition timestamp therefore corresponds to the center of the contributing `smoothing_window` on the original media timeline, not the leading edge of the averaging window.
++
++ Larger smoothing windows therefore introduce a predictable temporal offset: the reported boundary can appear later than the first audible teaching speech because the transition is aligned to the center of the averaging window. This behavior is intentional and keeps downstream trimming aligned with the detector's stable transition estimate.
+ ## Dependencies
+ 
+ - Python 3.11+
+@@ -88,12 +92,15 @@
+ 
+ | combined effect | Baseline adapts faster but may treat intro noise as content | Baseline is steadier, but together with larger smoothing windows and higher thresholds may push the detected opening boundary later |
+ 
++
++Conservative opening-removal tuning is recommended for instructional videos. Start with moderate smoothing and threshold values so that static title-card noise is removed without clipping soft or quiet speech at the beginning of teaching content. If early speech is being removed, reduce `smoothing_window` or `threshold_multiplier` before reducing `initial_window`.
++
+ ## Notes
+ 
+ - Requires energy data from energy-calculator skill
+ - Works best when initial period has distinctly lower energy
+ - Returns empty segments list if no clear transition found
+-- The script already time-aligns a `valid` moving-average crossing to the center of its source window; use the returned segment end directly as the pause detector's `--start-time`
++- The script already time-aligns a `valid` moving-average crossing to the center of its source window; treat the returned segment end as the authoritative aligned opening boundary and use it directly as the pause detector's `--start-time`
+ - Output format compatible with segment-combiner
+ 
+ - Use the returned silence boundary as the starting point for downstream pause detection so that pause trimming begins after the detected opening transition and avoids clipping instructional speech near the start of content
+--- a/video-processor/SKILL.md
++++ b/video-processor/SKILL.md
+@@ -23,6 +23,9 @@
+    - **Do not run long-pause detection before that boundary**.
+    - Start pause detection at the **first non-silent timestamp immediately after** the aligned silence boundary (i.e., the boundary returned by the silence detector).
+ 4. Combine all removal segments (opening + pauses), then **sort, clamp, and normalize** them.
++
++   - Do not shift the returned silence boundary earlier to capture additional quiet audio; preserving the detector-aligned transition into instructional speech takes priority over aggressive trimming.
++   - Apply pause-detection threshold tuning only after the silence-boundary handoff. Use stricter pause removal only when confirmed pauses remain untrimmed; if quiet instructional speech is being removed, reduce aggressiveness and preserve the content.
+    - Preserve every **positive gap** between segments.
+    - Merge **only** intervals that **overlap** or **touch** (where `next.start <= prev.end`). Do not merge segments separated by any positive gap.
+ 5. Process the original video with the combined segments to create the compressed video.
+@@ -53,6 +56,8 @@
+   - Otherwise (when `current.start > last.end`), keep them separate to **preserve the positive gap**.
+ - After normalization, recompute `duration = end - start` for every segment.
+ 
++
++- Preserve low-volume instructional speech and natural room tone unless they clearly satisfy the configured long-pause criteria after the opening boundary.
+ ## Use Cases
+ 
+ - Removing detected pauses and openings from videos
+@@ -156,6 +161,8 @@
+ 
+ ## Performance Tips
+ 
++
++When tuning silence or pause thresholds for silence-removal workflows, prefer conservative settings first. Increase pause-removal aggressiveness only if verified long pauses are still present after processing. If quiet narration, soft-spoken teaching, or low-energy discussion is being removed, decrease aggressiveness and keep the instructional content.
+ - Use `-preset medium` for balanced speed/quality
+ - Use `-crf 23` for good quality at reasonable size
+ - Process on machines with 2+ CPU cores for faster encoding
+@@ -165,4 +172,5 @@
+ - Preserves video quality using CRF encoding
+ - Maintains audio sync throughout
+ - Handles edge cases (segments at start/end of video)
++- Treats the silence detector's aligned opening boundary as the authoritative transition point before any downstream pause analysis
+ - Generates detailed statistics for verification

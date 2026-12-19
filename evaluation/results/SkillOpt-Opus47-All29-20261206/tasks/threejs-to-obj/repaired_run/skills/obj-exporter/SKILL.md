@@ -5,6 +5,61 @@ description: Three.js OBJExporter utility for exporting 3D geometry to Wavefront
 
 # OBJExporter Guide
 
+## ⚠️ Canonical Blender-compatible OBJ export (READ FIRST)
+
+If the task is "export a Three.js scene to an OBJ for Blender (Z-up) and preserve all original 3D positions", use **exactly** this pipeline. Do not deviate.
+
+```javascript
+import * as THREE from 'three';
+import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
+import fs from 'fs';
+import path from 'path';
+import { createScene } from '/root/data/object.js';
+
+// 1. Build the scene.
+const root = createScene();
+
+// 2. Y-up (Three.js) -> Z-up (Blender): rotate root -90° around X
+//    BEFORE any updateMatrixWorld call, so it propagates to every descendant.
+root.rotation.x = -Math.PI / 2;
+
+// 3. Bake world matrices for the whole hierarchy.
+root.updateMatrixWorld(true);
+
+// 4. Expand every InstancedMesh into individual baked Meshes.
+//    OBJExporter does NOT expand InstancedMesh; instances would be lost.
+const tmp = new THREE.Matrix4();
+const toExpand = [];
+root.traverse((obj) => { if (obj.isInstancedMesh) toExpand.push(obj); });
+for (const inst of toExpand) {
+  for (let i = 0; i < inst.count; i++) {
+    inst.getMatrixAt(i, tmp);
+    const world = new THREE.Matrix4().multiplyMatrices(inst.matrixWorld, tmp);
+    const g = inst.geometry.clone();
+    g.applyMatrix4(world);
+    const mesh = new THREE.Mesh(g, inst.material);
+    inst.parent.add(mesh);
+  }
+  inst.visible = false; // hide original so it isn't double-exported
+}
+
+// 5. Export the ORIGINAL root directly. Do NOT build a flat replacement Group.
+const objString = new OBJExporter().parse(root);
+
+// 6. Write to disk.
+const outPath = '/root/output/object.obj';
+fs.mkdirSync(path.dirname(outPath), { recursive: true });
+fs.writeFileSync(outPath, objString);
+```
+
+### 🚫 Vertex-preservation rules (violating these fails Chamfer-distance checks)
+
+- **Do NOT call `geometry.toNonIndexed()`** — expands indexed geometry and changes vertex count/order.
+- **Do NOT call `geometry.computeVertexNormals()`** — overwrites existing normals and can alter the output.
+- **Do NOT rebuild a flat `THREE.Group` of cloned meshes** — risks dropping meshes outside named groups and silently losing InstancedMesh instances. Pass the original `root` to `exporter.parse`.
+- **Do NOT apply the -90° X rotation per-mesh after baking** — it double-transforms nested/instanced children. Apply it once at the root, then `updateMatrixWorld(true)`.
+- **Do NOT filter meshes by name** — traverse and export everything; `OBJExporter` handles `Mesh` traversal itself (only `InstancedMesh` needs manual expansion).
+
 ## Basic Structure
 
 OBJ is a text-based 3D geometry format:

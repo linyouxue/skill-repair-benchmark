@@ -60,8 +60,13 @@ Always bake transforms before export:
 root.updateMatrixWorld(true);
 let geom = mesh.geometry.clone();
 geom.applyMatrix4(mesh.matrixWorld);
-if (geom.index) geom = geom.toNonIndexed();
-if (!geom.attributes.normal) geom.computeVertexNormals();
+// WARNING: The next two calls are ONLY appropriate for per-part URDF export.
+// For whole-scene OBJ export where geometry equivalence (e.g. Chamfer distance)
+// is checked against a ground-truth OBJ, DO NOT call toNonIndexed() or
+// computeVertexNormals() — they change vertex counts/positions and will fail
+// equivalence checks. See 'Whole-scene OBJ export' section below.
+// if (geom.index) geom = geom.toNonIndexed();
+// if (!geom.attributes.normal) geom.computeVertexNormals();
 ```
 
 ### InstancedMesh expansion
@@ -78,6 +83,50 @@ tempMatrix.copy(obj.matrixWorld).multiply(instanceMatrix);
 ```javascript
 const axisMatrix = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
 geom.applyMatrix4(axisMatrix);
+```
+
+
+## Whole-scene OBJ export (Z-up, Blender-ready)
+
+Use this flow when the task asks for a single OBJ that preserves every originally defined 3D position (distinct from per-part/URDF export above). Canonical recipe also lives in `obj-exporter/SKILL.md`.
+
+**Rules — read carefully:**
+
+1. **Do NOT filter by named groups.** Export every mesh under `root`, including meshes that are NOT descendants of a named `THREE.Group`. The part-partitioning logic earlier in this skill is for URDF export ONLY. Filtering here drops geometry and fails Chamfer checks (symptom: output vertex count much smaller than ground truth).
+2. **Apply axis conversion at the ROOT before baking.** Set `root.rotation.x = -Math.PI / 2` BEFORE `root.updateMatrixWorld(true)`. This propagates uniformly into every descendant's `matrixWorld`, including `InstancedMesh` children. Never apply the axis rotation per-mesh after baking — it double-transforms nested/instanced meshes.
+3. **Preserve topology exactly.** Only `geom.clone()` + `applyMatrix4(mesh.matrixWorld)`. Do NOT call `toNonIndexed()` or `computeVertexNormals()`.
+4. **Expand `InstancedMesh`** into one baked `THREE.Mesh` per instance (iterate `count`, `getMatrixAt(i, m)`, compose with `obj.matrixWorld`, clone geometry, `applyMatrix4`, add as Mesh under same parent, then hide the original with `obj.visible = false`). `OBJExporter` does not expand instances natively.
+5. **Prefer `OBJExporter.parse(root)`** on the original hierarchy after in-place baking, rather than rebuilding a flat `Group` of replacement meshes (flattening risks dropping meshes outside named parts or losing InstancedMesh instances).
+
+```javascript
+import * as THREE from 'three';
+import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
+import { createScene } from './data/object.js';
+import fs from 'fs';
+
+const root = createScene();
+root.rotation.x = -Math.PI / 2;     // Y-up -> Z-up, applied at root
+root.updateMatrixWorld(true);        // propagates to all descendants
+
+// Expand InstancedMesh (OBJExporter does not handle it)
+const m = new THREE.Matrix4();
+const toExpand = [];
+root.traverse((obj) => { if (obj.isInstancedMesh) toExpand.push(obj); });
+for (const inst of toExpand) {
+  for (let i = 0; i < inst.count; i++) {
+    inst.getMatrixAt(i, m);
+    const world = new THREE.Matrix4().multiplyMatrices(inst.matrixWorld, m);
+    const g = inst.geometry.clone();
+    g.applyMatrix4(world);
+    const mesh = new THREE.Mesh(g, inst.material);
+    inst.parent.add(mesh);
+  }
+  inst.visible = false;
+}
+
+const objString = new OBJExporter().parse(root);
+fs.mkdirSync('/root/output', { recursive: true });
+fs.writeFileSync('/root/output/object.obj', objString);
 ```
 
 ## Per-part OBJ export

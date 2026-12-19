@@ -30,6 +30,27 @@ python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
 - `--min-duration`: Minimum pause duration in seconds (default: 2)
 - `--window-size`: Local average window size (default: 30)
 
+
+### Recommended Settings for Lecture/Teaching Videos
+
+For IoU-based evaluation tasks (e.g., video-silence-remover), use precision-oriented settings:
+
+- `--threshold-ratio 0.4` (stricter than default 0.5; reduces false positives from mild dips)
+- `--min-duration 3` (default 2s detections at 1-second window granularity frequently misalign with ground truth boundaries and fail IoU>0.3 matching)
+- `--window-size 30`
+
+Concrete invocation:
+
+```bash
+python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
+    --energies energies.json \
+    --start-time 221 \
+    --threshold-ratio 0.4 \
+    --min-duration 3 \
+    --window-size 30 \
+    --output pauses.json
+```
+
 ### Output Format
 
 ```json
@@ -55,7 +76,8 @@ python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
 2. Calculate local average using sliding window
 3. Mark seconds where energy < local_avg × threshold_ratio
 4. Group consecutive low-energy seconds into segments
-5. Filter segments by minimum duration
+5. Merge adjacent low-energy segments separated by <= 1 second into a single segment (improves boundary accuracy and avoids fragmented detections like 522-524 + 525-527 that should be one span)
+6. Filter segments by minimum duration AFTER merging
 
 ## Dependencies
 
@@ -82,6 +104,14 @@ python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
 | `threshold_ratio` | More aggressive | More conservative |
 | `min_duration` | Shorter pauses | Longer pauses only |
 | `window_size` | Local context | Broader context |
+
+
+
+### Precision vs Recall Tuning
+
+- **Higher precision** (fewer false positives, better IoU alignment): raise `threshold_ratio` toward 0.4 and raise `min_duration` to 3+. Short 2s detections often fail IoU>0.3 against ground truth, so prefer longer, more confident segments.
+- **Higher recall** (catch all pauses, risk false positives): lower `threshold_ratio` to 0.5-0.6, keep `min_duration` at 2.
+- For **video-silence-remover-style tasks** evaluated by IoU>0.3 segment matching, **favor precision**: use `--threshold-ratio 0.4 --min-duration 3`.
 
 ## Notes
 

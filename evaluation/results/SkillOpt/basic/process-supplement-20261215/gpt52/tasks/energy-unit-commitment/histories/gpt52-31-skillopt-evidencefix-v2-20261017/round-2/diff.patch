@@ -1,0 +1,127 @@
+--- before/milp-solver-workflow/SKILL.md
++++ candidate/milp-solver-workflow/SKILL.md
+@@ -23,6 +23,8 @@
+ 10. Write final output only after validation passes.
+ 
+ 
++11. Before serializing/reporting, recompute every reported scalar (objective, startups, shutdowns, hourly totals, violations) directly from the final exported arrays that will appear in the report JSON; never reuse stale solver/model-side aggregates after schedule edits or repair passes.
++
+ 
+ ### Objective & Benchmark Equivalence Debug Loop (do this before trusting “optimal”)
+ 
+@@ -49,6 +51,17 @@
+ 
+ If it fails, do not report a solution as competitive; fix the model/objective mapping first.
+ 
++
++For unit commitment specifically, recomputation must explicitly include and reconcile:
++
++- startup/shutdown costs by transition indicators;
++- no-load/fixed online costs;
++- piecewise or segmented production costs using the exact breakpoint convention;
++- reserve costs/penalties and reserve deployment convention;
++- renewable curtailment/load-shed/slack penalties;
++- the distinction between actual MW and MW-above-minimum formulations.
++
++If the exported report uses actual MW but the model optimizes above-minimum dispatch, convert consistently before recomputing costs and validating capacity/ramping inequalities.
+ **C. Piecewise / pmin / intercept spot-checks (common UC cost bugs)**
+ 
+ For a few generators-hours, manually spot-check:
+@@ -212,7 +225,7 @@
+ - check binary variables are close to 0/1 before rounding;
+ - convert internal units/conventions to report units;
+ - recompute summaries from arrays;
+-- recompute objective from input data and extracted decisions;
++- deterministically recompute objective from input data and the exact exported/report arrays (not intermediate solver variables or cached totals);
+ - run validation that reads only input data plus extracted/report arrays;
+ - write `"pass"` self-checks only after validation passes.
+ 
+@@ -220,6 +233,10 @@
+ 
+ ### Cost consistency is necessary but not sufficient
+ 
++
++After incumbent extraction, independently re-evaluate every operational inequality from the exported arrays only (not solver internals), including startup/shutdown-capacity reductions, reserve deliverability, ramping, minimum output, and transition logic. This is mandatory when binaries were rounded, repaired, edited after solve, or obtained from a time-limited incumbent.
++
++Treat any post-processing modification to commitments, dispatch, reserve, or renewable schedules as invalidating previously stored objective values and validation summaries until they are recomputed from scratch.
+ Passing “reported cost matches extracted schedule” only proves internal consistency. Also require:
+ 
+ - objective-equivalence: solver objective equals independently recomputed cost (same accounting as report/verifier)
+--- before/unit-commitment-operating-rules/SKILL.md
++++ candidate/unit-commitment-operating-rules/SKILL.md
+@@ -34,6 +34,15 @@
+ 
+ Do not mix these conventions in ramping, reserve, cost, or reporting.
+ 
++
++
++Transition constraints are especially sensitive to this choice. If the exported report uses actual MW `P`, then:
++
++```python
++p_above_min[g, t] = P[g, t] - pmin[g] * u[g, t]
++```
++
++Any startup/shutdown derating, reserve deliverability, or above-minimum ramping rule must be applied to `p_above_min`, not directly to `P`, unless the data explicitly defines transition limits in actual MW.
+ ## Core Feasibility Checks
+ 
+ Before reporting a schedule, independently verify:
+@@ -150,7 +159,33 @@
+ )
+ ```
+ 
+-Apply analogous shutdown-period or pre-shutdown capability rules when the data and prompt require them.
++Apply analogous shutdown-period or pre-shutdown capability rules when the data and prompt require them. A common symmetric formulation is:
++
++```python
++shutdown_reduction = max(pmax[g] - shutdown_limit[g], 0.0)
++
++p_above_min[g, t] + reserve[g, t] <= (
++    (pmax[g] - pmin[g]) * u[g, t]
++    - startup_reduction * start[g, t]
++    - shutdown_reduction * stop[g, t]
++)
++```
++
++This is a joint capability constraint: energy and reserve together cannot exceed the derated transition capability. Do not schedule reserve assuming full headroom during startup or shutdown hours.
++
++Verifier-style audit pattern:
++
++```python
++cap = pmax[g] - pmin[g]
++p_above = production[g, t] - pmin[g] * u[g, t]
++lhs = p_above + reserve[g, t]
++rhs = (
++    cap * u[g, t]
++    - startup_reduction * start[g, t]
++    - shutdown_reduction * stop[g, t]
++)
++assert lhs <= rhs + tol
++```
+ 
+ ## Ramping
+ 
+@@ -164,6 +199,9 @@
+ 
+ If your model uses actual production, convert consistently before applying above-minimum ramp checks. Recheck ramping after any dispatch or repair step.
+ 
++
++
++Be explicit about whether startup/shutdown ramp limits are defined on actual MW or above-minimum MW. A frequent error is validating ramping on actual output while validating reserve deliverability on above-minimum output, causing startup hours to appear feasible even though `p_above_min + reserve` exceeds startup capability.
+ ## Minimum Up/Down Time
+ 
+ Minimum up/down constraints are time-window constraints triggered by starts/stops. Validation pattern:
+@@ -320,6 +358,14 @@
+ 6. Recompute costs and summaries from arrays.
+ 7. Write `"pass"` checks only after validation passes.
+ 
++
++8. Run a final exported-schedule feasibility audit using the exact exported arrays (`commitment`, `startup`, `shutdown`, `production_MW`, `reserve_MW`). Recompute:
++   - `p_above_min = production_MW - pmin * commitment`
++   - startup/shutdown derated capability,
++   - `production + reserve` or `p_above_min + reserve` limits,
++   - ramping with reserves included,
++   - offline zero conditions.
++   Do not rely only on internal solver variables; exported schedules can become inconsistent after rounding, repair heuristics, or MW-convention conversions.
+ 
+ 
+ Add an explicit economic sanity pass (recommended for this benchmarked task type):

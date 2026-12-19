@@ -1,0 +1,171 @@
+--- a/segment-combiner/SKILL.md
++++ b/segment-combiner/SKILL.md
+@@ -21,6 +21,19 @@
+     --output /path/to/all_segments.json
+ ```
+ 
++
++### Normalization Rules
++
++After reading all input files, the combined segment list must be normalized before writing output:
++
++- Validate every segment has numeric `start` and `end` values
++- Clamp segment times to a non-negative timeline
++- When total media duration is known or provided, clamp `end <= total_duration`
++- Drop or repair invalid segments where `end <= start`
++- Sort all segments by `start`
++- Merge overlapping or directly-adjacent segments using the rule `next.start <= prev.end`
++- Recompute every output segment `duration` as `end - start`
++- Recompute `total_segments` and `total_duration_seconds` from the merged output segments
+ ### Parameters
+ 
+ - `--segments`: One or more segment JSON files to combine
+@@ -41,6 +54,14 @@
+ 
+ ### Output Format
+ 
++
++Output guarantees:
++
++- Segments are sorted by ascending `start`
++- Segments are non-overlapping after normalization
++- Segments stay within valid media bounds
++- Every segment has duration consistency: `duration == end - start`
++- `total_duration_seconds` equals the sum of merged segment durations
+ ```json
+ {
+   "segments": [
+@@ -52,6 +73,32 @@
+ }
+ ```
+ 
++
++Example merge behavior for overlapping or touching intervals:
++
++Input segments:
++
++```json
++{
++  "segments": [
++    {"start": 10, "end": 20},
++    {"start": 18, "end": 25},
++    {"start": 25, "end": 30}
++  ]
++}
++```
++
++Normalized output:
++
++```json
++{
++  "segments": [
++    {"start": 10, "end": 30, "duration": 20}
++  ],
++  "total_segments": 1,
++  "total_duration_seconds": 20
++}
++```
+ ## Dependencies
+ 
+ - Python 3.11+
+@@ -67,6 +114,7 @@
+ 
+ ## Notes
+ 
+-- Segments are sorted by start time
+-- Compatible with video-processor --remove-segments input
++- Segments are normalized, sorted, and merged before output
++- Overlapping or directly-adjacent intervals are combined into a single segment
++- Output is compatible with video-processor --remove-segments input and report-generator duration calculations
+ - All input files must have `segments` array
+--- a/video-processor/SKILL.md
++++ b/video-processor/SKILL.md
+@@ -20,17 +20,22 @@
+ 1. Extract the input video's audio.
+ 2. Calculate the audio-energy sequence.
+ 3. Detect the non-teaching opening with the silence detector's time-aligned result, then start long-pause detection at that returned boundary. Run the documented detector defaults before considering any tuning.
+-4. Combine, sort, clamp, and de-overlap all removal segments.
+-5. Process the original video with the combined segments to create the compressed video.
+-6. Generate the task-format compression report from the actual original video, compressed video, and final segment list.
++4. Combine **all** removal segments into a single **normalized merged removal-segments JSON** (the output of the segment-combiner): segments are sorted by `start`, merged/de-overlapped, and clamped to the input video duration.
++5. **Pre-ffmpeg validation (must pass before calling `process_video.py`)** using the normalized merged JSON:
++   - intervals sorted ascending by `start`;
++   - non-overlapping (`next.start >= prev.end`);
++   - `0 <= start < end <= video_duration_seconds` for every segment;
++   - `duration` exists and matches `end - start` (within a small tolerance for float rounding).
++6. Process the original video with **the normalized merged removal-segments JSON** to create `/root/compressed_video.mp4`.
++7. Generate `/root/compression_report.json` in the **task-required format** from the actual original video, compressed video, and the same normalized merged segment list.
+ 7. Verify both outputs with tools and repair any failed check.
+ 
+ For `video-silence-remover`, completion requires both `/root/compressed_video.mp4` and `/root/compression_report.json`. Before finishing, confirm that:
+ 
+ - both files exist and are non-empty;
+ - `ffprobe` can read the compressed video and reports valid video and audio streams;
+-- the JSON is parseable and contains `original_duration_seconds`, `compressed_duration_seconds`, `removed_duration_seconds`, `compression_percentage`, and `segments_removed`;
+-- every removed segment has numeric `start < end` and `duration ≈ end - start`, and the segments are sorted and non-overlapping;
++- the JSON is parseable and contains exactly the task-required keys: `original_duration_seconds`, `compressed_duration_seconds`, `removed_duration_seconds`, `compression_percentage`, and `segments_removed` (array of `{start,end,duration}` objects);
++- every removed segment satisfies **the normalized merged contract**: numeric `0 <= start < end <= original_duration_seconds`, `duration ≈ end - start`, segments sorted ascending by `start`, and non-overlapping;
+ - the measured compressed duration agrees with the report and `original ≈ compressed + removed`.
+ 
+ Each intermediate audio, energy, or segment file is a checkpoint, not the completion criterion. After deciding or describing the next action, perform it with a tool call. Finish only after the two final artifacts pass these checks.
+@@ -56,16 +61,25 @@
+ - `--output`: Path to output video file
+ - `--remove-segments`: JSON file containing segments to remove
+ 
+-### Input Segment Format
++### Input Segment Format (required normalized merged removal-segments JSON)
++
++`process_video.py` must be given a **single normalized merged** removal-segments JSON (recommended) with this exact shape:
+ 
+ ```json
+ {
++  "video_duration_seconds": 3908.61,
+   "segments": [
+-    {"start": 0, "end": 600, "duration": 600},
+-    {"start": 610, "end": 613, "duration": 3}
++    {"start": 0.0, "end": 600.0, "duration": 600.0},
++    {"start": 610.0, "end": 613.0, "duration": 3.0}
+   ]
+ }
+ ```
++
++Requirements for `segments` before processing:
++- sorted by `start`;
++- non-overlapping and already merged;
++- clamped to `[0, video_duration_seconds]`;
++- each has `start < end` and `duration == end - start` (allow tiny float tolerance).
+ 
+ Or multiple segment files:
+ 
+@@ -76,18 +90,25 @@
+     --remove-segments opening.json pauses.json
+ ```
+ 
++
++If multiple segment files are produced by detectors, **do not** pass them directly to the final processing step for this task. First run the segment-combiner to produce one normalized merged removal-segments JSON, then pass that single merged file to `process_video.py`.
++
+ ### Output
+ 
+-Creates the processed video and a report JSON:
++Creates the processed video and a report JSON. For `video-silence-remover`, the report **must** follow the task schema and filenames:
++
++- Video: `/root/compressed_video.mp4`
++- Report: `/root/compression_report.json`
+ 
+ ```json
+ {
+-  "original_duration": 3908.61,
+-  "output_duration": 3078.61,
+-  "removed_duration": 830.0,
++  "original_duration_seconds": 3908.61,
++  "compressed_duration_seconds": 3078.61,
++  "removed_duration_seconds": 830.0,
+   "compression_percentage": 21.24,
+-  "segments_removed": 91,
+-  "segments_kept": 91
++  "segments_removed": [
++    {"start": 0.0, "end": 600.0, "duration": 600.0}
++  ]
+ }
+ ```
+ 

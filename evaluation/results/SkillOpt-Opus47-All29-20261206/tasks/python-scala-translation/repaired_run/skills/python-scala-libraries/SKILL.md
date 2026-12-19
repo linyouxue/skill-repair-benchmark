@@ -85,6 +85,89 @@ val utcNow = ZonedDateTime.now(ZoneOffset.UTC)
 val instant = Instant.now()
 ```
 
+
+### strftime → DateTimeFormatter (NOT identical — must translate)
+
+Python's `strftime`/`strptime` format codes are **different** from Java's `DateTimeFormatter` patterns. A direct pass-through will silently produce wrong output. Translate codes explicitly:
+
+| Python `strftime` | Java `DateTimeFormatter` | Meaning |
+|---|---|---|
+| `%Y` | `yyyy` | 4-digit year |
+| `%y` | `yy`   | 2-digit year |
+| `%m` | `MM`   | month (01-12) |
+| `%d` | `dd`   | day of month |
+| `%H` | `HH`   | hour (00-23) |
+| `%I` | `hh`   | hour (01-12) |
+| `%M` | `mm`   | minute |
+| `%S` | `ss`   | second |
+| `%f` | `SSSSSS` | microseconds (6 digits) |
+| `%p` | `a`    | AM/PM |
+| `%j` | `DDD`  | day of year |
+| `%A` | `EEEE` | full weekday name |
+| `%a` | `EEE`  | short weekday name |
+| `%B` | `MMMM` | full month name |
+| `%b` | `MMM`  | short month name |
+| `%Z` | `zzz`  | timezone name |
+| `%z` | `Z`    | timezone offset |
+| `%%` | `%`    | literal percent |
+
+Provide a helper when translating code that accepts user-supplied format strings:
+
+```scala
+def pythonFormatToJava(fmt: String): String = {
+  val mapping = Seq(
+    "%Y" -> "yyyy", "%y" -> "yy",
+    "%m" -> "MM",   "%d" -> "dd",
+    "%H" -> "HH",   "%I" -> "hh",
+    "%M" -> "mm",   "%S" -> "ss",
+    "%f" -> "SSSSSS",
+    "%p" -> "a",    "%j" -> "DDD",
+    "%A" -> "EEEE", "%a" -> "EEE",
+    "%B" -> "MMMM", "%b" -> "MMM",
+    "%Z" -> "zzz",  "%z" -> "Z",
+    "%%" -> "%"
+  )
+  // Quote literal text that DateTimeFormatter would otherwise interpret.
+  // Simple approach: replace tokens in order; wrap non-% letters in single quotes if needed.
+  mapping.foldLeft(fmt) { case (acc, (py, java)) => acc.replace(py, java) }
+}
+```
+
+### Dispatching on `datetime | date` (order matters)
+
+In Python, `datetime` is a subclass of `date`, so `isinstance(x, datetime)` must be checked **before** `isinstance(x, date)`. In Scala/`java.time`, `LocalDateTime` and `LocalDate` are unrelated types, but when matching on `Any` always put the more specific case first:
+
+```scala
+value match {
+  case dt: LocalDateTime => /* datetime branch */
+  case d:  LocalDate     => /* date branch */
+  case _                 => /* fallback */
+}
+```
+
+### Bytes decoding
+
+Python's `bytes.decode('utf-8')` → Scala:
+
+```scala
+import java.nio.charset.StandardCharsets
+val s: String = new String(bytes, StandardCharsets.UTF_8)
+```
+
+Do **not** use `bytes.map(_.toChar).mkString` (breaks multibyte UTF-8) or `new String(bytes)` (uses platform default charset).
+
+### f-string formatting
+
+| Python | Scala |
+|---|---|
+| `f"{x}"` | `s"$x"` |
+| `f"{x:.2f}"` | `f"$x%.2f"` (note: `f` interpolator, not `s`) |
+| `f"{x:>5}"` | `f"$x%5s"` |
+| `f"{x:05d}"` | `f"$x%05d"` |
+| `f"{x:.3e}"` | `f"$x%.3e"` |
+
+The `f` interpolator uses `java.util.Formatter` syntax (same as `String.format`), which differs from Python's format spec but covers the common cases above.
+
 ## File Operations
 
 ```python

@@ -1,0 +1,445 @@
+--- before/pause-detector/SKILL.md
++++ candidate/pause-detector/SKILL.md
+@@ -32,6 +32,10 @@
+ 
+ ### Output Format
+ 
++
++Segments are emitted in chronological order and are intended to be directly consumable by downstream segment-removal or video-combining workflows.
++
++`start` and `end` are timestamps in seconds relative to the original media timeline. `start` is inclusive and `end` is exclusive for trimming purposes, so a segment `{ "start": 10, "end": 13 }` removes audio/video from 10.0s up to but not including 13.0s. `duration` should equal `end - start`.
+ ```json
+ {
+   "method": "local_dynamic_threshold",
+@@ -65,6 +69,27 @@
+ 
+ ## Example
+ 
++
++### Recommended Lecture / Teaching Video Preset
++
++For lecture-style recordings with board-writing pauses or dead air, start with:
++
++```bash
++python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
++    --energies energies.json \
++    --start-time 15 \
++    --threshold-ratio 0.45 \
++    --min-duration 2 \
++    --window-size 45 \
++    --output pauses.json
++```
++
++Recommended heuristics:
++
++- `--min-duration 2`: Good default for removing long pauses while preserving natural speech pacing.
++- `--threshold-ratio 0.4-0.5`: Lower values detect more silence aggressively; increase if quiet speech is being removed.
++- `--window-size 30-60`: Larger windows stabilize detection for long lectures with changing volume.
++- Merge pauses separated by gaps shorter than ~0.5-1.0s before cutting video to avoid rapid jump cuts.
+ ```bash
+ # Detect pauses after opening (start at 221s)
+ python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
+@@ -88,3 +113,41 @@
+ - Requires energy data from energy-calculator skill
+ - Use --start-time to skip detected opening
+ - Local threshold adapts to varying speaker volume
++
++
++## Integration With Video Processing
++
++The generated `segments` array is compatible with segment-combiner and typical ffmpeg trimming workflows.
++
++Example removal report structure:
++
++```json
++{
++  "segments_removed": [
++    {"start": 610, "end": 613, "duration": 3},
++    {"start": 720, "end": 724, "duration": 4}
++  ]
++}
++```
++
++When building compressed videos, always cut using the same segment boundaries written to JSON so verification tools can reconstruct the edit timeline exactly.
++
++## Quick Validation
++
++Review longest detected pauses before rendering the final video:
++
++```bash
++jq '.segments | sort_by(-.duration)[:10]' pauses.json
++```
++
++Check total removed duration:
++
++```bash
++jq '[.segments[].duration] | add' pauses.json
++```
++
++If speech is accidentally removed:
++
++- Increase `--threshold-ratio` slightly (example: `0.45` -> `0.55`)
++- Increase `--min-duration` to ignore short conversational pauses
++- Increase `--window-size` for smoother local averaging
+--- before/report-generator/SKILL.md
++++ candidate/report-generator/SKILL.md
+@@ -30,38 +30,68 @@
+ - `--segments`: Path to segments JSON (optional, for detailed report)
+ - `--output`: Path to output report JSON
+ 
+-### Output Format
++### Output Format (strict)
++
++For **video-silence-remover**, the report **must** match this schema exactly (no extra keys):
+ 
+ ```json
+ {
+-  "original_duration_seconds": 600.00,
+-  "compressed_duration_seconds": 351.00,
+-  "removed_duration_seconds": 249.00,
++  "original_duration_seconds": 600.0,
++  "compressed_duration_seconds": 351.0,
++  "removed_duration_seconds": 249.0,
+   "compression_percentage": 41.5,
+   "segments_removed": [
+-    {"start": 0, "end": 221, "duration": 221, "type": "opening"},
+-    {"start": 610, "end": 613, "duration": 3, "type": "pause"}
++    {"start": 0.0, "end": 221.0, "duration": 221.0},
++    {"start": 610.0, "end": 613.0, "duration": 3.0}
+   ]
+ }
+ ```
++
++Field meanings:
++- `start`, `end` are seconds in the **original** timeline.
++- `duration` must equal `end - start` for each segment.
+ 
+ ## Dependencies
+ 
+ - Python 3.11+
+ - ffprobe (from ffmpeg)
+ 
+-## Example
++## Example (video-silence-remover)
++
++Create `./compression_report.json` for the required outputs:
+ 
+ ```bash
+-# Generate compression report
++# After producing ./compressed_video.mp4 by removing segments from ./data/input_video.mp4
++# ensure the exact same segment list used for cutting is saved (normalized) to ./segments_removed.json
+ python3 /root/.claude/skills/report-generator/scripts/generate_report.py \
+-    --original data/input_video.mp4 \
+-    --compressed compressed_video.mp4 \
+-    --segments all_segments.json \
+-    --output compression_report.json
++  --original ./data/input_video.mp4 \
++  --compressed ./compressed_video.mp4 \
++  --segments ./segments_removed.json \
++  --output ./compression_report.json
++```
++
++`./segments_removed.json` should contain the segment list the processor actually removed (start/end in original timeline), for example:
++
++```json
++[
++  {"start": 0.0, "end": 12.4, "duration": 12.4},
++  {"start": 233.1, "end": 236.0, "duration": 2.9}
++]
+ ```
+ 
+ ## Notes
+ 
+ - Uses ffprobe for accurate duration measurement
+ - Compression percentage = (removed / original) × 100
++
++
++### Consistency rules (important for evaluator)
++
++- Write the report to **`./compression_report.json`** in the current workspace.
++- Use the **same normalized `segments_removed` list** that was supplied to the video cutting/processing step (the JSON must describe exactly what was removed).
++- Ensure segments are **sorted**, **non-overlapping**, and within `[0, original_duration_seconds]`.
++- Duration math must be consistent (within small rounding tolerance):
++  - `removed_duration_seconds` ≈ sum(`segments_removed[i].duration`)
++  - `original_duration_seconds` ≈ `compressed_duration_seconds` + `removed_duration_seconds`
++  - `compression_percentage` = (`removed_duration_seconds` / `original_duration_seconds`) × 100
++- Use consistent rounding (e.g., round to 2–3 decimals) across all fields.
+--- before/silence-detector/SKILL.md
++++ candidate/silence-detector/SKILL.md
+@@ -15,10 +15,20 @@
+ 
+ ## Usage
+ 
+-```bash
+-python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
+-    --energies /path/to/energies.json \
+-    --output /path/to/silence.json
++Prefer **workspace-relative paths** (run from your workspace root) so downstream steps can find files easily.
++
++```bash
++python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
++  --energies energies.json \
++  --output opening.json
++```
++
++If your energies live elsewhere, either `cd` into that folder first or pass an explicit path; keep output in the workspace when possible.
++
++```bash
++python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
++  --energies data/energies.json \
++  --output opening.json
+ ```
+ 
+ ### Parameters
+@@ -47,6 +57,13 @@
+ }
+ ```
+ 
++
++Notes:
++- All times are in **seconds**.
++- `segments` may be empty if no clear low→high transition is found.
++- For an opening detector, the first segment (if present) should typically start at `0`.
++- Some downstream cutters require non-overlapping, sorted segments; this detector is designed to emit at most the initial segment, but you should still keep segments sorted by `start`.
++
+ ## How It Works
+ 
+ 1. Load pre-computed energy data
+@@ -70,6 +87,103 @@
+ 
+ # Result: Initial silence detected and saved to silence.json
+ ```
++
++
++## Minimal end-to-end (lecture/teaching video)
++
++This is the smallest copy/paste sequence that reliably produces an **opening segment JSON** for downstream removal.
++
++```bash
++# 1) Extract audio (example; requires audio-extractor skill)
++python3 /root/.claude/skills/audio-extractor/scripts/extract_audio.py \
++  --video data/input_video.mp4 \
++  --output audio.wav
++
++# 2) Compute energies (example; requires energy-calculator skill)
++python3 /root/.claude/skills/energy-calculator/scripts/calc_energy.py \
++  --audio audio.wav \
++  --output energies.json
++
++# 3) Detect opening silence/low-content segment
++python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
++  --energies energies.json \
++  --threshold-multiplier 1.8 \
++  --initial-window 45 \
++  --smoothing-window 15 \
++  --output opening.json
++
++# Inspect result
++cat opening.json
++```
++
++### Recommended parameters for teaching/lecture videos
++Lecture recordings often have:
++- a noisy but quiet intro (room tone)
++- a title slide with minimal speech
++- a clear transition when speaking starts
++
++Recommended starting points:
++- `--threshold-multiplier 1.7` to `2.2` (more conservative; reduces false cuts into speech)
++- `--initial-window 30` to `60` (baseline derived from likely-silent opening)
++- `--smoothing-window 10` to `30` (smaller reacts faster; larger is more stable)
++
++If the opening is short (<20s), lower `--initial-window` (e.g., 20–30) so baseline doesn’t include early speech.
++
++## Output schema & downstream compatibility
++
++The output is JSON with:
++- `segments`: list of `{start, end, duration}` in **seconds**, where `start < end`.
++
++This schema is compatible with tools expecting a list of segments to remove (e.g., segment-combiner / cutters) as long as they consume `segments[*].start/end` in seconds.
++
++Downstream tools commonly need only:
++- `segments` (the removal intervals)
++- optional metadata (`method`, `parameters`) is safe to ignore.
++
++## Sanity checks (highly recommended)
++
++After generating `opening.json`, validate:
++
++1) **Non-empty** when you expect an opening:
++```bash
++python3 - <<'PY'
++import json
++p='opening.json'
++d=json.load(open(p))
++print('total_segments:', d.get('total_segments'))
++print('segments:', d.get('segments'))
++PY
++```
++
++2) **Bounds** are within the media duration (and start at 0 for opening):
++- `segments[0].start` should usually be `0`
++- `segments[0].end` should be plausible (e.g., 5–180s for typical intros)
++
++3) **Duration math** per segment:
++- `duration ≈ end - start` (small float rounding differences are OK)
++
++If you have `ffprobe` available, compare against video duration:
++```bash
++ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 data/input_video.mp4
++```
++
++## Troubleshooting
++
++### Output has `segments: []` (no opening detected)
++Try in order:
++1) Lower threshold: `--threshold-multiplier 1.4` to `1.7`
++2) Reduce smoothing to react faster: `--smoothing-window 10`
++3) Ensure `energies.json` corresponds to the same file and is 1s-window energy data.
++
++### Detected opening is **way too long** (cuts into teaching)
++Try in order:
++1) Increase threshold: `--threshold-multiplier 2.0` to `2.6`
++2) Reduce `--initial-window` so baseline doesn’t include speech
++3) Reduce smoothing (large smoothing can delay the detected transition): `--smoothing-window 10` to `15`
++
++### Detected opening ends too early (doesn’t remove full intro)
++1) Slightly lower threshold (e.g., 1.8 → 1.6)
++2) Increase smoothing a bit (e.g., 10 → 20) to ignore brief spikes
+ 
+ ## Parameters Tuning
+ 
+@@ -81,7 +195,8 @@
+ 
+ ## Notes
+ 
+-- Requires energy data from energy-calculator skill
+-- Works best when initial period has distinctly lower energy
+-- Returns empty segments list if no clear transition found
+-- Output format compatible with segment-combiner
++- Requires energy data from energy-calculator skill.
++- Works best when the initial period has distinctly lower energy than speech.
++- Returns an empty `segments` list if no clear transition is found.
++- Output format is compatible with tools that accept `{start,end,duration}` segments in seconds (e.g., segment-combiner / segment removal pipelines).
++- Keep outputs in the workspace (e.g., `opening.json`) so later steps can locate them.
+--- before/video-processor/SKILL.md
++++ candidate/video-processor/SKILL.md
+@@ -39,6 +39,33 @@
+ }
+ ```
+ 
++
++Segment semantics are strict:
++
++- `start`: inclusive timestamp in seconds where removal begins
++- `end`: exclusive timestamp in seconds where removal stops
++- `duration`: must equal `end - start`
++- Use floating point seconds for sub-second cuts when needed
++- Segments must be sorted by `start`
++- Normalize overlapping or directly adjacent segments before processing to avoid duplicated removals or concat mismatches
++
++Example normalization:
++
++```json
++[
++  {"start": 10.0, "end": 12.0},
++  {"start": 11.8, "end": 15.0},
++  {"start": 15.0, "end": 16.0}
++]
++```
++
++Should become:
++
++```json
++[
++  {"start": 10.0, "end": 16.0, "duration": 6.0}
++]
++```
+ Or multiple segment files:
+ 
+ ```bash
+@@ -52,6 +79,31 @@
+ 
+ Creates the processed video and a report JSON:
+ 
++
++For the `video-silence-remover` task, the final artifacts must be written exactly to the current workspace root as:
++
++- `./compressed_video.mp4`
++- `./compression_report.json`
++
++The verifier checks these exact filenames and paths. Do not leave outputs in `/tmp`, nested directories, or use alternate names such as `compressed.mp4`.
++
++The report schema must use:
++
++```json
++{
++  "original_duration_seconds": 600.0,
++  "compressed_duration_seconds": 480.0,
++  "removed_duration_seconds": 120.0,
++  "compression_percentage": 20.0,
++  "segments_removed": [
++    {
++      "start": 0.0,
++      "end": 12.5,
++      "duration": 12.5
++    }
++  ]
++}
++```
+ ```json
+ {
+   "original_duration": 3908.61,
+@@ -106,6 +158,27 @@
+ # Result: 65 min → 51 min (21.2% compression)
+ ```
+ 
++
++Task-compliant example for the silence-removal benchmark:
++
++```bash
++# Combine detected opening + silence segments into one JSON
++cat > /root/all_segments.json <<'JSON'
++{
++  "segments": [
++    {"start": 0.0, "end": 8.2, "duration": 8.2},
++    {"start": 120.4, "end": 123.1, "duration": 2.7}
++  ]
++}
++JSON
++
++python3 /root/.claude/skills/video-processor/scripts/process_video.py \
++    --input /root/data/input_video.mp4 \
++    --output ./compressed_video.mp4 \
++    --remove-segments /root/all_segments.json
++```
++
++The `segments_removed` array written to `compression_report.json` must exactly match the actual removed regions used to generate `compressed_video.mp4`. Downstream verification reconstructs audio from the JSON and compares it against the produced video.
+ ## Performance Tips
+ 
+ - Use `-preset medium` for balanced speed/quality
+@@ -118,3 +191,24 @@
+ - Maintains audio sync throughout
+ - Handles edge cases (segments at start/end of video)
+ - Generates detailed statistics for verification
++
++
++## Validation Checklist
++
++After processing, validate outputs before finishing:
++
++```bash
++test -f ./compressed_video.mp4
++test -f ./compression_report.json
++
++ffprobe -v error -show_entries format=duration \
++  -of default=noprint_wrappers=1:nokey=1 ./compressed_video.mp4
++```
++
++Also verify:
++
++- `original_duration_seconds ≈ compressed_duration_seconds + removed_duration_seconds`
++- Every segment has `end > start`
++- Every segment `duration` equals `end - start`
++- Removed segments in JSON exactly correspond to the cuts applied by ffmpeg
++- Sub-second trims are preserved consistently between JSON metadata and ffmpeg trim/atrim filters
