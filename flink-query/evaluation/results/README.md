@@ -45,3 +45,5 @@ Three held-out repeats per group; training is separate (previously selected froz
 | combined | 0.00%, 0.00%, 78.89% | 26.30% ± 45.55% |
 
 Equal-weight held-out mean: 61.84%.
+
+**Effort verification caveat:** All 18 original LLM trajectories report `response.body.reasoning.effort = high` for every serialized provider response. The batch requested xhigh in the LiteLLM deployment, but the outbound upstream request effort was not captured. Therefore these are historical scored runs with xhigh requested and high response echo, NOT confirmed xhigh measurements; exclude from verified-xhigh comparisons pending independent confirmation. No paid replay was performed.

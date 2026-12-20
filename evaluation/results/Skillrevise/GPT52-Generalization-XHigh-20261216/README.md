@@ -13,9 +13,11 @@ All 18 evaluation records identify `reasoning_effort=xhigh` and `reasoning_effor
 | Reserves | group_02 | 100.00% | 100.00% | 0.00% | 66.67% |
 | Reserves | group_03 | 53.49% | 0.00% | 100.00% | 51.16% |
 
-Zeroes are scored outcomes. The combined third repeat recovered from a pre-prompt connection timeout and returned a valid score. See `progress-all.json` for unrounded scores. Raw trajectories are not included.
+Zeroes are scored outcomes. The combined third repeat recovered from a pre-prompt connection timeout and returned a valid score. See `progress-all.json` for unrounded scores. Raw trajectories are included by the evidence supplement.
 
 ## Evidence supplement
 
 - [Flink](../../../../flink-query/evaluation/results/methods/skillrevise-gpt5.2-xhigh/README.md)
 - [Reserves](../../../../reserves-at-risk-calc/evaluation/results/methods/skillrevise-gpt5.2-xhigh/README.md)
+
+**Effort verification caveat:** All 18 original LLM trajectories report `response.body.reasoning.effort = high` for every serialized provider response. The batch requested xhigh in the LiteLLM deployment, but the outbound upstream request effort was not captured. Therefore these are historical scored runs with xhigh requested and high response echo, NOT confirmed xhigh measurements; exclude from verified-xhigh comparisons pending independent confirmation. No paid replay was performed.
