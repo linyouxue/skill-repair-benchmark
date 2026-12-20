@@ -1,0 +1,491 @@
+--- before/search-accommodations/SKILL.md
++++ after/search-accommodations/SKILL.md
+@@ -5,7 +5,8 @@
+ 
+ # Search Accommodations
+ 
+-Find the accommodations for a specific city. Notice all the
++Find the accommodations for a specific city, then filter the returned rows
++against every task-stated lodging constraint before locking a choice.
+ 
+ ## Installation
+ 
+@@ -22,3 +23,57 @@
+ result = acc.run("Seattle")
+ print(result)
+ ```
++
++## Inspect columns before filtering
++
++`run(city)` returns a DataFrame. The columns that drive filtering decisions
++(e.g. `house_rules`, `minimum nights`, `maximum occupancy`, `room type`) are
++not always self-evident from the task prompt. Print one row and the full
++column list before writing any filter expression — never guess the schema.
++
++```python
++df = acc.run(city)
++print(df.columns.tolist())
++print(df.iloc[0].to_dict())
++```
++
++## Match attribute requirements positively, not by absence
++
++When the task names an accommodation attribute (pet-friendly, smoking
++allowed, parties allowed, specific room type, etc.), filter rows that
++positively assert the attribute. "The forbidding phrase is absent" is NOT
++equivalent to "the attribute is permitted" — a record that says nothing
++about pets is not a pet-friendly record.
++
++```python
++# Generic positive match against a free-text rules column.
++mask = df["house_rules"].str.contains(
++    r"<required-phrase>", case=False, na=False, regex=True
++)
++# Combine with an explicit prohibition exclusion.
++mask &= ~df["house_rules"].str.contains(
++    r"<prohibition-phrase>", case=False, na=False, regex=True
++)
++candidates = df[mask]
++```
++
++Decision rule: if the positive-match filter returns zero rows, do not fall
++back to the negative-absence filter. Widen the phrase list or report that
++no record satisfies the constraint — do not silently relax it.
++
++Read references/filter-by-constraints.md when the task states ANY lodging
++constraint (pet-friendly, min_nights ≥ trip-leg length, group size ≥
++max_occupancy, specific room type). Skip when the task only asks for a
++city-level list with no filters.
++
++## Common pitfalls
++
++- Treating absence of a prohibition (e.g. no "No pets" phrase) as positive
++  permission. Always match the permitted attribute positively.
++- Picking an accommodation whose `minimum nights` exceeds the number of
++  nights the itinerary actually stays in that city.
++- Picking an accommodation whose `maximum occupancy` is below the traveling
++  party size.
++- Emitting the final itinerary before re-checking each stay's row against
++  every task-stated constraint. Run the check as a distinct pass, not
++  inline during selection.
+--- before/search-accommodations/references/filter-by-constraints.md
++++ after/search-accommodations/references/filter-by-constraints.md
+@@ -0,0 +1,100 @@
++# Filtering accommodations by task constraints
++
++Use this chapter when the task states one or more lodging constraints
++(pet-friendly, smoking allowed, no parties, minimum-night bound, group size,
++room type). It walks through inspecting the schema, writing a positive-match
++filter, enforcing numeric constraints, and verifying the selected row before
++writing the final itinerary.
++
++## Step 1 — Inspect the schema
++
++```python
++from search_accommodations import Accommodations
++
++acc = Accommodations()
++df = acc.run("Cleveland")
++
++print(df.columns.tolist())
++# Expect columns such as:
++#   ['NAME', 'price', 'room type', 'house_rules',
++#    'minimum nights', 'maximum occupancy', 'review rate number', 'city']
++
++print(df.iloc[0].to_dict())
++# Inspect how house_rules is actually phrased: commas, '&', 'No X',
++# 'X allowed', etc. Tokenization choices depend on this.
++```
++
++Branch A — `house_rules` contains explicit permissive phrases such as
++"pets allowed" or "smoking allowed": filter by positive substring match.
++
++Branch B — `house_rules` only lists prohibitions (e.g. "No parties & No
++children under 10"): there is no record that positively grants pets.
++Treat silence as "unknown", not "permitted", and look for another column
++(e.g. a boolean flag) before accepting any row.
++
++## Step 2 — Positive-match filter for attribute constraints
++
++```python
++import re
++
++def permits(df, permitted_phrases, forbidden_phrases):
++    rules = df["house_rules"].fillna("").str.lower()
++    positive = rules.str.contains(
++        "|".join(re.escape(p) for p in permitted_phrases), regex=True
++    )
++    negative = rules.str.contains(
++        "|".join(re.escape(p) for p in forbidden_phrases), regex=True
++    )
++    return df[positive & ~negative]
++
++# Example: pet-friendly stays.
++candidates = permits(
++    df,
++    permitted_phrases=["pets allowed", "pet friendly", "pet-friendly"],
++    forbidden_phrases=["no pets"],
++)
++```
++
++If `candidates` is empty, STOP. Report that no row positively grants the
++attribute. Do not relax to "rows that do not forbid it" — that is the
++substring-absence bug.
++
++## Step 3 — Numeric constraint pass
++
++```python
++nights_in_city = 2        # from the itinerary plan for this city
++party_size = 2            # number of travelers
++
++ok = candidates[
++    (candidates["minimum nights"] <= nights_in_city)
++    & (candidates["maximum occupancy"] >= party_size)
++]
++```
++
++Both inequalities MUST hold for every candidate before it is eligible.
++
++## Step 4 — Verification before writing the final itinerary
++
++After picking one row per city, re-read each chosen row directly from the
++DataFrame and assert each constraint. Do not rely on the filter having
++"already done it" — assert again on the final choice.
++
++```python
++chosen = ok.iloc[0]                       # the row written into the itinerary
++rules = str(chosen["house_rules"]).lower()
++
++assert any(p in rules for p in ["pets allowed", "pet friendly", "pet-friendly"]), \
++    f"chosen accommodation does not positively permit pets: {chosen['house_rules']}"
++assert "no pets" not in rules, \
++    f"chosen accommodation forbids pets: {chosen['house_rules']}"
++assert int(chosen["minimum nights"]) <= nights_in_city, \
++    f"minimum nights {chosen['minimum nights']} exceeds planned stay {nights_in_city}"
++assert int(chosen["maximum occupancy"]) >= party_size, \
++    f"maximum occupancy {chosen['maximum occupancy']} below party size {party_size}"
++```
++
++On failure: do NOT edit the task prompt or relax the constraint. Return to
++Step 2, widen the permitted-phrases list (or try an alternate permissive
++column), and re-select. If no row in the city satisfies the constraints,
++the correct action is to choose a different city for that leg of the
++itinerary — not to silently emit a non-compliant row.
+--- before/search-attractions/SKILL.md
++++ after/search-attractions/SKILL.md
+@@ -5,7 +5,8 @@
+ 
+ # Search Attractions
+ 
+-Query attractions for a given city.
++Query attractions for a given city, and align each scheduled attraction to
++the city where the traveler actually is on that day.
+ 
+ ## Installation
+ 
+@@ -21,3 +22,43 @@
+ attractions = Attractions()
+ print(attractions.run("New York"))
+ ```
++
++## Pick attractions from the day's origin city
++
++On an in-city day, the day's city is unambiguous. On a travel/transfer day
++(e.g. "City A to City B"), the traveler wakes up in City A and arrives in
++City B later — any attraction scheduled on that day must come from City A
++unless the plan places it clearly after arrival. Pulling attractions from
++the wrong city for the day is a common itinerary-validation failure.
++
++```python
++# For each planned day, record the origin city (where the day starts).
++day_origin = {
++    1: "<home-city>",            # departure day
++    2: "<first-destination>",
++    # ...
++    n: "<last-destination>",     # return-travel day: origin is still the last stop
++}
++
++# When scheduling an attraction for day d, draw from attractions.run(day_origin[d]).
++attractions.run(day_origin[day])
++```
++
++Decision rule: for every day in the itinerary, the attraction's `City`
++column value must equal the day's origin city. If a day has meals in a
++city, also include at least one attraction from the same city (asymmetric
++coverage — meals in City X but no attractions in City X — is a red flag).
++
++Read references/travel-day-city.md when the itinerary includes any
++travel/transfer day or when a day touches more than one city. Skip when
++every day is fully within a single, static city.
++
++## Common pitfalls
++
++- Scheduling a destination-city attraction on a return-travel day when the
++  traveler leaves that city in the morning.
++- Including meals in a city on a given day but no attractions in that city
++  (schedule asymmetry suggests the executor lost the day's city context).
++- Emitting the final itinerary without a per-day table pairing each
++  attraction to its `City` column value and comparing it to the day's
++  origin city.
+--- before/search-attractions/references/travel-day-city.md
++++ after/search-attractions/references/travel-day-city.md
+@@ -0,0 +1,94 @@
++# Aligning attractions to per-day cities on travel days
++
++Use this chapter when the itinerary contains any day that spans two cities
++(a flight/drive transfer day, a return-home day, or an arrival day). It
++defines the origin-city rule, walks through building the per-day city map,
++and verifies each attraction's `City` column value against that map before
++the final itinerary is emitted.
++
++## Step 1 — Build the per-day origin-city map
++
++The **origin city** of a day is the city where the traveler wakes up that
++morning. Transfer days keep the origin from the previous night; the
++destination city becomes the origin on the following day.
++
++```python
++# Example trip structure: N days, M cities.
++itinerary_days = [
++    # (day_number, origin_city, destination_city_if_different)
++    (1, "<home>",        "<city_A>"),   # fly out; sleep in city_A
++    (2, "<city_A>",      None),         # fully in city_A
++    (3, "<city_A>",      "<city_B>"),   # drive A -> B; sleep in city_B
++    (4, "<city_B>",      None),
++    (5, "<city_B>",      "<home>"),     # return day; morning in city_B
++]
++
++day_origin = {day: origin for day, origin, _ in itinerary_days}
++```
++
++Branch A — in-city day (`destination` is None): any attraction's `City`
++must equal `origin`.
++
++Branch B — transfer day (`destination` is not None): attractions scheduled
++on this day MUST belong to `origin`, not `destination`. The destination
++city's attractions open starting on the next day.
++
++## Step 2 — Select attractions per day
++
++```python
++from search_attractions import Attractions
++
++attractions = Attractions()
++
++scheduled = {}   # day -> (attraction_name, attraction_city)
++
++for day, origin, dest in itinerary_days:
++    df = attractions.run(origin)
++    if isinstance(df, str):            # "There is no attraction in this city."
++        scheduled[day] = None
++        continue
++    pick = df.iloc[0]
++    scheduled[day] = (pick["Name"], pick["City"])
++```
++
++If `attractions.run(origin)` returns the no-attraction string on an in-city
++day, the correct action is to leave the attraction slot empty for that day
++(or replace the day's city in the plan) — not to borrow an attraction from
++another city.
++
++## Step 3 — Verification before writing the final itinerary
++
++```python
++for day, origin, dest in itinerary_days:
++    entry = scheduled.get(day)
++    if entry is None:
++        continue
++    name, attr_city = entry
++    assert attr_city.strip().lower() == origin.strip().lower(), (
++        f"day {day}: attraction '{name}' is in {attr_city!r} but the day's "
++        f"origin city is {origin!r}"
++    )
++```
++
++Second check — meal/attraction city symmetry. If any day schedules a meal
++in city X, it should also schedule at least one attraction in city X (or
++explicitly skip attractions that day for a documented reason).
++
++```python
++meals_by_day_city   = {1: {"<home>"}, 2: {"<city_A>"}, ...}      # from meal plan
++attr_by_day_city    = {d: {c} for d, (_, c) in scheduled.items() if scheduled.get(d)}
++
++for day in meals_by_day_city:
++    meal_cities = meals_by_day_city[day]
++    attr_cities = attr_by_day_city.get(day, set())
++    missing = meal_cities - attr_cities
++    if missing:
++        print(f"day {day}: meals in {missing} but no attractions in those cities")
++```
++
++On failure of the origin-city assertion: replace the attraction with one
++from the correct origin city via `attractions.run(origin)`. Do NOT edit
++the day's city label to match the attraction — the day's city is fixed by
++the transport plan, which was set earlier. On failure of the meal/
++attraction symmetry check: add an attraction from the meal's city, or
++remove meals from cities that are not actually visited on that day.
+--- before/search-restaurants/SKILL.md
++++ after/search-restaurants/SKILL.md
+@@ -5,7 +5,9 @@
+ 
+ # Search Restaurants
+ 
+-Query restaurants for a given city.
++Query restaurants for a given city, then label each chosen meal by the
++restaurant's PRIMARY cuisine — not by any substring found anywhere in its
++cuisines list.
+ 
+ ## Installation
+ 
+@@ -21,3 +23,55 @@
+ restaurants = Restaurants()
+ print(restaurants.run("San Francisco"))
+ ```
++
++## The `Cuisines` field is an ordered list
++
++Each row's `Cuisines` value is a comma-separated string ordered from most
++representative to least (e.g. `"Desserts, Italian, French, Cafe, Seafood"`).
++Position 0 is the restaurant's **primary** cuisine; later positions are
++secondary. Substring matching anywhere in the string treats "Italian" as
++present in both an Italian trattoria and a dessert cafe that also happens
++to serve Italian — those are not equivalent for meal-labeling.
++
++```python
++df = restaurants.run(city)
++
++def primary_cuisine(row_value: str) -> str:
++    return row_value.split(",")[0].strip().lower()
++
++df = df.assign(primary=df["Cuisines"].map(primary_cuisine))
++```
++
++## Label meals by primary-cuisine match
++
++When the task asks for a meal of cuisine X (or lists preferred cuisines),
++filter to restaurants whose PRIMARY cuisine equals X. Fall back to a
++secondary-position match only if no primary match exists in the city, and
++record explicitly in your plan that a fallback was used.
++
++```python
++target = "italian"
++primary_hits = df[df["primary"] == target]
++
++if primary_hits.empty:
++    # Fallback: cuisine appears in positions 1..n. Document this.
++    all_hits = df[df["Cuisines"].str.contains(target, case=False, na=False)]
++```
++
++Decision rule: when the task gives a "preferably include" cuisine set, every
++meal's label must be one of those cuisines, and the restaurant's PRIMARY
++cuisine must equal that label. A meal whose label is outside the preferred
++set is a selection error even if the restaurant exists in the city.
++
++Read references/cuisine-matching.md when the task specifies meal cuisines
++or a preferred-cuisine set. Skip when the task only asks for a city-level
++list of restaurants with no cuisine constraint.
++
++## Common pitfalls
++
++- Labeling a meal with a cuisine that appears only in positions 1+ of the
++  restaurant's `Cuisines` list (secondary-match bug).
++- Ignoring the task's "preferably include" cuisine set and labeling meals
++  with cuisines outside it.
++- Emitting the final itinerary without a per-meal table recording the
++  restaurant, its full cuisines string, and the label applied.
+--- before/search-restaurants/references/cuisine-matching.md
++++ after/search-restaurants/references/cuisine-matching.md
+@@ -0,0 +1,93 @@
++# Matching restaurants to cuisine labels
++
++Use this chapter when the task specifies cuisines for meals (explicit
++per-day cuisine, or a "preferably include" list spanning the trip). It
++covers parsing the ordered `Cuisines` field, primary-vs-fallback matching,
++preferred-set coverage, and the pre-emit verification pass.
++
++## Step 1 — Normalize the cuisines column
++
++```python
++from search_restaurants import Restaurants
++
++restaurants = Restaurants()
++df = restaurants.run("Cincinnati")
++
++def cuisine_list(raw: str) -> list[str]:
++    return [c.strip().lower() for c in str(raw).split(",") if c.strip()]
++
++df = df.assign(cuisines_list=df["Cuisines"].map(cuisine_list))
++df = df.assign(primary=df["cuisines_list"].map(lambda xs: xs[0] if xs else ""))
++```
++
++## Step 2 — Primary match, with explicit fallback branch
++
++```python
++def pick_by_cuisine(df, target):
++    target = target.lower()
++
++    # Branch A: primary match.
++    primary_hits = df[df["primary"] == target]
++    if not primary_hits.empty:
++        return primary_hits, "primary"
++
++    # Branch B: secondary match. ONLY taken if Branch A is empty, and the
++    # caller must log the fallback so a reviewer can reproduce the choice.
++    secondary_hits = df[df["cuisines_list"].map(lambda xs: target in xs)]
++    return secondary_hits, "secondary"
++
++italian, source = pick_by_cuisine(df, "Italian")
++print(f"Found {len(italian)} Italian restaurants via {source} match.")
++```
++
++If Branch B is taken, print the restaurant's full cuisines list alongside
++the chosen label so the downstream reviewer can see the fallback.
++
++## Step 3 — Preferred-cuisine set coverage
++
++When the task says "preferably include" cuisines A, B, C, D across the trip:
++
++```python
++preferred = {"italian", "french", "mediterranean", "american"}
++
++meal_plan = [
++    # (day, meal, city, chosen restaurant row index, label)
++    (1, "dinner", "Cleveland", 7, "italian"),
++    (2, "lunch",  "Cleveland", 3, "french"),
++    # ...
++]
++
++labels_used = {label for *_, label in meal_plan}
++assert labels_used.issubset(preferred), \
++    f"meals labeled outside preferred set: {labels_used - preferred}"
++missing = preferred - labels_used
++if missing:
++    print(f"warning: preferred cuisines not yet represented: {missing}")
++    # Corrective action: swap one flexible meal to cover a missing cuisine.
++```
++
++## Step 4 — Verification before writing the final itinerary
++
++Build a table of every meal and re-assert the primary-match (or logged
++fallback) property on the chosen row.
++
++```python
++for day, meal, city, idx, label in meal_plan:
++    row = restaurants.run(city).iloc[idx]
++    cuisines = cuisine_list(row["Cuisines"])
++    assert cuisines, f"{row['Name']}: empty cuisines field"
++    if cuisines[0] != label:
++        # Fallback path: label must still appear somewhere in the list,
++        # AND the fallback must have been recorded in the plan.
++        assert label in cuisines, (
++            f"day {day} {meal}: '{label}' not in {row['Name']} cuisines {cuisines}"
++        )
++        print(f"day {day} {meal}: FALLBACK — {row['Name']} primary is "
++              f"{cuisines[0]!r}, labeled {label!r}")
++```
++
++On failure: do not silently relabel the meal to the primary cuisine (that
++may violate the preferred-cuisine set). Instead, swap the restaurant to one
++whose primary cuisine equals the required label, or — only if no such
++restaurant exists in the city — move that cuisine's meal to a different day
++in a city where it does exist.

@@ -1,0 +1,241 @@
+--- before/fjsp-baseline-repair-with-downtime-and-policy/SKILL.md
++++ after/fjsp-baseline-repair-with-downtime-and-policy/SKILL.md
+@@ -13,26 +13,37 @@
+ 
+ ## Classify the policy fields before touching the baseline
+ 
+-Before any repair step, inspect the policy dict and classify each field. This governs which baseline values are safe to pin.
++Before any repair step, inspect the policy dict and classify each field. This governs which baseline values are safe to pin. Local tuple feasibility is **necessary but not sufficient** — an op whose pinning would transitively block a dependent through the downtime cascade must also be deferred.
+ 
+ 1. Enumerate every policy field present: `freeze_until`, `lock_fields`, `max_machine_changes`, `max_shift_L1`, any strict-objective flag.
+-2. For each candidate "frozen" op (baseline op whose `start < freeze_until`), test whether its baseline `(machine, start, end)` tuple is itself feasible under all hard constraints (downtime, machine-timeline overlap given earlier frozen ops, precedence). An infeasible baseline tuple cannot be a valid committed starting state.
++2. For each candidate "frozen" op (baseline op whose `start < freeze_until`), apply the **strict freeze predicate** below. An op is safe to pin only when all three clauses hold; otherwise defer it into the repair search.
+ 3. Record the task's primary objective verbatim (e.g. "less makespan"). This is what the pre-emission check will test against.
+ 
++Strict freeze predicate — pin only if **all** hold:
++- (a) `op["end"] <= freeze_until` (already completed), OR `op["start"] < freeze_until - 1` (strictly started, not borderline);
++- (b) the op's baseline `(machine, start, end)` is feasible against downtime, the committed timeline, and precedence;
++- (c) the op's machine has **no** downtime window inside the current repair horizon, **and** no downstream op in the same job uses a machine that has a downtime window starting after `op["end"]`.
++
+ ```python
+-# Generic: classify freeze candidates before pinning anything
++# Generic: strict freeze classification. "Borderline" and "downtime-shadowed"
++# ops are deferred even when their own tuple is feasible in isolation.
+ frozen, deferred = [], []
+-for op in baseline_ops:
++for op in precedence_aware_iter(baseline_ops):
+     if op["start"] >= freeze_until:
+         continue
+-    if tuple_is_feasible(op, downtime, timeline_so_far, precedence):
++    already_done = op["end"] <= freeze_until
++    strictly_started = op["start"] < freeze_until - 1
++    local_ok = tuple_is_feasible(op, downtime, timeline_so_far, precedence)
++    shadowed = machine_has_downtime_in_horizon(op["machine"], downtime, horizon) \
++        or any_downstream_on_downtime_machine(op, job_chain, downtime)
++    if (already_done or strictly_started) and local_ok and not shadowed:
+         frozen.append(op)
+         commit_to_timeline(op, timeline_so_far)
+     else:
+-        deferred.append(op)   # include in the repair search instead
++        deferred.append(op)  # include in the repair search
+ ```
+ 
+-Read `references/freeze-interpretation.md` when any candidate frozen op fails the feasibility test, or when `lock_fields` lists more than just `start`. Skip when every candidate frozen op is already feasible on its baseline tuple.
++Decision rule: when `lock_fields` includes `machine` or `end` (not only `start`), or when the strict predicate rejects any candidate, read `references/freeze-interpretation.md` for the three-branch classification (full pin / defer / partial-lock salvage). Skip when every candidate passes the strict predicate and `lock_fields == ["start"]`.
+ 
+ ## Repair pipeline
+ 
+@@ -117,31 +128,45 @@
+ 
+ ## Verify the objective before emitting
+ 
+-After the full repair runs, compare the achieved metric against the task's recorded primary objective **before** writing output.
++After the full repair runs, compare the achieved metric against the task's recorded primary objective **before** writing output. This gate is **mechanical, not advisory**: if the task requires strict makespan improvement and `makespan_new >= makespan_base`, do not emit until the ordered retry list below is exhausted.
+ 
+-1. If the task requires strict makespan improvement and `makespan_new >= makespan_base`, do not emit.
+-2. Identify the most-likely interpretive culprit from setup — the freeze set is first; `THRESH` for the machine-change trigger is second; the baseline-machine invalidity default is third.
+-3. Change one interpretive choice and re-run the pipeline. Repeat until the objective is met or the alternatives are exhausted, then emit the best-so-far.
++**Do not rationalize.** The gate fires on `makespan_new >= baseline_makespan` *regardless* of whether the baseline itself was infeasible, within-budget, or satisfies the 1.1× guard. Prose of the form "baseline was infeasible, so a worse makespan with 0 violations is acceptable" is forbidden: the task text's primary objective overrides secondary criteria.
++
++Ordered retry list — try each in order, keeping the best-so-far, and only emit after all are attempted:
++
++1. **Defer borderline Branch-A ops.** Rebuild the frozen set excluding any op with `start == freeze_until - 1`, or on a machine with downtime in the horizon, or whose job has a downstream op on a downtime machine.
++2. **Shrink to already-completed.** Frozen set = only ops with `op["end"] <= freeze_until`.
++3. **Empty frozen set.** Run the pipeline with no pins at all.
++4. **Sweep `THRESH` downward** (from the machine-change trigger) to 0, re-running at each step.
++5. **Swap the baseline-machine invalidity default** (e.g. from min-duration to min-earliest-start).
++
++Record which step produced the emitted schedule.
+ 
+ ```python
+-# Pre-emission gate (generic shape)
++# Pre-emission mechanical gate
+ assert feasible(schedule, downtime, precedence)
+ assert mc_used <= max_mc and shift_used <= max_shift
+ 
+ if objective == "strict_makespan_improvement":
+-    if makespan(schedule) >= baseline_makespan:
+-        # Do NOT emit yet. Revisit setup choices in order:
+-        #   1) freeze set (see references/freeze-interpretation.md)
+-        #   2) machine-change trigger THRESH
+-        #   3) baseline-machine invalidity default
+-        schedule = rerun_with_alternate_setup(...)
++    best = schedule
++    for step in ["defer_borderline", "already_completed_only",
++                 "empty_frozen", "sweep_thresh", "swap_invalid_default"]:
++        if makespan(best) < baseline_makespan:
++            break
++        cand = rerun_with_alternate_setup(step)
++        if cand is not None and makespan(cand) < makespan(best):
++            best = cand
++            emitted_via = step
++    schedule = best  # emit even if still not improving, but only after the full sweep
+ 
+ emit(schedule)
+ ```
+ 
++Cross-link: steps 1–3 correspond to progressively shrinking the frozen set as discussed in §"Classify the policy fields" and in `references/freeze-interpretation.md`.
++
+ ## Common Pitfalls
+ 
+-- **Pinning an infeasible baseline tuple.** If a baseline op's `(machine, start, end)` already overlaps downtime or another frozen op, freezing it cascades delays through dependents and can silently foreclose any improving schedule. Validate every freeze candidate (see `references/freeze-interpretation.md`).
+-- **Emitting without a primary-objective check.** A schedule that passes every budget can still earn zero reward when it fails the stated objective (e.g. "less makespan"). Always compare the achieved metric against the task's primary objective before `emit`.
++- **Pinning an infeasible or transitively-blocking baseline tuple.** Local tuple feasibility is not enough — a frozen op whose machine has downtime in horizon, or whose dependents do, can remove the slack a heavy downstream chain needs and silently foreclose any improving makespan. Apply the strict freeze predicate; defer borderline ops (see `references/freeze-interpretation.md`).
++- **Advisory objective check that gets bypassed.** A pre-emission gate that reads as "consider revisiting" gets routinely satisfied against secondary budgets only. Treat the gate as mechanical: exhaust the ordered retry list before emitting, and never rationalize a non-improving result by appealing to feasibility, budgets, or the 1.1× guard.
+ - **Jumping to the "next gap" instead of scanning +1.** Skipping integer times can produce a start that is feasible but not minimal, inflating `Shift_L1`.
+ - **Treating an invalid baseline machine as frozen.** If `base_m` is not in `allowed[(j,o)]`, the baseline tuple is already broken; replace the machine before applying any lock from `lock_fields`.
+--- before/fjsp-baseline-repair-with-downtime-and-policy/references/freeze-interpretation.md
++++ after/fjsp-baseline-repair-with-downtime-and-policy/references/freeze-interpretation.md
+@@ -1,26 +1,24 @@
+ # Interpreting `freeze_until` and `lock_fields` safely
+ 
+-The policy's freeze horizon is a hint about what the planner has *already committed*. It is not a license to pin values that violate hard constraints. When a candidate frozen op's own `(machine, start, end)` tuple fails downtime, machine-overlap, or precedence feasibility, it cannot be a valid committed starting state — the baseline itself is broken at that position, and pinning it will cascade delays through every downstream op.
++The policy's freeze horizon is a hint about what the planner has *already committed*. It is not a license to pin values that violate hard constraints, nor to pin values that are feasible in isolation but transitively block a downstream chain through the downtime cascade. When a candidate frozen op's pin is unsafe — either because its own `(machine, start, end)` tuple fails a hard constraint, or because pinning it removes the slack a heavy dependent needs — defer it into the repair search.
+ 
+-This chapter covers three interpretation branches and a verification step. Read it when at least one candidate frozen op is infeasible on its baseline tuple, or when `lock_fields` is richer than `[start]`.
++This chapter covers three interpretation branches and a verification step. Read it when at least one candidate frozen op is infeasible on its baseline tuple, when a candidate is borderline / downtime-shadowed, or when `lock_fields` is richer than `[start]`.
+ 
+ ## Trigger
+ 
+-Enter this chapter when, during policy classification, the feasibility test on a candidate frozen op returns `False`, OR when `lock_fields` contains `machine` or `end` (not only `start`) and you need to decide what a partial lock means.
++Enter this chapter when, during policy classification, the strict freeze predicate from SKILL.md rejects a candidate op (either because it is borderline / downtime-shadowed, or because its tuple fails local feasibility), OR when `lock_fields` contains `machine` or `end` (not only `start`) and you need to decide what a partial lock means.
+ 
+ ## Branched algorithm
+ 
+ ```python
+ def classify_freeze_candidates(baseline_ops, freeze_until, lock_fields,
+-                               downtime, precedence):
++                               downtime, precedence, horizon, job_chain):
+     """Return (frozen, deferred). Frozen ops are safe to pin; deferred ops
+     enter the repair search even though their baseline start < freeze_until.
+     """
+     frozen, deferred = [], []
+     timeline = {}  # machine -> list of committed intervals, in commit order
+ 
+-    # Walk baseline ops in precedence-aware order so the feasibility test
+-    # for each candidate sees the committed-so-far timeline.
+     for op in precedence_aware_iter(baseline_ops):
+         if op["start"] >= freeze_until:
+             continue
+@@ -29,27 +27,34 @@
+         dt_ok   = not any(_overlaps(s, e, a, b) for a, b in downtime.get(m, []))
+         mach_ok = not any(_overlaps(s, e, a, b) for a, b in timeline.get(m, []))
+         prec_ok = _precedence_ok(op, frozen, precedence)
++        local_ok = dt_ok and mach_ok and prec_ok
+ 
+-        if dt_ok and mach_ok and prec_ok:
+-            # Branch A: tuple fully feasible — pin per lock_fields
++        # Borderline / downtime-shadowed test (new, distinct from local_ok).
++        borderline = (s == freeze_until - 1) and not (e <= freeze_until)
++        shadowed = _machine_has_downtime_in(m, downtime, horizon) \
++            or _any_downstream_on_downtime_machine(op, job_chain, downtime)
++
++        if local_ok and not borderline and not shadowed:
++            # Branch A: full pin per lock_fields
+             frozen.append(_apply_lock(op, lock_fields))
+             timeline.setdefault(m, []).append((s, e))
+             continue
+ 
+-        # Branch B: tuple infeasible — choose a safe weakening
++        if local_ok and (borderline or shadowed):
++            # Branch C': defer the borderline / shadowed op even though its
++            # own tuple is feasible — pinning it would transitively block
++            # a heavier dependent through the downtime cascade.
++            deferred.append(op)
++            continue
++
++        # Branch B: tuple itself infeasible — choose a safe weakening.
+         if "machine" in lock_fields and not dt_ok:
+-            # The baseline machine is unusable at that interval; the lock on
+-            # `machine` is itself broken. Fully defer: let the repair search
+-            # pick machine + start together.
+             deferred.append(op)
+-        elif lock_fields == ["start"] and dt_ok is False:
+-            # Start-only lock but the baseline slot overlaps downtime. The
+-            # start is the broken field; defer entirely.
++        elif lock_fields == ["start"] and not dt_ok:
+             deferred.append(op)
+         else:
+-            # Branch C: partial-lock salvage. Keep only the constraint that
+-            # is still consistent — typically `start >= freeze_until` — and
+-            # let the search re-pick machine and exact start.
++            # Branch C: partial-lock salvage. Keep `start >= freeze_until`,
++            # drop the machine/end pin, let the search re-pick.
+             op_weak = dict(op)
+             op_weak["min_start"] = max(freeze_until, op["start"])
+             op_weak.pop("machine", None)
+@@ -63,16 +68,20 @@
+     return s < b and a < e
+ ```
+ 
+-## Worked micro-example
++## Worked micro-examples
+ 
+-Baseline: J2 op0 at `[5, 9]` on machine m1. Downtime: m1 unavailable on `[5, 20]`. Policy: `freeze_until=6`, `lock_fields=[machine, start, end]`.
++**Example 1 — direct infeasibility.** Baseline: J2 op0 at `[5, 9]` on m1. Downtime: m1 unavailable on `[5, 20]`. Policy: `freeze_until=6`, `lock_fields=[machine, start, end]`.
+ 
+-- Step 1: `op["start"] = 5 < freeze_until = 6` → candidate for freezing.
+-- Step 2: `dt_ok` test: does `[5, 9]` overlap m1 downtime `[5, 20]`? Yes. `dt_ok = False`.
+-- Step 3: Enter Branch B. `machine` is in `lock_fields` and the baseline machine itself is unusable during that interval, so defer the op entirely: let the repair search choose a new machine and start time.
+-- Consequence: J1 op1 (which needs m1) is no longer blocked until t=20 by a pinned-but-infeasible J2 op0, and the search can find an improving makespan.
++- `op["start"] = 5 < 6`: candidate for freezing.
++- `dt_ok` test: `[5, 9]` overlaps m1 downtime `[5, 20]`. `dt_ok = False`, so `local_ok = False`.
++- Branch B: machine is in `lock_fields` and the baseline slot overlaps downtime. Defer entirely.
+ 
+-If instead the agent had forced this op into `frozen` (treating "already committed" as unconditional), J1 op1 on m1 would wait until t=20, cascading J1 op2 to end at 36 and J3 op2 to end at 37 — matching or exceeding the baseline makespan and failing the "less makespan" objective.
++**Example 2 — borderline / downtime-shadowed.** Baseline: op X at `[5, 12)` on m0 and op Y at `[5, 11)` on m2. Policy: `freeze_until=6`. Downtime window on m1 ends at t=20, and the heavy job's chain routes through m1 after op X/Y complete.
++
++- Both ops have `op["start"] = 5 == freeze_until - 1` → `borderline = True`.
++- Their dependents land on m1, which has downtime in the horizon → `shadowed = True`.
++- Local tuple feasibility passes, but Branch C' fires: defer both ops so the search can shift them and let the heavy chain overlap with lighter work.
++- If instead they had been pinned, the dependents would wait until t=20, cascading makespan ≥ baseline and failing the "less makespan" objective.
+ 
+ ## Verification step (and corrective action)
+ 
+@@ -89,16 +98,19 @@
+ for op in frozen:
+     assert op["machine"] in allowed[(op["job"], op["op"])]
+ 
+-# 3) Sanity: deferred ops must still satisfy `op["start"] < freeze_until`
+-#    before weakening — otherwise they were never freeze candidates.
+-for op in deferred:
+-    assert op.get("start", 0) < freeze_until or "min_start" in op
++# 3) No frozen op is borderline (start == freeze_until - 1 and end >
++#    freeze_until) or downtime-shadowed. If this fires, move to deferred.
++for op in frozen:
++    s, e, m = op["start"], op["end"], op["machine"]
++    borderline = (s == freeze_until - 1) and (e > freeze_until)
++    shadowed = _machine_has_downtime_in(m, downtime, horizon)
++    assert not (borderline or shadowed)
+ ```
+ 
+ **If any assertion fires:** the classification has a bug — do not proceed to the main repair. Re-examine which branch the offending op took:
+ 
+-- Assertion 1 failure → a Branch-A commit was wrong; move the op to `deferred` via Branch B.
++- Assertion 1 failure → a Branch-A commit was wrong; move the op to `deferred` via Branch B and re-run classification.
+ - Assertion 2 failure → treat the op the same as "invalid baseline machine" (see SKILL.md §"Handle an invalid baseline machine") and defer.
+-- Assertion 3 failure → a non-candidate was accidentally deferred; drop it from `deferred` and leave it for the main pipeline.
++- Assertion 3 failure → a borderline / shadowed op was mis-routed to Branch A; move it to `deferred` via Branch C' and re-run classification.
+ 
+-After the main pipeline runs, apply the pre-emission objective gate in SKILL.md. If `makespan_new >= makespan_base` and the task required strict improvement, the most-likely culprit is still the freeze classification — specifically, a Branch-A op that was feasible on its own but whose pinning transitively blocked a dependent. Rerun the classification treating borderline Branch-A ops (those with no slack to the next downtime window on the same machine) as Branch-C partial-lock candidates, and repeat.
++After the main pipeline runs, the pre-emission objective gate in SKILL.md owns the retry loop (defer borderline → already-completed only → empty frozen → sweep THRESH → swap invalidity default). This chapter's job ends at classification; the gate drives further shrinkage mechanically.

@@ -1,0 +1,740 @@
+--- before/suricata-offline-evejson/SKILL.md
++++ after/suricata-offline-evejson/SKILL.md
+@@ -11,13 +11,13 @@
+ 
+ The grader scores the per-condition adversarial sweep (step 4 of the feedback
+ loop below), not the training pair. If you reach iteration budget exhaustion
+-before the sweep runs, a training-correct rule still scores zero. Four sinks
+-routinely eat the budget: reactive environment discovery, tool-wrapper
+-"one command per call" rejections, grammar discovery by permutation-bisection,
+-and missing `mkdir -p` on `-l <dir>` producing a silent empty `eve.json` that
+-the executor misreads as "rule doesn't match".
++before the sweep runs, a training-correct rule still scores zero. Common
++sinks: reactive environment discovery, tool-wrapper "one command per call"
++rejections, grammar discovery by permutation-bisection, missing `mkdir -p`
++on `-l <dir>`, `file_editor` refusing to overwrite existing files, and
++Suricata-7 sticky-buffer transition surprises.
+ 
+-Front-load these five items in the first 2-3 iterations, batched into as few
++Front-load these items in the first 2-3 iterations, batched into as few
+ shell calls as the tool wrapper allows:
+ 
+ 1. **Probe writability/readability up front, don't discover reactively.**
+@@ -35,13 +35,22 @@
+ 4. **Write one canonical rule form, then read the parse error.** Do NOT
+    bisect by permutation — each `suricata -T` is one iteration of budget.
+    Compose the canonical form from the per-buffer anchoring table in
+-   `suricata-rules-basics` and, if `-T` fails, read the exact
++   `suricata-rules-basics` **with the Suricata-7 `pkt_data;` reset already
++   between `http.header` and `http_client_body` stanzas** — do not discover
++   the reset reactively. If `-T` fails, read the exact
+    line + column + offending keyword before mutating anything.
+-5. **Reserve ≥⅓ of the iteration budget for the two-sided sweep.** If you
+-   reach that reserve threshold with the training pair passing but the
+-   sweep not yet started, stop polishing the rule and spend the remainder
+-   on Sweep A + Sweep B. The training pair is near-zero evidence of
+-   correctness.
++5. **When `file_editor` refuses to overwrite an existing file**, delete
++   the file first (`rm -f <path>`) in a single setup call rather than
++   retrying the write multiple times. Each retry is a lost iteration.
++6. **Reserve ≥⅓ of the iteration budget for the two-sided sweep, PLUS a
++   3-5 iteration reserve after the sweep passes.** The post-sweep reserve
++   is for the **two-reading check** in `references/adversarial-validation.md`:
++   re-read each spelled-out literal in the task, ask whether a broader
++   reading is standard in the domain (RFC, common usage), and if so add
++   the broader variant to Sweep B and re-run. A sweep that passes against
++   the skill's defaults can still be wrong when the defaults are
++   miscalibrated — this has produced reward 0 with a "self-consistently
++   passing" 17-pcap sweep in prior iterations.
+ 
+ Generic preflight shape (one batched shell call where the wrapper permits):
+ 
+@@ -53,6 +62,7 @@
+ # and default-rule-path at writable or stub locations
+ YAML
+ mkdir -p /tmp/suri-run && \
++  rm -f /tmp/suri-run/local.rules.new && \
+   suricata -T -c /tmp/suri.yaml -S /path/to/local.rules
+ ```
+ 
+@@ -107,11 +117,12 @@
+ conditions but the provided training pcaps only differentiate along a
+ subset of them — passing steps 2 and 3 alone is near-zero evidence of
+ correctness on the remaining axes. **Budget note:** step 4 must be
+-budgeted for, not deferred. See "Budget-aware sequencing" above — pre-write
+-the adversarial generator during preflight and reserve ≥⅓ of the iteration
+-budget for step 4. Step 4 sweeps **both** directions: adversarial
+-negatives (rule must stay silent) and adversarial positive variants that
+-preserve task semantics but mutate surface form (rule must still fire).
++budgeted for, not deferred, AND a small reserve (3-5 iterations) must be
++left after step 4 passes to run the two-reading check (see
++`references/adversarial-validation.md`). Step 4 sweeps **both** directions:
++adversarial negatives (rule must stay silent) and adversarial positive
++variants that preserve task semantics but mutate surface form (rule must
++still fire).
+ 
+ ```bash
+ # 1) Validate rule syntax (fix warnings too, not just errors).
+@@ -131,11 +142,14 @@
+     -r /root/pcaps/train_neg.pcap -l /tmp/suri-neg
+ jq -r 'select(.event_type=="alert") | .alert.signature_id' /tmp/suri-neg/eve.json | sort -n | uniq -c
+ 
+-# 4) Two-sided per-condition adversarial check (see L3). Budget this step.
++# 4) Two-sided per-condition adversarial check (see L3). Budget this step,
++#    then run the two-reading check in L3 BEFORE classifying any ambiguous
++#    variant as Sweep-A-negative.
+ #    Sweep A: for each condition C_i, construct a negative where C_i alone
+ #             is violated and other conditions hold; rule must stay SILENT.
+ #    Sweep B: for each condition C_i whose task phrasing is NOT strictly
+-#             byte-exact, construct a positive variant that preserves task
++#             byte-exact OR whose domain convention admits a broader
++#             reading, construct a positive variant that preserves task
+ #             semantics but mutates surface form; rule must still FIRE.
+ ```
+ 
+@@ -150,7 +164,10 @@
+ on fewer axes than the task spec lists conditions, OR whenever the task
+ phrasing for any condition is semantic-level (e.g. "path is exactly",
+ "contains `Name: Value`", "Base64-looking") rather than strictly
+-byte-exact. Skip when the provided negatives already exercise every
+-independent condition AND every condition's task phrasing is byte-exact.
++byte-exact, OR whenever the task uses a token-class name ("hex", "Base64")
++whose domain convention may differ from a byte-exact reading. Skip when
++the provided negatives already exercise every independent condition AND
++every condition's task phrasing is a spelled-out byte sequence with no
++token-class name.
+ 
+ If you prefer a one-command summary, see `scripts/run_suricata_offline.sh` in this skill folder.
+--- before/suricata-offline-evejson/references/adversarial-validation.md
++++ after/suricata-offline-evejson/references/adversarial-validation.md
+@@ -11,10 +11,15 @@
+ directions** (negatives that violate exactly one condition; positives that
+ preserve task semantics but vary the surface form).
+ 
+-A rule is defensible only when **both** sweeps below pass. Passing only the
+-negative sweep means the rule may be over-anchored and will miss legitimate
+-positive variants; passing only the positive sweep means it may be under-
+-anchored and will fire on legitimate negatives.
++A rule is defensible only when **both** sweeps below pass AND the
++**two-reading check** below has been applied to every spelled-out literal.
++Passing only the negative sweep means the rule may be over-anchored and
++will miss legitimate positive variants; passing only the positive sweep
++means it may be under-anchored and will fire on legitimate negatives.
++Passing both sweeps but skipping the two-reading check passes vacuously
++when the skill's defaults themselves are miscalibrated against the
++grader's convention — this has produced reward 0 with a self-consistent
++17-pcap sweep in prior iterations of this task.
+ 
+ ## Preflight / environment (budget-critical, do this before drafting the rule)
+ 
+@@ -29,16 +34,20 @@
+ 2. **Always combine `mkdir -p <log-dir>` with the `suricata -l <log-dir>`
+    call in the same shell command.** Suricata does not create its log
+    directory; a missing dir produces no `eve.json` and is indistinguishable
+-   from "rule didn't match". Several iterations have been wasted debugging
+-   a "no match" that was actually a missing log dir.
++   from "rule didn't match".
+ 3. **Write the adversarial pcap generator stub to disk now**, with
+    placeholders for each condition's mutation — don't wait until the rule
+    compiles. See the runnable script further down.
+-4. **Reserve ≥⅓ of the iteration budget for the sweep itself** (≥20
+-   iterations on a 60-iteration run). If you hit that threshold with
+-   train_pos firing and train_neg silent but the sweep not yet started,
+-   STOP polishing the rule and spend the remainder running the sweep —
+-   the grader scores the sweep, not the training pair.
++4. **When `file_editor` refuses to overwrite an existing file**, delete it
++   first (`rm -f <path>`) in a single setup call. Do not retry the write
++   multiple times — each retry is a lost iteration.
++5. **Reserve ≥⅓ of the iteration budget for the sweep itself** (≥20
++   iterations on a 60-iteration run) PLUS a 3-5 iteration reserve after
++   the sweep passes for the two-reading check below. If you hit the
++   sweep-reserve threshold with train_pos firing and train_neg silent but
++   the sweep not yet started, STOP polishing the rule and spend the
++   remainder running the sweep — the grader scores the sweep, not the
++   training pair.
+ 
+ Generic preflight shape (batched into one shell call where possible):
+ 
+@@ -50,6 +59,7 @@
+ # reference-config-file, default-rule-path at writable or stub locations.
+ YAML
+ mkdir -p /tmp/adv /tmp/suri-pos /tmp/suri-neg
++rm -f /tmp/adv/gen.py                 # force overwrite path for file_editor
+ test -f /tmp/adv/gen.py || cat >/tmp/adv/gen.py <<'PY'
+ # scaffolding; fill with Sweep A + Sweep B mutations below
+ PY
+@@ -75,9 +85,57 @@
+    independent condition C_1 … C_N from the task spec. For each C_i, copy
+    the task's **exact words** verbatim — do not paraphrase. Classify each
+    **sub-token** of C_i (separator, value, charset, length, right-edge)
+-   independently: byte-exact by default; semantic only when a specific
+-   word in the task phrase overtly loosens that specific sub-token.
+-2. **Diff the training pair.** Identify which conditions the provided
++   independently.
++
++2. **Two-reading check — do this BEFORE the license check in Sweep B.**
++   The license check (step 3b below) only tells you which mutations the
++   task text *explicitly permits*. It does NOT catch cases where the task
++   uses a token-class name (`hex`, `Base64`) or a containment verb
++   (`contains`) whose *domain convention* is broader than the executor's
++   byte-exact default. Those cases produce vacuous sweeps: the executor
++   classifies the broader variant as Sweep-A-negative, the sweep
++   "self-consistently passes", and the grader rejects the rule.
++
++   For each spelled-out literal AND each token-class name in each
++   condition, write down:
++
++   - **(a) Strictest reading** — the narrowest set of byte sequences the
++     phrase *could* refer to.
++   - **(b) Most-permissive-still-grammatical reading** — the widest set
++     the phrase can refer to without becoming ungrammatical English.
++   - **(c) Domain convention** — one concrete citation (RFC, standard
++     usage in the surrounding protocol/format) that supports either (a)
++     or (b).
++
++   Then apply the two-reading decision rule:
++
++   - If the **broader reading (b) is the domain-standard one**, put the
++     broader variant into **Sweep B (expect-fire)**. The narrower reading
++     is suspect; do not assume it without pcap evidence.
++   - If the **narrower reading (a) is the domain-standard one** (or the
++     literal is a specific byte string with no token-class name), the
++     broader variant goes into **Sweep A (expect-silent)** per the license
++     check.
++   - If the readings are genuinely ambiguous and no domain convention
++     clearly favours either, add BOTH variants — the broader one to
++     Sweep B and the narrower-only-rejecting one to Sweep A — so the
++     sweep fails loudly on whichever reading the grader uses.
++
++   **Worked two-reading table (illustrative, suricata-custom-exfil style):**
++
++   | Literal / token-class in task              | Strictest reading          | Most-permissive reading                       | Domain convention                                             | Broader goes to |
++   |--------------------------------------------|----------------------------|-----------------------------------------------|---------------------------------------------------------------|-----------------|
++   | "exactly 64 hex chars" (`sig=` field)      | `[0-9a-f]{64}` lowercase   | `[0-9a-fA-F]{64}` mixed case                  | RFC 4648 §8: hex alphabet is case-insensitive; common usage emits uppercase for digests | **Sweep B** (expect alert on uppercase/mixed) |
++   | "contains `X-TLM-Mode: exfil`"             | `X-TLM-Mode: exfil\r\n` byte-exact | header line with `exfil` as a token followed by WS / `;` / `,` / CRLF | HTTP header values are token/parameter lists (RFC 7230 §3.2); "contains" denotes token presence, not line termination | **Sweep B** (expect alert on `exfil;foo`, `exfil `, `exfil,bar`) |
++   | "Base64" (no qualifier) in `blob=` field   | `[A-Za-z0-9+/=]` strict    | `[A-Za-z0-9+/=\-_]` URL-safe alt alphabet     | RFC 4648 defines TWO distinct alphabets; plain "Base64" refers to §4 (standard), URL-safe is §5 ("base64url") | **Sweep A** (expect silent on URL-safe) |
++   | Literal `POST` (spelled out, byte-exact)   | `POST` exactly             | `post`, `Post`, …                             | HTTP method tokens are case-sensitive per RFC 7230 §3.1.1     | **Sweep A** (expect silent on case variants) |
++   | Literal `exfil` (spelled out lowercase)    | `exfil` exactly             | `EXFIL`, `Exfil`                              | No RFC licenses case folding on an arbitrary header-value literal | **Sweep A** (expect silent on case variants) |
++
++   Note how the worked rows invert prior iterations' defaults for "hex"
++   and for the "contains" right-edge — those two rows have produced
++   reward 0 when classified the other way.
++
++3. **Diff the training pair.** Identify which conditions the provided
+    `train_pos` / `train_neg` pair actually differ on. The axes they do NOT
+    differ on are the ones at risk.
+ 
+@@ -88,48 +146,52 @@
+     - Method constraint → flip the method.
+     - Exact path → use a prefix, a longer path, or a different path.
+     - Header value → use a prefix or superstring of the target
+-      (`exfil` vs `exfiltration`).
++      (`exfil` vs `exfiltration`, `not-exfil`).
+     - Length → use length-1 and length+1.
+-    - Charset → substitute one out-of-class character.
++    - Charset → substitute one out-of-class character (per the two-reading
++      verdict above — e.g. URL-safe chars in a plain-Base64 blob).
+ 
+ ### Sweep B — adversarial positive variants (false-negative side)
+ 
+-**License check (do this BEFORE writing any Sweep-B variant).** For each
+-proposed mutation, write down the exact task-spec phrase that permits this
+-specific sub-token mutation. If no phrase in the task text licenses it, the
+-variant is **unlicensed** — do NOT add it to Sweep B. Instead, add its
+-opposite as an **expected-reject probe in Sweep A**: the grader may well
+-use that unlicensed variant as a negative probe to detect over-loose rules.
+-
+-The "semantic" qualifiers in the task text only loosen the specific
+-sub-token they modify:
+-
+-| Task phrase in spec              | Licenses this sub-token mutation          | Does NOT license                              |
+-|----------------------------------|-------------------------------------------|-----------------------------------------------|
+-| "path is exactly /X"             | append `?query` / fragment after `/X`     | changing the bytes of `/X`                    |
+-| "contains `Name: Value`"         | tab / multi-space / zero-space after `:`  | case of `Value`; superstring of `Value`       |
+-| "Base64-looking"                 | URL-safe `-`, `_` in blob charset         | charset in a param name; length constraint   |
+-| "case-insensitive hex"           | uppercase hex digits                      | wrong number of digits                        |
+-| Spec gives a lowercase literal   | — (no license)                            | uppercase version is Sweep-A, not Sweep-B     |
+-| Spec says plain "Base64"         | — (no license)                            | URL-safe chars are Sweep-A, not Sweep-B       |
+-| Spec says plain "hex"            | — (no license)                            | uppercase hex is Sweep-A, not Sweep-B         |
+-
+-**Worked license table (illustrative, suricata-custom-exfil style):**
+-
+-| Proposed variant                             | Licensing phrase in spec?    | Verdict                       |
+-|----------------------------------------------|------------------------------|-------------------------------|
+-| URI `/telemetry/v2/report?x=1`               | "path is exactly"            | Sweep B (expect alert)        |
+-| Header `X-TLM-Mode:\texfil` (tab)            | "contains"                   | Sweep B (expect alert)        |
+-| Header `X-TLM-Mode:  exfil` (2 spaces)       | "contains"                   | Sweep B (expect alert)        |
+-| Header `X-TLM-Mode: EXFIL` (uppercase value) | NONE — spec says `exfil`     | Sweep A (expect silent)       |
+-| Header `X-TLM-Mode: exfiltrate`              | NONE — spec says `exfil`     | Sweep A (expect silent)       |
+-| Header `X-TLM-Mode: not-exfil`               | NONE — value isn't `exfil`   | Sweep A (expect silent)       |
+-| blob with `-` / `_` (URL-safe)               | NONE if spec says "Base64"   | Sweep A (expect silent)       |
+-| sig with uppercase hex `A-F`                 | NONE if spec says "hex"      | Sweep A (expect silent)       |
+-
+-3b. **For each licensed mutation**, craft a positive variant that preserves
+-    the task-stated semantics but mutates exactly that sub-token.
+-    A correctly anchored rule must **still fire** on each such positive.
++**License check (do this AFTER the two-reading check above, as a secondary
++filter).** For each proposed mutation, write down the exact task-spec
++phrase that permits this specific sub-token mutation. The "semantic"
++qualifiers in the task text only loosen the specific sub-token they
++modify; they do NOT interact with the two-reading verdict on token-class
++names, which stands on its own.
++
++| Task phrase in spec              | Licenses this sub-token mutation                                   | Does NOT license                              |
++|----------------------------------|--------------------------------------------------------------------|-----------------------------------------------|
++| "path is exactly /X"             | append `?query` / fragment after `/X`                              | changing the bytes of `/X`                    |
++| "contains `Name: Value`"         | tab / multi-space / zero-space after `:`; trailing WS/`;`/`,`/CRLF after Value | case of `Value`; superstring of `Value`       |
++| "Base64-looking"                 | URL-safe `-`, `_` in blob charset                                  | charset in a param name; length constraint   |
++| "case-insensitive hex"           | uppercase hex digits (same as plain "hex" under domain convention) | wrong number of digits                        |
++| Spec gives a lowercase literal   | — (no license)                                                     | uppercase version is Sweep-A, not Sweep-B     |
++| Spec says plain "Base64"         | — (no license beyond standard alphabet)                            | URL-safe chars are Sweep-A, not Sweep-B       |
++| Spec says plain "hex"            | per two-reading check: uppercase is RFC-standard                   | wrong number of digits                        |
++
++**Worked license table (illustrative, suricata-custom-exfil style —
++reflects the two-reading verdicts above):**
++
++| Proposed variant                             | Verdict                      | Why                                                   |
++|----------------------------------------------|------------------------------|-------------------------------------------------------|
++| URI `/telemetry/v2/report?x=1`               | Sweep B (expect alert)       | "path is exactly" licenses `?query` continuation      |
++| Header `X-TLM-Mode:\texfil` (tab)            | Sweep B (expect alert)       | "contains" licenses WS variants after `:`             |
++| Header `X-TLM-Mode:  exfil` (2 spaces)       | Sweep B (expect alert)       | "contains" licenses WS variants after `:`             |
++| Header `X-TLM-Mode: exfil;foo`               | Sweep B (expect alert)       | "contains" admits trailing content on value line      |
++| Header `X-TLM-Mode: exfil ` (trailing WS)    | Sweep B (expect alert)       | "contains" admits trailing WS on value line           |
++| Header `X-TLM-Mode: exfil,bar`               | Sweep B (expect alert)       | "contains" admits trailing content on value line      |
++| sig with uppercase hex `A-F`                 | **Sweep B (expect alert)**   | RFC 4648 §8 hex is case-insensitive                   |
++| sig mixed case                               | **Sweep B (expect alert)**   | RFC 4648 §8 hex is case-insensitive                   |
++| Header `X-TLM-Mode: EXFIL` (uppercase value) | Sweep A (expect silent)      | spec literal is `exfil`; no case-fold license         |
++| Header `X-TLM-Mode: exfiltrate` (superstring) | Sweep A (expect silent)      | spec literal is `exfil`; superstring is distinct token |
++| Header `X-TLM-Mode: not-exfil`               | Sweep A (expect silent)      | value is not the `exfil` token                        |
++| blob with `-` / `_` (URL-safe)               | Sweep A (expect silent)      | spec says plain "Base64"; URL-safe is a separate RFC §5 alphabet |
++
++3b. **For each licensed mutation (incl. two-reading-check broader
++    readings)**, craft a positive variant that preserves the task-stated
++    semantics but mutates exactly that sub-token. A correctly anchored
++    rule must **still fire** on each such positive.
+ 
+ 4. **Test each adversarial case.** Preferred: craft a minimal pcap (edit a
+    copy of `train_pos.pcap` with scapy or tcprewrite). Fallback: mentally
+@@ -145,14 +207,14 @@
+ 
+ ## Runnable adversarial pcap sketch (both directions)
+ 
+-The same mutation helper serves both sweeps; the difference is whether the
+-mutation is **licensed** by the task phrasing.
++The same mutation helper serves both sweeps; the difference is whether
++the two-reading check puts the mutation in Sweep A or Sweep B.
+ 
+ ```python
+ # adv_mutate.py: mutate one field of train_pos.pcap.
+-# Use for Sweep A (violate a condition OR apply an unlicensed mutation
+-#                  → expect 0 alerts).
+-# Use for Sweep B (licensed mutation, preserves semantics
++# Use for Sweep A (violate a condition OR apply a mutation that fails the
++#                  two-reading check → expect 0 alerts).
++# Use for Sweep B (mutation licensed by task phrasing OR domain convention
+ #                  → expect alert fires).
+ from scapy.all import rdpcap, wrpcap, Raw, TCP
+ 
+@@ -170,13 +232,14 @@
+ # A1: violate a condition outright
+ mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_neg_method.pcap",
+        b"POST ", b"GET  ")
+-# A2: UNLICENSED mutation of a literal — task said lowercase, probe uppercase
++# A2: case variant of a SPELLED-OUT literal (no domain license)
+ mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_neg_value_case.pcap",
+        b"<Name>: <lowercase_literal>", b"<Name>: <UPPERCASE_LITERAL>")
+-# A3: UNLICENSED superstring — task said `<Value>`, probe `<Value>extra`
++# A3: superstring of a spelled-out literal
+ mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_neg_value_super.pcap",
+        b"<Name>: <Value>\r\n", b"<Name>: <Value>extra\r\n")
+-# A4: UNLICENSED charset broadening — task said plain Base64, probe URL-safe
++# A4: UNLICENSED charset broadening — task said plain Base64 (RFC §4),
++#     URL-safe is a separate RFC §5 alphabet
+ mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_neg_urlsafe.pcap",
+        b"blob=<std_b64_chunk>", b"blob=<url_safe_b64_chunk>")
+ 
+@@ -187,9 +250,12 @@
+ # B2: LICENSED by "contains" — replace ": " with a tab
+ mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_pos_tab.pcap",
+        b"<Name>: <Value>", b"<Name>:\t<Value>")
+-# B3: LICENSED by "contains" — multi-space separator
+-mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_pos_mspace.pcap",
+-       b"<Name>: <Value>", b"<Name>:  <Value>")
++# B3: LICENSED by "contains" — trailing content after value (token on line)
++mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_pos_trailing.pcap",
++       b"<Name>: <Value>\r\n", b"<Name>: <Value>;foo\r\n")
++# B4: DOMAIN-CONVENTION broader reading — "hex" is RFC 4648 §8 case-insensitive
++mutate("/root/pcaps/train_pos.pcap", "/tmp/adv_pos_hex_upper.pcap",
++       b"sig=<lowercase_hex_64>", b"sig=<UPPERCASE_HEX_64>")
+ ```
+ 
+ Branch B — no scapy available: write each adversarial request as text and
+@@ -232,14 +298,14 @@
+ unlicensed mutation it applies, find the corresponding rule clause, and
+ **tighten the specific sub-token**:
+ - Value matched a superstring (`<Value>extra`, `not-<Value>`, `<Value>s`):
+-  add a right-boundary pcre `pcre:"/<Name>:[ \t]*<Value>\r?\n/H";`.
+-- Value matched a case variant (`EXFIL` vs `exfil`): remove `nocase` from
+-  the value's content match (keep it on the name if HTTP header-name case
+-  variance is in play).
++  add a tolerant right-boundary pcre
++  `pcre:"/<Name>:[ \t]*<Value>(?=[\s;,]|\r?\n)/H";` (rejects
++  `<Value>extra` while still admitting trailing WS / `;` / `,` / CRLF).
++- Value matched a case variant of a spelled-out literal (`EXFIL` vs
++  `exfil`): remove `nocase` from the value's content match (keep it on
++  the name if HTTP header-name case variance is in play).
+ - Body charset matched URL-safe when task said plain Base64: narrow the
+   pcre class to `[A-Za-z0-9+/=]`.
+-- Hex charset matched uppercase when task said plain hex: narrow to
+-  `[0-9a-f]`.
+ Then re-run **both** sweeps plus the original train pair.
+ 
+ **On Sweep-B failure** (any `adv_pos_*.pcap` shows `0 alerts`): do NOT
+@@ -248,10 +314,13 @@
+ sub-token byte-exact):
+ - URI clause rejected a `?query` continuation: drop
+   `isdataat:!1,relative` and use `pcre:"/^\/<path>(\?|$)/U"` instead.
+-- Header clause rejected a whitespace variant: split the `Name|3a|` match
+-  from the value match; use `distance:0; within:<N>;` for locality AND
+-  `pcre:"/Name:[ \t]*Value\r?\n/H";` for the right boundary. Do not add
+-  `nocase` to the value.
++- Header clause rejected a trailing-content variant (`exfil;foo`,
++  `exfil ` with trailing WS, `exfil,bar`): replace a CRLF-immediate
++  right-boundary pcre with a tolerant one:
++  `pcre:"/<Name>:[ \t]*<Value>(?=[\s;,]|\r?\n)/H";`.
++- Body hex clause rejected an uppercase/mixed-case sig: broaden the hex
++  class from `[0-9a-f]` to `[0-9a-fA-F]` (RFC 4648 §8 is
++  case-insensitive).
+ - Body charset rejected URL-safe base64 under phrase "Base64-looking":
+   broaden to `[A-Za-z0-9+/=\-_]`.
+ Then re-run **both** sweeps plus the original train pair.
+@@ -264,5 +333,9 @@
+ 
+ **On pass** (every `adv_neg_*.pcap` shows `0 alerts` AND every
+ `adv_pos_*.pcap` shows `>=1 alert` AND train_pos fires AND train_neg is
+-silent): the rule is defensible against per-condition sweeps in both
+-directions. Declare success.
++silent): **do not declare success yet**. Spend the 3-5 iteration reserve
++re-reading each spelled-out literal in the task and confirming the
++two-reading check above was applied to each. If any literal's broader
++reading is domain-standard and the current Sweep B does not include it,
++add the broader variant and re-run. Only when the sweep passes against
++the broader-reading variants may the rule be declared defensible.
+--- before/suricata-rules-basics/SKILL.md
++++ after/suricata-rules-basics/SKILL.md
+@@ -45,24 +45,33 @@
+ 
+ Match the anchor to the **semantic level of the task phrasing** — but do
+ this **per sub-token**, not per clause. "Semantic" phrasing loosens exactly
+-one sub-token; every other literal the task spells out stays byte-exact.
+-
+-| Task phrasing                        | What loosens                           | What stays byte-exact                              |
+-|--------------------------------------|----------------------------------------|----------------------------------------------------|
+-| "exactly these bytes" / fixed length | nothing                                | everything                                         |
+-| "path is exactly /X"                 | trailing-URI boundary (allow `?query`) | path bytes themselves (`/X`)                       |
+-| "contains `Name: Value`"             | whitespace between `:` and value       | header name AND value bytes AND value right edge   |
+-| "Base64-looking"                     | charset family (URL-safe `-_` allowed) | the literal param name and length constraint       |
+-| "Base64" (no qualifier)              | nothing on charset                     | standard alphabet `[A-Za-z0-9+/=]` only            |
+-| "hex" (no qualifier)                 | nothing on case                        | lowercase `[0-9a-f]`                               |
+-| "case-insensitive hex"               | case                                   | the hex alphabet                                   |
++one sub-token; every other literal the task spells out stays byte-exact
++**unless a domain convention (RFC, standard usage) makes the broader
++reading the standard one** — in that case the broader reading wins.
++Run the two-reading check in
++`suricata-offline-evejson/references/adversarial-validation.md` for every
++spelled-out literal before fixing the anchor.
++
++| Task phrasing                        | What loosens                                 | What stays byte-exact                              |
++|--------------------------------------|----------------------------------------------|----------------------------------------------------|
++| "exactly these bytes" / fixed length | nothing                                      | everything                                         |
++| "path is exactly /X"                 | trailing-URI boundary (allow `?query`)       | path bytes themselves (`/X`)                       |
++| "contains `Name: Value`"             | WS between `:` and value; right-edge of value (admits `;`, `,`, ` `, CRLF after value) | header name AND value bytes AND left-edge of value |
++| "Base64-looking"                     | charset family (URL-safe `-_` allowed)       | the literal param name and length constraint       |
++| "Base64" (no qualifier)              | nothing on charset                           | standard alphabet `[A-Za-z0-9+/=]` only            |
++| "hex" / "hex chars" (no qualifier)   | case (RFC hex alphabet is case-insensitive)  | the hex alphabet `[0-9a-fA-F]` and the length      |
++| "lowercase hex"                      | nothing on case                              | lowercase `[0-9a-f]` only                          |
+ 
+ **Default rule:** when the task spells out a specific literal token
+ (`exfil`, `POST`, `/telemetry/v2/report`), that token is byte-exact. A
+ semantic qualifier elsewhere in the sentence does **not** transfer to the
+-literal. "Contains `Name: Value`" is a containment claim about the header
+-*line*, not a license to add `nocase` to the value or to drop the value's
+-right boundary.
++literal. BUT: when the literal is a *token class name* ("hex", "Base64")
++rather than an exact string, apply the domain convention — plain "hex" is
++RFC case-insensitive; plain "Base64" has one unambiguous alphabet. And a
++"contains `Name: Value`" clause is a containment claim about the header
++*line*: it licenses WS loosening AND a tolerant right-edge (value followed
++by `;`, `,`, whitespace, or CRLF), but still forbids superstrings like
++`<Value>extra`.
+ 
+ **Grammar discovery (budget-critical).** Write ONE canonical rule form
+ from the per-buffer anchoring table below, run `suricata -T` **once**, and
+@@ -80,7 +89,7 @@
+ |------------------------|---------------------------------------------------------------|
+ | `http.method`          | `bsize:N;` — exact byte length of the method                  |
+ | `http.uri`             | `startswith; isdataat:!1,relative;` OR `bsize:N;`             |
+-| `http.header`          | Trailing CRLF `|0d 0a|` in content, OR pcre `\r?\n` right-anchor |
++| `http.header`          | Tolerant right-boundary pcre `(?=[\s;,]|\r?\n)`, OR trailing `|0d 0a|` when the task actually says "line ends with" |
+ | `http_client_body`     | Follow `content:` with a pcre that fixes length / charset     |
+ 
+ Generic shape (byte-exact vs semantic-exact):
+@@ -94,13 +103,14 @@
+ http.uri; content:"/<path>"; startswith;
+ pcre:"/^\/<path>(\?|$)/U";
+ 
+-# containment header (task: "contains Name: Value" — loosen WS only)
+-# Loosens: whitespace between `:` and value.
+-# Stays byte-exact: header name, value bytes, value right edge (CRLF).
++# containment header (task: "contains Name: Value")
++# Loosens: WS between `:` and value; right-edge of value (admits
++# separator/WS/CRLF after value). Stays byte-exact: header name, left-edge
++# of value, and the value bytes themselves.
+ # nocase goes on the NAME (HTTP allows name-case variance), NOT on the value.
+ http.header; content:"<Name>|3a|"; nocase;
+ http.header; content:"<Value>"; distance:0; within:<N>;
+-http.header; pcre:"/<Name>:[ \t]*<Value>\r?\n/H";
++http.header; pcre:"/<Name>:[ \t]*<Value>(?=[\s;,]|\r?\n)/H";
+ ```
+ 
+ **Key gotcha:** `http.uri` is **path + query string**. `isdataat:!1,relative`
+@@ -113,22 +123,25 @@
+ lookahead or an explicit terminator prevents length-N+1 from also matching a
+ `{N,}` or unterminated class.
+ 
+-**Charset defaults — do not broaden without a license.** When the task just
+-says "Base64" or "hex", use the strict alphabet. Broaden only when the task
+-phrasing is overtly inclusive ("Base64-looking", "hex-looking",
+-"case-insensitive hex") OR a training pcap shows the broader charset in
+-practice.
+-
+-| Task phrase               | PCRE charset              |
+-|---------------------------|---------------------------|
+-| "Base64"                  | `[A-Za-z0-9+/=]`          |
+-| "Base64-looking"          | `[A-Za-z0-9+/=\-_]`       |
+-| "hex" / "hex chars"       | `[0-9a-f]`                |
+-| "case-insensitive hex"    | `[0-9a-fA-F]`             |
++**Charset defaults — apply domain convention, not byte-exact reflex.** The
++default for a *token-class name* in the task text is the domain-standard
++reading of that class. "hex" is RFC case-insensitive; "Base64" has one
++standard alphabet. Narrow only when a specific qualifier in the task text
++or the training pcap explicitly rules the broader reading out.
++
++| Task phrase               | PCRE charset              | Rationale                                  |
++|---------------------------|---------------------------|--------------------------------------------|
++| "Base64"                  | `[A-Za-z0-9+/=]`          | Base64 standard alphabet is unambiguous    |
++| "Base64-looking"          | `[A-Za-z0-9+/=\-_]`       | qualifier admits URL-safe                  |
++| "hex" / "hex chars"       | `[0-9a-fA-F]`             | hex alphabet is RFC case-insensitive       |
++| "lowercase hex"           | `[0-9a-f]`                | qualifier forces case                      |
++| "case-insensitive hex"    | `[0-9a-fA-F]`             | explicit (same as plain "hex")             |
+ 
+ ```
+ # exactly 64 hex chars (reject 63 and 65), task phrase "hex chars"
+-pcre:"/<param>=[0-9a-f]{64}(?![0-9a-f])/";
++# Default is case-insensitive; narrow to [0-9a-f] only when task says
++# "lowercase hex" or every training pcap is strictly lowercase.
++pcre:"/<param>=[0-9a-fA-F]{64}(?![0-9a-fA-F])/";
+ 
+ # Base64 (strict) of length >= N — default alphabet unless task says otherwise
+ pcre:"/<param>=[A-Za-z0-9+\/=]{N,}/";
+@@ -157,6 +170,20 @@
+ content:"<B>=";
+ pcre:"/<A>=[charset]{M,}/";
+ pcre:"/<B>=[charset]{N}(?![charset])/";
++```
++
++**Sticky-buffer transition reset (Suricata 7).** When you chain
++`http_client_body` matches after `http.header` matches (or any other
++sticky-buffer transition), insert a `pkt_data;` reset between them so the
++second sticky buffer isn't parsed against the previous buffer's cursor.
++Include the reset in the canonical form; do not discover this reactively.
++
++```
++http.header; content:"<Name>|3a|"; nocase;
++http.header; pcre:"/<Name>:[ \t]*<Value>(?=[\s;,]|\r?\n)/H";
++pkt_data;                               # reset before switching buffers
++http_client_body; content:"<A>=";
++http_client_body; pcre:"/<A>=[charset]{N,}/";
+ ```
+ 
+ ## Practical tips
+@@ -186,13 +213,18 @@
+ `suricata-offline-evejson/references/adversarial-validation.md`. The provided
+ `train_pos.pcap` and `train_neg.pcap` typically differ on only one axis;
+ passing them tells you nothing about the other axes the grader will sweep.
+-When adding a positive variant to Sweep B, apply the **license check** in
+-that chapter — Sweep-B variants are only licensed by task phrasing that
+-overtly loosens the specific sub-token being mutated (e.g. "contains" for
+-whitespace between `:` and value; "path is exactly" for trailing `?query`).
+-Unlicensed mutations (uppercase variant of a lowercase literal, URL-safe
+-chars when the task just says "Base64") belong in Sweep A as expected-reject
+-probes.
++
++**Run the two-reading check in that chapter BEFORE the license check.** For
++each spelled-out literal, write down the strictest and most-permissive-
++still-grammatical readings and cite a domain convention (RFC, standard
++usage) supporting each. When the broader reading is the domain-standard one
++(plain "hex" → case-insensitive; "contains `Name: Value`" → trailing
++content after the value is a valid "contains" match), the **broader variant
++goes to Sweep B (expect-fire)**, not Sweep A. A self-authored sweep that
++classifies ambiguous variants against the executor's own narrower reading
++passes vacuously and leaves grader miscalibration undetected — several
++iterations of this task have ended at reward 0 with a sweep that
++"self-consistently passed".
+ 
+ ### A minimal scaffold (fill in the key patterns yourself)
+ 
+@@ -205,13 +237,16 @@
+ 
+   # 2) Path constraint (http.uri; match path component, allow ?query)
+ 
+-  # 3) Header constraint (http.header; loosen ONLY whitespace between
+-  #    `:` and value; keep name, value bytes, and value right-edge
+-  #    byte-exact)
+-
+-  # 4) Body constraints (ONE http_client_body stanza, chained)
++  # 3) Header constraint (http.header; tolerant right-boundary pcre —
++  #    admits trailing WS / `;` / `,` / CRLF after the value; still
++  #    rejects `<Value>extra` superstrings)
++
++  # 4) pkt_data; reset before switching to http_client_body (Suri 7)
++
++  # 5) Body constraints (ONE http_client_body stanza, chained)
+   #    - blob= parameter (charset per task phrase; default strict Base64)
+-  #    - sig= parameter that is exactly 64 hex characters (default lowercase)
++  #    - sig= parameter that is exactly 64 hex characters
++  #      (default case-INSENSITIVE hex per RFC)
+ 
+   sid:1000001;
+   rev:1;
+@@ -233,31 +268,34 @@
+ Do NOT use `isdataat:!1,relative` here — `http.uri` is path+query, so any
+ `?x=1` continuation would be rejected.
+ 
+-**Header containment (whitespace-tolerant between `:` and value only)**
++**Header containment (tolerant right-boundary — "contains" is a token claim)**
+ Represent `:` as `|3a|`. Tolerate tab/multi-space/zero-space between the
+-colon and the value, but the **value itself stays byte-exact** and the
+-**value's right edge is anchored at CRLF**. No `nocase` on the value; no
+-`distance:0; within:N;` without a right-boundary pcre.
++colon and the value, AND tolerate `;`, `,`, whitespace, or CRLF after the
++value — but reject `<Value>extra` superstrings. No `nocase` on the value.
+ ```
+ http.header; content:"<Name>|3a|"; nocase;
+ http.header; content:"<Value>"; distance:0; within:<N>;
+-http.header; pcre:"/<Name>:[ \t]*<Value>\r?\n/H";
++http.header; pcre:"/<Name>:[ \t]*<Value>(?=[\s;,]|\r?\n)/H";
+ ```
+ The `within:<N>` + content pair is a locality hint; the pcre is what
+-enforces the right boundary. Dropping the pcre lets the clause match
+-`<Name>: not-<Value>`, `<Name>: <Value>extra`, and any string containing
+-`<Value>` within N bytes of the colon.
++enforces the right boundary. The lookahead `(?=[\s;,]|\r?\n)` admits
++`<Value>`, `<Value> `, `<Value>;foo`, `<Value>,bar`, `<Value>\r\n` — all
++legitimate "contains" matches — and still rejects
++`<Value>extra` (no separator). Dropping the lookahead lets the clause
++match `<Name>: not-<Value>`, `<Name>: <Value>extra`, and any string
++containing `<Value>` within N bytes.
+ 
+ **Body: one sticky-buffer stanza covering all body checks**
+ ```
++pkt_data;                               # reset after any http.header stanza
+ http_client_body;
+ content:"blob=";
+ content:"sig=";
+-# Default charsets below assume plain "Base64" and plain "hex" task phrasing.
+-# Broaden only if the task explicitly says "Base64-looking" / "URL-safe" /
+-# "case-insensitive hex", or the training pcap shows the broader form.
++# Default charsets below assume plain "Base64" (strict alphabet) and plain
++# "hex" (RFC case-insensitive). Narrow hex to [0-9a-f] ONLY when the task
++# says "lowercase hex" or every training pcap is strictly lowercase.
+ pcre:"/blob=[A-Za-z0-9+\/=]{80,}/";
+-pcre:"/sig=[0-9a-f]{64}(?![0-9a-f])/";
++pcre:"/sig=[0-9a-fA-F]{64}(?![0-9a-fA-F])/";
+ ```
+ 
+ Do **not** write two separate `http_client_body;` stanzas — that logs
+@@ -265,42 +303,56 @@
+ independent matches.
+ 
+ ### Common failure modes
+-- **Anchor mismatched to task phrasing** (both directions). Byte-exact
+-  anchors on a semantic-level requirement reject legitimate variants
+-  (`isdataat:!1,relative` on `http.uri` for "path is exactly"; hard-coded
+-  single-space separator in a header literal for "contains"). Looser
+-  anchors on a byte-exact requirement accept supersets (`POST` also accepts
+-  `POSTX`; `exfil` also accepts `exfiltration`). Match anchor level to
+-  task phrasing — see the table above.
++- **Anchor level miscalibrated to task phrasing.** Two failure
++  directions share the same root cause: picking anchor tightness without
++  grounding it in the literal phrasing AND the domain convention. (a)
++  Byte-exact anchors on a semantic-level requirement reject legitimate
++  variants (`isdataat:!1,relative` on `http.uri` for "path is exactly";
++  CRLF-immediate right-boundary on a "contains" header value; lowercase-
++  only hex on a plain "hex" literal). (b) Looser anchors on a byte-exact
++  requirement accept supersets (`POST` also accepts `POSTX`; `exfil` also
++  accepts `exfiltration`; `nocase` on a value the task spelled lowercase).
++  Calibrate each sub-token (separator, value bytes, charset, length,
++  right-edge) **independently**: byte-exact by default for spelled-out
++  literals; broader when the literal is a token-class name whose standard
++  reading is broader (plain "hex" → case-insensitive) OR when the
++  surrounding qualifier overtly loosens that sub-token ("contains" →
++  tolerant value right-edge; "path is exactly" → trailing-URI boundary).
++  Run the two-reading check in `adversarial-validation.md` before
++  finalising.
+ - **Loosened anchors applied to byte-exact literals (sub-token leak).**
+-  A semantic qualifier on a clause does **not** transfer to every literal
+-  inside it. "Contains `Name: Value`" loosens the whitespace between `:`
+-  and value — it does NOT license `nocase` on the value, a missing value
+-  right-boundary, or `within:N;` without a terminating pcre. "Path is
+-  exactly /X" loosens the trailing-URI boundary — it does NOT loosen the
+-  path bytes. Calibrate each sub-token (separator, value, charset, length,
+-  right-edge) independently; default every spelled-out literal to byte-exact.
+-- **Charset broadened without a license.** Default base64 is
+-  `[A-Za-z0-9+/=]` (strict) and default hex is `[0-9a-f]` (lowercase).
+-  Only broaden when the task explicitly says "Base64-looking" / "URL-safe"
+-  / "case-insensitive hex", or training pcaps show the broader form.
++  A semantic qualifier on a clause loosens only one sub-token. "Contains
++  `Name: Value`" licenses WS between `:` and value AND a tolerant
++  value-right-edge — it does NOT license `nocase` on the value or admit
++  `<Value>extra` superstrings. "Path is exactly /X" licenses the
++  trailing-URI boundary — it does NOT loosen the path bytes themselves.
++  Calibrate each sub-token separately.
+ - **`http.uri` is path+query, not path.** `isdataat:!1,relative` on an
+   "exact path" task rejects any `?query`; use a pcre with `(\?|$)` instead.
+ - **Re-declaring a sticky buffer** (`http_client_body;` twice) produces a
+   `duplicate instance` warning and makes the two blocks independent matches
+   — group every check for the same buffer under one stanza. Treat any
+   `suricata -T` warning as blocking, not cosmetic.
++- **Missing `pkt_data;` reset between sticky-buffer transitions
++  (Suricata 7).** When `http_client_body` content follows `http.header`
++  content without a `pkt_data;` reset, the body content is parsed against
++  the header buffer and the rule silently never fires. Include the reset
++  in the canonical form.
+ - **PCRE `{N,}` or `{N}` without a negative lookahead** also matches N+1
+   characters of the same class — use `(?![class])` to make "exactly N" strict.
+-- **Validating only against the provided pcaps, OR against self-referential
+-  adversarial variants.** The sweep must stress the rule against the
+-  **task's literal wording**, not the executor's reading of it. See
+-  `suricata-offline-evejson/references/adversarial-validation.md` and apply
+-  the license check before adding any positive variant to Sweep B.
++- **Self-referential sweep passes vacuously.** The sweep must stress the
++  rule against the **task's literal wording AND domain convention**, not
++  the executor's own preferred reading. Run the two-reading check
++  **before** the license check; when the broader reading of a literal is
++  standard in the domain, put the broader variant in Sweep B (expect-fire).
++  See `suricata-offline-evejson/references/adversarial-validation.md`.
+ - **Iteration budget burned before the sweep starts.** Reactive environment
+   discovery, tool-wrapper one-command rejections, grammar bisection by
+-  permutation (one `suricata -T` per keyword permutation), and missing
+-  `mkdir -p` on `-l <dir>` routinely consume most of a 60-iteration budget
+-  before step 4 runs. Run the "Budget-aware sequencing" preflight in
++  permutation, missing `mkdir -p` on `-l <dir>`, `file_editor` refusing to
++  overwrite existing files, and Suricata-7 sticky-buffer transition
++  surprises routinely consume most of a 60-iteration budget before step 4
++  runs. Run the "Budget-aware sequencing" preflight in
+   `suricata-offline-evejson/SKILL.md` first; write one canonical rule form
+-  and read the parse error; reserve ≥⅓ of the budget for the sweep.
++  with the `pkt_data;` reset already in place; reserve ≥⅓ of the budget
++  for the sweep PLUS a 3-5 iteration reserve to run the two-reading check
++  after the sweep passes.

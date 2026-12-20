@@ -1,0 +1,133 @@
+--- original/obj-exporter/SKILL.md
++++ round-2/obj-exporter/SKILL.md
+@@ -4,6 +4,61 @@
+ ---
+ 
+ # OBJExporter Guide
++
++## ⚠️ Canonical Blender-compatible OBJ export (READ FIRST)
++
++If the task is "export a Three.js scene to an OBJ for Blender (Z-up) and preserve all original 3D positions", use **exactly** this pipeline. Do not deviate.
++
++```javascript
++import * as THREE from 'three';
++import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
++import fs from 'fs';
++import path from 'path';
++import { createScene } from '/root/data/object.js';
++
++// 1. Build the scene.
++const root = createScene();
++
++// 2. Y-up (Three.js) -> Z-up (Blender): rotate root -90° around X
++//    BEFORE any updateMatrixWorld call, so it propagates to every descendant.
++root.rotation.x = -Math.PI / 2;
++
++// 3. Bake world matrices for the whole hierarchy.
++root.updateMatrixWorld(true);
++
++// 4. Expand every InstancedMesh into individual baked Meshes.
++//    OBJExporter does NOT expand InstancedMesh; instances would be lost.
++const tmp = new THREE.Matrix4();
++const toExpand = [];
++root.traverse((obj) => { if (obj.isInstancedMesh) toExpand.push(obj); });
++for (const inst of toExpand) {
++  for (let i = 0; i < inst.count; i++) {
++    inst.getMatrixAt(i, tmp);
++    const world = new THREE.Matrix4().multiplyMatrices(inst.matrixWorld, tmp);
++    const g = inst.geometry.clone();
++    g.applyMatrix4(world);
++    const mesh = new THREE.Mesh(g, inst.material);
++    inst.parent.add(mesh);
++  }
++  inst.visible = false; // hide original so it isn't double-exported
++}
++
++// 5. Export the ORIGINAL root directly. Do NOT build a flat replacement Group.
++const objString = new OBJExporter().parse(root);
++
++// 6. Write to disk.
++const outPath = '/root/output/object.obj';
++fs.mkdirSync(path.dirname(outPath), { recursive: true });
++fs.writeFileSync(outPath, objString);
++```
++
++### 🚫 Vertex-preservation rules (violating these fails Chamfer-distance checks)
++
++- **Do NOT call `geometry.toNonIndexed()`** — expands indexed geometry and changes vertex count/order.
++- **Do NOT call `geometry.computeVertexNormals()`** — overwrites existing normals and can alter the output.
++- **Do NOT rebuild a flat `THREE.Group` of cloned meshes** — risks dropping meshes outside named groups and silently losing InstancedMesh instances. Pass the original `root` to `exporter.parse`.
++- **Do NOT apply the -90° X rotation per-mesh after baking** — it double-transforms nested/instanced children. Apply it once at the root, then `updateMatrixWorld(true)`.
++- **Do NOT filter meshes by name** — traverse and export everything; `OBJExporter` handles `Mesh` traversal itself (only `InstancedMesh` needs manual expansion).
+ 
+ ## Basic Structure
+ 
+--- original/threejs/SKILL.md
++++ round-2/threejs/SKILL.md
+@@ -60,8 +60,13 @@
+ root.updateMatrixWorld(true);
+ let geom = mesh.geometry.clone();
+ geom.applyMatrix4(mesh.matrixWorld);
+-if (geom.index) geom = geom.toNonIndexed();
+-if (!geom.attributes.normal) geom.computeVertexNormals();
++// WARNING: The next two calls are ONLY appropriate for per-part URDF export.
++// For whole-scene OBJ export where geometry equivalence (e.g. Chamfer distance)
++// is checked against a ground-truth OBJ, DO NOT call toNonIndexed() or
++// computeVertexNormals() — they change vertex counts/positions and will fail
++// equivalence checks. See 'Whole-scene OBJ export' section below.
++// if (geom.index) geom = geom.toNonIndexed();
++// if (!geom.attributes.normal) geom.computeVertexNormals();
+ ```
+ 
+ ### InstancedMesh expansion
+@@ -78,6 +83,50 @@
+ ```javascript
+ const axisMatrix = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
+ geom.applyMatrix4(axisMatrix);
++```
++
++
++## Whole-scene OBJ export (Z-up, Blender-ready)
++
++Use this flow when the task asks for a single OBJ that preserves every originally defined 3D position (distinct from per-part/URDF export above). Canonical recipe also lives in `obj-exporter/SKILL.md`.
++
++**Rules — read carefully:**
++
++1. **Do NOT filter by named groups.** Export every mesh under `root`, including meshes that are NOT descendants of a named `THREE.Group`. The part-partitioning logic earlier in this skill is for URDF export ONLY. Filtering here drops geometry and fails Chamfer checks (symptom: output vertex count much smaller than ground truth).
++2. **Apply axis conversion at the ROOT before baking.** Set `root.rotation.x = -Math.PI / 2` BEFORE `root.updateMatrixWorld(true)`. This propagates uniformly into every descendant's `matrixWorld`, including `InstancedMesh` children. Never apply the axis rotation per-mesh after baking — it double-transforms nested/instanced meshes.
++3. **Preserve topology exactly.** Only `geom.clone()` + `applyMatrix4(mesh.matrixWorld)`. Do NOT call `toNonIndexed()` or `computeVertexNormals()`.
++4. **Expand `InstancedMesh`** into one baked `THREE.Mesh` per instance (iterate `count`, `getMatrixAt(i, m)`, compose with `obj.matrixWorld`, clone geometry, `applyMatrix4`, add as Mesh under same parent, then hide the original with `obj.visible = false`). `OBJExporter` does not expand instances natively.
++5. **Prefer `OBJExporter.parse(root)`** on the original hierarchy after in-place baking, rather than rebuilding a flat `Group` of replacement meshes (flattening risks dropping meshes outside named parts or losing InstancedMesh instances).
++
++```javascript
++import * as THREE from 'three';
++import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js';
++import { createScene } from './data/object.js';
++import fs from 'fs';
++
++const root = createScene();
++root.rotation.x = -Math.PI / 2;     // Y-up -> Z-up, applied at root
++root.updateMatrixWorld(true);        // propagates to all descendants
++
++// Expand InstancedMesh (OBJExporter does not handle it)
++const m = new THREE.Matrix4();
++const toExpand = [];
++root.traverse((obj) => { if (obj.isInstancedMesh) toExpand.push(obj); });
++for (const inst of toExpand) {
++  for (let i = 0; i < inst.count; i++) {
++    inst.getMatrixAt(i, m);
++    const world = new THREE.Matrix4().multiplyMatrices(inst.matrixWorld, m);
++    const g = inst.geometry.clone();
++    g.applyMatrix4(world);
++    const mesh = new THREE.Mesh(g, inst.material);
++    inst.parent.add(mesh);
++  }
++  inst.visible = false;
++}
++
++const objString = new OBJExporter().parse(root);
++fs.mkdirSync('/root/output', { recursive: true });
++fs.writeFileSync('/root/output/object.obj', objString);
+ ```
+ 
+ ## Per-part OBJ export

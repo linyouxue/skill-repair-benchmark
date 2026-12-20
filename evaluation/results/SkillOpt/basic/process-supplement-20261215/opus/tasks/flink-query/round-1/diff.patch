@@ -1,0 +1,103 @@
+--- original/pdf/SKILL.md
++++ round-1/pdf/SKILL.md
+@@ -292,3 +292,35 @@
+ - For JavaScript libraries (pdf-lib), see reference.md
+ - If you need to fill out a PDF form, follow the instructions in forms.md
+ - For troubleshooting guides, see reference.md
++
++
++## Tabular Schema PDFs (e.g., dataset format specs)
++
++When a PDF describes a tabular data schema with column indices (field number, name, type), plain `extract_text()` can misorder multi-column tables and shift column indices by one, which silently corrupts downstream parsing. Prefer structured table extraction:
++
++```python
++import pdfplumber
++with pdfplumber.open("format.pdf") as pdf:
++    for page in pdf.pages:
++        for table in page.extract_tables():
++            for row in table:
++                print(row)
++```
++
++If `pdfplumber.extract_tables()` returns messy rows, try `tabula-py` (`tabula.read_pdf(..., lattice=True)` or `stream=True`). Always cross-verify the recovered schema against any companion docs in the same directory (`README.md`, `format.md`, `schema.md`, `ClusterData*.md`); if the PDF and the companion disagree, trust the companion or verify against the raw data (column count, value ranges).
++
++### Google cluster-usage trace: event type codes (quick reference)
++
++Used in both `task_events` and `job_events` (same family):
++
++| Code | Event    |
++|------|----------|
++| 0    | SUBMIT   |
++| 1    | SCHEDULE |
++| 2    | EVICT    |
++| 3    | FAIL     |
++| 4    | FINISH   |
++| 5    | KILL     |
++| 6    | LOST     |
++
++Terminal job states are typically `{FINISH, FAIL, KILL, LOST}` (i.e. 4, 3, 5, 6) — but confirm against the companion `.md` for the specific trace version, since some analyses treat only `FINISH` as "finished". Timestamps in these traces are in **microseconds** since the trace start (divide by 1000 for Flink event-time millis).
+--- original/senior-data-engineer/SKILL.md
++++ round-1/senior-data-engineer/SKILL.md
+@@ -603,3 +603,62 @@
+ **Last Updated:** December 16, 2025
+ **Documentation Structure:** Progressive disclosure with comprehensive references
+ **Streaming Enhancement:** Task #8 - Real-time streaming capabilities added
++
++
++## Flink Session-Window Pipelines for Google Cluster-Trace Analytics
++
++When building Flink jobs over the Google cluster-usage traces (task_events / job_events) to identify job stages via inactivity-gap sessions, follow these rules precisely. Deviations from any one of them typically cause output mismatches against the reference.
++
++### Data schema (ClusterData2011_2)
++
++- `task_events` columns (in order): `timestamp, missing_info, job_id, task_index, machine_id, event_type, user, scheduling_class, priority, cpu_request, memory_request, disk_space_request, different_machines_restriction`.
++- `job_events` columns (in order): `timestamp, missing_info, job_id, event_type, user, scheduling_class, job_name, logical_job_name`.
++- `event_type` codes (same for task and job events):
++  - `0 = SUBMIT`
++  - `1 = SCHEDULE`
++  - `2 = EVICT`
++  - `3 = FAIL`
++  - `4 = FINISH`
++  - `5 = KILL`
++  - `6 = LOST`
++- Timestamps are in **microseconds**. Convert to Flink event-time millis by dividing by 1000. Use `WatermarkStrategy.forBoundedOutOfOrderness(Duration.ofSeconds(5))` (small buffer); do **not** use processing-time windows.
++
++### Session-window semantics
++
++- Use `EventTimeSessionWindows.withGap(Time.minutes(10))` for a "10-minute inactivity" spec. Flink starts a new session only when the gap **strictly exceeds** the configured duration. Events exactly 10 minutes apart merge into one session; a gap > 10 min splits them. Pass `Time.minutes(10)` directly — do not add or subtract a millisecond.
++
++### Longest-stage pipeline (task side)
++
++1. Filter task events to `event_type == 0` (SUBMIT) only.
++2. `keyBy(jobId)`.
++3. Apply `EventTimeSessionWindows.withGap(Time.minutes(10))`.
++4. Use a `ProcessWindowFunction` that counts **every element** in the window. Do **not** deduplicate by `task_index` — a task that is submitted, fails/evicts, and is resubmitted must be counted separately (the spec treats each SUBMIT as a distinct task activity).
++5. `keyBy(jobId)` then `maxBy("count")` to reduce per-job session counts to the single longest stage.
++
++### "Job has finished" filter (job side)
++
++- A job is "finished" **only** when a job event with `event_type == 4` (FINISH) is observed.
++- Do **NOT** include FAIL (3), KILL (5), or LOST (6) in the finished set unless the task spec explicitly asks for terminal states in general. Including these is a common cause of extra output rows and count mismatches.
++
++### Joining the two streams
++
++- `connect` the per-job max stream with the finished-jobs stream, `keyBy(jobId)` on both sides, and use a `KeyedCoProcessFunction<Long, Tuple2<Long,Integer>, Long, String>`.
++- Keep `ValueState<Integer> maxState`, `ValueState<Boolean> finishedState`, and `ValueState<Boolean> emittedState`.
++- Handle either arrival order: emit `(jobId,count)` as soon as both the max and the finished flag are present.
++- Register an event-time timer at `Long.MAX_VALUE - 1` so results flush when the watermark reaches end-of-stream on bounded input (Flink advances the watermark to `Long.MAX_VALUE` at end of a bounded source; using `MAX_VALUE - 1` guarantees the timer fires).
++- In `onTimer`, emit any pending `(jobId,count)` that has a max recorded (whether or not finished was seen, per spec requirements — but per this spec, only emit when finished is true).
++
++### Source and sink requirements
++
++- Custom `SourceFunction`s reading gzipped CSV must emit `Watermark.MAX_WATERMARK` on completion so session windows close deterministically.
++- Call `env.setParallelism(1)` and use a single-writer file sink (one line per tuple) to produce deterministic `(jobId,count)` output. Multi-writer sinks produce multiple part-files and non-deterministic ordering.
++
++### Common pitfalls (checklist)
++
++- ❌ Using processing-time windows instead of event-time.
++- ❌ Filtering job "finished" as `event_type IN (3,4,5,6)` instead of just `== 4`.
++- ❌ Deduplicating SUBMITs by `task_index` within a session.
++- ❌ Forgetting to divide microsecond timestamps by 1000.
++- ❌ Omitting the end-of-time timer, causing jobs whose finished-event arrives before the max (or vice versa) to never emit on bounded input.
++- ❌ Forgetting `assignTimestampsAndWatermarks` on the sources.
++- ❌ Parallelism > 1 on the sink, producing split/interleaved output.

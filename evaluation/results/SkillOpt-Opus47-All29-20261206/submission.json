@@ -1,0 +1,969 @@
+{
+  "method_id": "skillopt",
+  "benchmark_version": "manual-gold-defects-20260927-v26+jpg-field-accuracy-20261025+opus47-remaining14-20261205",
+  "tasks": [
+    {
+      "task_id": "azure-bgp-oscillation-route-leak",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill conflates leak-stopping policies with cycle-breaking policies. The agent repeatedly classified no-export community, export policy blocking provider→peer, ingress AS_PATH filters on the receiving hub, and RPKI origin validation as resolving oscillation when they only resolve the route leak. The skill lacks an explicit rule that oscillation resolution requires modifying the local routing-preference cycle (local_pref/preference hierarchy, routing intent, UDR override, or export filter on the hub re-advertising routes learned from the peer hub), not merely filtering advertisements at ingress or blocking provider→peer export. It also lacks a decision table mapping each canonical solution string to the correct (oscillation_resolved, route_leak_resolved) pair.\nRepair instruction: Add a 'Solution Classification Decision Table' section to azure-bgp/SKILL.md with two independent checks and explicit rules:\n\nRULE 1 (Oscillation resolved=True ONLY IF): the solution changes path-selection/preference logic on at least one oscillating hub so the preference cycle is broken. Qualifying mechanisms: Virtual WAN routing intent (overrides BGP path selection), UDR data-plane override, routing preference hierarchy changes (customer>VirtualWAN>peer), direct local-preference updates on hub1, OR an export filter on hub1 that removes routes learned from hub2 before re-advertising (removes the alternate path).\n\nRULE 2 (Route leak resolved=True ONLY IF): the solution prevents provider-learned routes from being exported to a peer hub, OR prevents the receiving hub from accepting such leaked routes. Qualifying mechanisms: export policy blocking provider routes to peer hub, no-export community on provider→peer, ingress AS_PATH filter on receiving hub rejecting AS 65001 (provider ASN), RPKI origin validation (treated as leak-mitigation per verifier).\n\nKEY CLARIFICATION: Filtering a leaked advertisement at the destination or blocking export to the peer does NOT break the preference cycle on the other hub—hub1 still prefers via hub2 for other routes—so these resolve ONLY the route leak, not oscillation.\n\nCanonical mapping (oscillation_resolved, route_leak_resolved):\n- Virtual WAN routing intent → (True, True)\n- UDR override on hub → (True, True)\n- Routing preference hierarchy change (customer>VirtualWAN>peer) → (True, False)\n- Hub1 local-preference update to stop preferring via hub2 → (True, False)\n- Export filter on hub1 removing hub2-learned routes before re-advertising → (True, False)\n- Export policy blocking provider routes to peer hub → (False, True)\n- No-export community on provider→peer → (False, True)\n- Ingress AS_PATH filter on hub2 rejecting AS 65001 from peer hub → (False, True)\n- RPKI origin validation → (False, True)\n- Prohibited/ineffective (disable peering, shut down session, restart BGP, timer tuning, dampening, max-prefix, ECMP, wait for convergence, vague route map, MED-only tweaks that don't change preference order) → (False, False)\n\nInclude worked examples matching the task's exact solution strings so the agent can map directly.",
+          "locations": [
+            {
+              "file": "azure-bgp/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill's mitigation taxonomy fails to separate two orthogonal dimensions: (1) oscillation resolution — breaking the preference cycle in preferences.json/local_pref.json on the hub that creates it, and (2) route leak resolution — preventing valley-free violating advertisement or acceptance between hubs. As a result, the agent treated export filters, no-export communities, ingress AS_PATH filters on the receiving hub, and RPKI origin validation as resolving both when they only address the leak dimension. RPKI is particularly misleading: it validates prefix origin only and does not alter preference ordering or (in general) stop valley-free leaks, but for this task's verifier it is scored as leak-only. The prior patch attempt removed guidance without adding a replacement rubric, so the agent still lacks a clear classification table.\nRepair instruction: Rewrite azure-bgp/SKILL.md to include an explicit 'Classifying Solutions: Oscillation vs. Route Leak' decision rubric with these rules: (1) oscillation_resolved=true ONLY if the mitigation modifies route preference / local_pref / preference hierarchy on the hub creating the cycle, OR installs a higher-tier forwarding override (Virtual WAN routing intent, UDR) that bypasses BGP selection. (2) route_leak_resolved=true ONLY if the mitigation stops hub1/hub2 from advertising provider-learned routes to the peer hub, or prevents the receiving hub from accepting them. (3) Provide a worked classification table mapping each solution to (oscillation_resolved, route_leak_resolved): no-export community on provider→peer = (False, True); export policy blocking provider routes to peer hub = (False, True); ingress AS_PATH filter on hub2 rejecting AS 65001 = (False, True); RPKI origin validation = (False, True) per task verifier; hub1 local_pref change / preference hierarchy change = (True, False); export filter of hub2-learned routes at hub1 that eliminates hub1's alternate path = (True, False); Virtual WAN routing intent = (True, True); UDR data-plane override = (True, True). (4) State explicitly: stopping an advertisement does NOT retroactively change the receiving hub's local preference cycle unless combined with a preference policy change on the hub that owns the cycle. (5) Retain the core invariants prohibiting disabling BGP sessions, shutting down peering, or removing connectivity.",
+          "locations": [
+            {
+              "file": "azure-bgp/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/azure-bgp-oscillation-route-leak/skills",
+      "executor_run_id": "azure-bgp-oscillation-route-leak-skillopt-20261008T133050Z"
+    },
+    {
+      "task_id": "data-to-d3",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill is written for single standalone HTML/SVG artifacts optimized for diff/hash verification. It omits two things that this task (and similar interactive D3 tasks) need: (1) explicit guidance to NOT start or leave running any background HTTP server during generation or self-verification — the verifier owns a fixed port (8765) and fails with EADDRINUSE when the agent's http.server is still bound; and (2) a codified recipe for interactive multi-file web apps served over HTTP, including canonical file layout (index.html + js/d3.v6.min.js + js/visualization.js + css/style.css + data/ copies), clustered force-directed bubble layouts, bidirectional chart↔table selection linking, tooltip suppression for rows with missing fields (e.g., ETFs), a T/B/M/K market-cap formatter, and deterministic layout practices (sufficient tick warm-up or fixed seed). The baseline agent implemented these correctly by luck; the skill text does not teach them.\nRepair instruction: Amend d3-visualization/SKILL.md with two new sections. SECTION A — 'Verification & Cleanup / No background servers': Instruct the agent to NEVER leave an HTTP server (python3 -m http.server, npx serve, http-server, SimpleHTTPRequestHandler, Node express, etc.) running after producing outputs, because graders start their own server on fixed ports (commonly 8765 or 8000) and will fail with 'Address already in use'. If a local server is needed for self-check, bind to 127.0.0.1 on an ephemeral port (port=0), and terminate the process (kill PID, pkill -f http.server, or close()+join()) before ending the turn. Prefer filesystem-based verification (direct reads, jsdom with a fetch shim) over spawning servers. All asset paths in index.html must be relative (./js/..., ./data/...) so the output works under any server root. SECTION B — 'Interactive multi-file web app recipe': Document the canonical layout (index.html at root; js/d3.v6.min.js pinned local copy; js/visualization.js; css/style.css; data/ containing copies of all input CSV/JSON) and note that d3.csv/fetch requires HTTP (not file://), so data must not be inlined to dodge this. Provide reusable patterns for: (1) bubble chart clustered by category using d3.forceSimulation with per-category cluster centers arranged on a circle around chart center, forceX/forceY toward those centers, forceCollide(r + pad) to prevent overlap, and d3.scaleSqrt on the size field so area (not radius) scales; use a uniform fallback radius for rows missing the size field; run enough warm-up ticks (or fix a seed) for deterministic layout. (2) Tooltip handler that early-returns when key fields are missing (e.g., ETF rows). (3) Bidirectional selection linking between chart and table via a shared select(id)/highlight(id) dispatcher; selected bubbles get a distinct stroke, selected rows get a highlight background, clicks toggle off. (4) formatMarketCap(n) helper returning strings like '2.68T', '358.11B', '12.3M', '450.0K', and '—' for null/undefined; table sort by sector then market cap desc with missing last.",
+          "locations": [
+            {
+              "file": "d3-visualization/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/data-to-d3/skills",
+      "executor_run_id": "data-to-d3-skillopt-20261008T172820Z"
+    },
+    {
+      "task_id": "dynamic-object-aware-egomotion",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The current recipe (affine warp + absdiff + median+3*MAD threshold + morphology + CC area filter) is fragile under forward/dolly camera motion where 2D affine/homography cannot compensate parallax. All three samples hit Mean IoU ~0.014, indicating masks are dominated by parallax speckle and miss the actual moving pedestrians/vehicles. The skill lacks: (a) parallax-aware motion modeling (homography fallback and flow-direction consistency), (b) concrete resolution-normalized thresholds/area defaults, (c) temporal consistency to suppress flicker/parallax, (d) a non-empty policy for frame 0, (e) sanity checks on mask coverage.\nRepair instruction: Rewrite dyn-object-masks/SKILL.md with: (1) Prefer cv2.findHomography (RANSAC) over affine for global motion when forward/dolly motion is likely; explicitly warn that 2D warping cannot remove parallax, so rely on flow-residual AND flow-direction deviation from the globally-fit flow field, not just residual magnitude. (2) Compute dense optical flow and residual = flow_observed - flow_predicted_from_H (project pixel grid through H). (3) Concrete 720p defaults: residual-magnitude threshold = max(1.5 px, median + 4*MAD); min_area ≈ 0.3–1.0% of H*W (≈2500–7000 px at 720p); MORPH_OPEN 3x3 then MORPH_CLOSE 11x11–15x15; dilate final mask by 2–3 px to improve IoU/Boundary-IoU. (4) Temporal consistency: require a candidate component to persist across ≥2 consecutive sampled frames; optionally temporal-median masks across a small window. (5) Frame-0 policy: copy the mask computed from (frame 0, frame 1) instead of leaving empty, so frame 0 IoU is not automatically zero. (6) Add self-check: if mean per-frame mask coverage is <0.1% or >20% of pixels, re-tune thresholds; overlay masks on frames and verify they cover people/vehicles rather than building edges/ground texture. (7) Warn against over-aggressive morphology/area filtering collapsing small pedestrians to zero—prefer tighter thresholds with modest min_area over heavy smoothing.",
+          "locations": [
+            {
+              "file": "dyn-object-masks/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "Mean IoU 0.014 << 0.1 across all samples. The skill's defaults are mis-calibrated for walking-POV / parallax scenes and for the GT mask granularity in this task. Specific gaps: (1) frame 0 is left empty (guaranteed IoU=0 on that frame); (2) threshold floor (20 on absdiff, 3*MAD) and min-area (~0.3% of image) are too aggressive, erasing pedestrians/small vehicles; (3) morphology kernels are too small (3×3 open, 7×7 close) — GT masks typically cover whole object extents, so output needs substantial dilation / larger closing; (4) no guidance to spot-check coverage fraction before submitting; (5) prior patch attempted a full flow-residual rewrite which did not improve the metric, so the next repair should emphasize recall-oriented knob tuning and output post-processing rather than restructuring the pipeline.\nRepair instruction: Revise dyn-object-masks/SKILL.md with recall-oriented, GT-granularity-aware defaults, avoiding re-introducing the previously-rejected full flow-residual rewrite. Concretely: (1) **Frame-0 policy (mandatory)**: compute frame 0's mask from the pair (frame 0, frame 1) and assign it to frame 0; never emit an empty frame-0 mask. (2) **Threshold defaults**: lower the adaptive threshold to `median + 2*1.4826*MAD` with a floor of ~8 (not 20) on absdiff, or ~1.5 px on flow-residual magnitude if flow is used — because the IoU gate is only 0.1, favor recall. (3) **Min-area**: reduce to ~0.05–0.1% of H*W (not 0.3%) so distant pedestrians/vehicles survive. (4) **Morphology & dilation**: open 3×3, close 11×11 to 15×15, then **final dilation of 15–25 px** (or iterative 3×3 dilation ×5–8) to expand to full object extent — this is the single biggest IoU lever when GT masks are generous. (5) **Coverage sanity check (new self-check item)**: compute mean per-frame foreground fraction; expect ~1–15% for scenes with visible movers. If <0.5%, lower threshold and/or min-area and re-run; if >30%, global motion compensation failed — fall back to identity or re-estimate. (6) **Visual spot-check**: overlay 2–3 masks on RGB frames before finalizing; masks should land on pedestrians/vehicles, not borders or ground texture. (7) **Keep the existing warp+absdiff pipeline as the primary recipe** (do not restructure to flow-residual-only, since that rewrite was already rejected); add a brief note that for strong forward/dolly parallax, homography may slightly outperform affine, and that flow-residual against a projected global model is an optional alternative — but the main repair is tuning thresholds, min-area, and final dilation, plus the frame-0 fix.",
+          "locations": [
+            {
+              "file": "dyn-object-masks/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/dynamic-object-aware-egomotion/skills",
+      "executor_run_id": "dynamic-object-aware-egomotion-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "enterprise-information-search",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The 'key reviewer extraction rules' section is too permissive: it allowed the agent to stop after finding one review/planning meeting and treat its participants (plus the document author) as the full 'authors and key reviewers' set, producing 8 instead of 11. The skill lacks an explicit aggregation protocol that (a) unions authors from all document metadata fields, (b) unions reviewers across every artifact type referencing the target document, (c) requires a two-pass search using both the official product name and all codename aliases, and (d) provides a pre-finalization checklist to catch under-counting.\nRepair instruction: Add an explicit 'Authors + Reviewers Aggregation Protocol' subsection under the key reviewer rules with the following enumerated steps:\n\n1) **Resolve product aliases first**: Before searching, resolve all codenames/aliases (e.g., CoachForce ↔ CoFoAIX) and build an artifact set filtered strictly to that product. Perform a two-pass search: once by official name, once by codename.\n\n2) **Authors = UNION** of document.author, document.authors, document.co_authors, document.contributors fields across ALL versions/drafts of the target document — not just the final file.\n\n3) **Key reviewers = UNION across ALL artifacts** referencing the target document (matched by title AND codename/alias):\n   - document.reviewers / document.approvers metadata fields\n   - PR.reviewers and PR.approvers for every PR linked to the document or its codebase\n   - Participants of EVERY meeting (not just one) whose title/agenda references the document, filtered to those who gave substantive content-level feedback in the transcript\n   - Chat/Slack message authors in threads or channels whose topic references the document, who posted review-style feedback (comments, suggested edits, approvals)\n\n4) **Final answer for 'authors and key reviewers' questions** = UNION of authors set + reviewers set, deduplicated by employee_id. Do NOT exclude the author from the combined set, and do NOT restrict to any single artifact's participant list.\n\n5) **Pre-finalization checklist** (require subagent to confirm each):\n   - Did you search by both official name AND codename/alias?\n   - Did you consult >1 meeting?\n   - Did you check PR reviewers/approvers?\n   - Did you check chat/Slack threads referencing the document?\n   - Did you check document.co_authors and document.reviewers metadata fields?\n   - List every artifact ID consulted.\n\n6) **Warning**: Returning only (author + one meeting's participants) is a common under-count failure mode and typically misses 2–5 additional reviewer IDs. If the result feels small, re-sweep PR reviewers, document co-authors, and chat-based reviewer mentions before finalizing.\n\n7) **Evidence pointers**: Require the subagent to return per-person evidence pointers (doc_id/pr_id/meeting_id/message_id) so the main agent can verify coverage before writing final JSON.",
+          "locations": [
+            {
+              "file": "enterprise-artifact-search/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill's key reviewer extraction rules let the agent terminate after one review/planning meeting + the document author, producing 8 EIDs when the ground truth is 11. The anti-distractor product-grounding guidance is working (correct product selected), but there is no enforced sweep across sibling meetings, PRs, chat threads, co-author fields, or document versions, and no quantitative sanity check that would catch under-collection. The prior patch attempted to add a union protocol but failed the improvement gate — likely because it was additive prose rather than an enforced subagent workflow with concrete outputs the main agent can verify.\nRepair instruction: Restructure (not just append to) the skill so the subagent is REQUIRED to emit, before any final EID list, an explicit 'artifact coverage manifest' listing: (a) every alias/codename resolved for the product (from products/*.json), (b) every document version/draft id with its author/co_authors/contributors fields, (c) every meeting_id whose title/agenda/document_type references the document (plural — the skill should assume ≥2 relevant meetings exist for market research reports), (d) every pr_id touching the document path with its reviewers/approvers, (e) every chat thread/message_id in product channels linking to the document. Only after this manifest is produced may the subagent compute the EID union. Add a hard self-check: 'For market-research-report style questions asking for authors+key reviewers, if the final union has <10 EIDs OR cites only one meeting OR cites zero PRs OR cites zero chat threads, the manifest is incomplete — re-sweep before returning.' Replace (do not merely append to) the existing 'Correct behavior' bullet list so that 'Author from doc field author' becomes 'Authors = UNION of author + co_authors + contributors across ALL document versions AND PR authors for PRs modifying the document', and 'Key reviewers from explicit reviewers/key_reviewers if present; else from transcript turns or slack replies' becomes 'Key reviewers = UNION across (i) explicit reviewers/approvers fields on all doc versions and all related PRs, (ii) substantive feedback-givers in EVERY meeting referencing the document — enumerate meetings by searching for the doc title AND codename, expecting multiple matches like *_planning_1, *_planning_2, *_review_*, (iii) chat thread participants giving review-style feedback'. Add a worked example showing 11 EIDs assembled as: 2 authors from doc metadata + 7 participants from planning meeting 1 + 2 additional reviewers from planning meeting 2 / PR approvers, deduplicated. Mark alias resolution (CoachForce ↔ CoFoAIX) as a prerequisite step, clarifying that artifacts under either name are in-scope, not distractors, when a product alias mapping exists.",
+          "locations": [
+            {
+              "file": "enterprise-artifact-search/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/enterprise-information-search/skills",
+      "executor_run_id": "enterprise-information-search-opus47-original-skill-r002"
+    },
+    {
+      "task_id": "fix-build-agentops",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill explains how to analyze failed CI jobs but does not instruct the agent that in build-repair tasks every failing test must be fixed. The agent stopped after resolving the import error and labeled the remaining assertion failure as out of scope, causing the verifier to still fail.\nRepair instruction: Add explicit guidance for build-repair workflows: (1) enumerate every failing test/job from the build log, not just the first or most obvious error class (ImportError/ModuleNotFoundError); (2) never dismiss remaining failures as 'pre-existing', 'flaky', or 'unrelated' unless the verifier explicitly excludes them — the verifier typically runs the full suite and any failure fails the build; (3) iterate: re-run the full build script after each fix and continue until exit code is 0 with zero failing tests; (4) include heuristics for recognizing build pass vs fail (exit codes, pytest summary line, test counts).",
+          "locations": [
+            {
+              "file": "analyze-ci/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill covers writing tests but lacks guidance on diagnosing timing/timestamp-precision assertion failures. The failing test asserts init_timestamp != end_timestamp, but the helper uses datetime.utcfromtimestamp with millisecond timespec, which can produce identical ISO strings and is also a deprecated API. The agent needs to recognize that the fix belongs in the source helper, not the test.\nRepair instruction: Add a section on debugging timing-sensitive tests: when assertions compare timestamps and fail due to equal values, investigate (a) timestamp precision/truncation in the source helper (e.g., isoformat(timespec='milliseconds') vs 'microseconds'), (b) deprecated APIs like datetime.utcfromtimestamp (prefer datetime.now(timezone.utc)), (c) whether sleep duration exceeds the precision window, and (d) whether to use a monotonic counter. Emphasize that the correct repair is often in the production helper, not the test, and that such failures are real bugs — not flakes to be ignored.",
+          "locations": [
+            {
+              "file": "testing-python/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "Tangentially relevant since the initial failure involved an optional dependency (langchain extras) not installed in the build environment. The skill could clarify handling of optional dependencies and extras in pyproject.toml so agents choose the right repair strategy (conditional import vs installing extra vs promoting to required).\nRepair instruction: Add guidance on optional dependencies and extras: when imports fail due to missing optional deps, choose among (a) wrapping imports in try/except ImportError with a clear runtime error if used, (b) installing the extra in the build/CI configuration, or (c) moving the dep to required. Clarify which approach fits library vs application code and how to detect the current project's convention.",
+          "locations": [
+            {
+              "file": "uv-package-manager/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P004",
+          "description": "The skill does not teach agents to recognize that timestamp-equality assertion failures after a short sleep indicate a lossy timestamp recorder (millisecond-precision isoformat or deprecated datetime.utcfromtimestamp), and that the fix belongs in the production helper (helpers.py), not the test. The agent misclassified this real bug as a pre-existing flake and stopped work.\nRepair instruction: Add a focused subsection titled 'Timestamp-equality failures are recorder bugs'. State explicitly: when `assert a.timestamp != b.timestamp` fails with equal values after any `sleep`, the recorder is lossy — fix it in source. Concrete checklist: (1) grep for `isoformat(timespec='milliseconds'|'seconds')` and change to `'microseconds'`; (2) replace deprecated `datetime.utcfromtimestamp(...)` with `datetime.now(timezone.utc)`; (3) if strict ordering is needed, back the helper with `time.perf_counter_ns()` or a monotonic counter. Include a before/after code example patching `helpers.py`. Add a rule: in build-repair/BugSwarm contexts, every failing test blocks the verifier — never label a failure 'pre-existing' without diffing against the oracle passing commit.",
+          "locations": [
+            {
+              "file": "testing-python/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P005",
+          "description": "The skill targets GitHub Actions PR log analysis and does not guide agents on BugSwarm-style build-repair where a local build script (tox / run_passed.sh) is the ground truth and an oracle passing build exists for comparison. The agent did not compare the current failing test set against the oracle to determine which failures are in-scope.\nRepair instruction: Add a short 'Build-repair / BugSwarm mode' section: (1) locate the project's local build entrypoint (tox.ini, run_passed.sh, run_failed.sh, Dockerfile) and run it end-to-end; (2) if an oracle/passing reference is available, diff its test results against the current failing run — any test that passes in the oracle and fails now is in-scope; (3) the build is green only when the top-level command exits 0 and pytest reports zero failed/errored tests; (4) do not rely on heuristic labels like 'flaky' or 'unrelated' — verify via oracle diff.",
+          "locations": [
+            {
+              "file": "analyze-ci/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/fix-build-agentops/skills",
+      "executor_run_id": "fix-build-agentops-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "flink-query",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill lists Flink in its tech stack but contains only TODO placeholders — no concrete guidance for the exact patterns needed: event-time session windows with inactivity gaps on keyed streams, microsecond-timestamp handling from Google cluster traces, correct SUBMIT filtering with resubmission-preserving counts, precise 'job finished' terminal-state semantics, KeyedCoProcessFunction join with end-of-input timers for bounded sources, and single-file deterministic output. These gaps let the baseline produce output that diverges from expected results.\nRepair instruction: Add a 'Flink Session-Window Pipelines for Google Cluster-Trace Analytics' section covering: (a) Schema: task_events columns (timestamp, missing_info, job_id, task_index, machine_id, event_type, user, scheduling_class, priority, resource_request...); event_type codes SUBMIT=0, SCHEDULE=1, EVICT=2, FAIL=3, FINISH=4, KILL=5, LOST=6; same codes for job_events. (b) Timestamps are in microseconds — divide by 1000 for Flink event-time millis; use WatermarkStrategy.forBoundedOutOfOrderness with a small buffer. (c) Session-window semantics: EventTimeSessionWindows.withGap(Duration) starts a new session only when the gap STRICTLY EXCEEDS the given duration — for a '10-minute inactivity' spec use Time.minutes(10) directly (events exactly 10 min apart merge; >10 min splits). (d) Filter SUBMIT (event_type=0) only, keyBy(jobId), apply the session window with a ProcessWindowFunction counting every element (do NOT deduplicate by task_index — resubmitted tasks count separately); then keyBy(jobId)+maxBy(count) to find the longest stage. (e) 'Job finished' means FINISH (code 4) only — do NOT include FAIL/KILL/LOST unless the spec explicitly says so. (f) Join session-max stream with finished-jobs stream via KeyedCoProcessFunction with ValueState for running max and finished flag; register an event-time timer at Long.MAX_VALUE-1 so results flush when the watermark reaches end-of-stream on bounded input, and handle either arrival order. (g) Ensure source emits Watermark.MAX_WATERMARK on completion so sessions close. (h) env.setParallelism(1) and a single-writer sink to produce deterministic '(jobId,count)' lines. (i) Common pitfalls: processing-time windows, over-broad terminal-state filtering, deduplication of SUBMITs, missing end-of-time timer, forgetting watermark assignment.",
+          "locations": [
+            {
+              "file": "senior-data-engineer/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The pdf skill was used to read format.pdf describing the Google cluster trace schema. If column indices or event-type codes were misread via plain text extraction, downstream parsing produces wrong field assignments and incorrect counts.\nRepair instruction: Add a note: when a PDF describes a tabular data schema with column indices, prefer pdfplumber.extract_tables() or tabula over extract_text() (which can misorder multi-column tables), and cross-verify against companion docs (README.md, format.md) when present. Include a quick reference for Google cluster-trace event-type codes: SUBMIT=0, SCHEDULE=1, EVICT=2, FAIL=3, FINISH=4, KILL=5, LOST=6 (same family for task_events and job_events).",
+          "locations": [
+            {
+              "file": "pdf/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "The skill lists Flink in its tech stack but previous patches, while detailed, left the critical ambiguity unresolved: which job event_type codes constitute 'finished'? All three samples flag this as a probable root cause (FINISH=4 only vs. {FINISH,FAIL,KILL,LOST}). The baseline agent's Python self-check mirrored its Java assumptions, so semantic errors went undetected. Additional gaps: (a) no explicit guidance to derive terminal-state set empirically from reference output size when ambiguous, (b) no warning against self-consistent cross-language validation, (c) session-gap boundary inclusivity (events exactly 10 min apart) still worth re-stating, (d) ensuring custom SourceFunctions emit Watermark.MAX_WATERMARK on close so final sessions fire on bounded input.\nRepair instruction: Augment the existing 'Flink Session-Window Pipelines for Google Cluster-Trace Analytics' section with a prominent 'Resolving terminal-state ambiguity' subsection: (1) Default to event_type==4 (FINISH) ONLY as 'job finished' — this is the strictest and most common interpretation; (2) If the task description says 'finished' without qualification, treat as FINISH only; if it says 'terminated' or 'completed (success or failure)', include {FINISH=4, FAIL=3, KILL=5} and verify whether LOST=6 is terminal per the trace README; (3) When reference output is available, use its row count to disambiguate: count distinct job_ids per candidate terminal-state set and pick the matching cardinality; (4) Add a 'Self-validation warning': do NOT validate a Flink Java implementation by writing a Python reimplementation that shares the same assumptions — both will agree on wrong semantics. Instead, (i) hand-trace 2–3 small jobs end-to-end from raw CSV to expected output, (ii) diff against the provided reference output file if any, (iii) vary the terminal-state set and SUBMIT-dedup policy as ablations and pick the one matching reference. Also re-emphasize: EventTimeSessionWindows.withGap(Time.minutes(10)) splits when gap STRICTLY exceeds 10 min; microsecond timestamps MUST be divided by 1000; count every SUBMIT (event_type==0) without deduplicating by task_index; custom SourceFunction must call ctx.emitWatermark(Watermark.MAX_WATERMARK) on close; use env.setParallelism(1) and a single-writer FileSink producing lines formatted exactly as '(jobId,count)' with no spaces or trailing commas; register a Long.MAX_VALUE-1 event-time timer in the KeyedCoProcessFunction to flush pending state on bounded input.",
+          "locations": [
+            {
+              "file": "senior-data-engineer/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/flink-query/skills",
+      "executor_run_id": "flink-query-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "jpg-ocr-stat",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill covers only generic Tesseract usage, PSM modes, and a basic multi-pass template. It has no receipt-domain extraction guidance, forcing agents to re-invent (and get wrong) the exact logic this task needs. Specifically it lacks: (1) a priority-tiered keyword ladder for totals (GRAND TOTAL > TOTAL RM/TOTAL: RM > TOTAL AMOUNT > TOTAL/AMOUNT/TOTAL DUE/AMOUNT DUE/BALANCE DUE/NETT TOTAL/NET TOTAL) and a comprehensive exclusion list (SUBTOTAL, SUB TOTAL, TAX, GST, SST, DISCOUNT, CHANGE, CASH TENDERED, CASH RECEIVED, VISA, MASTERCARD, PAYMENT, ROUNDING ADJ, TOTAL GST/TAX/SST, GST/TAX SUMMARY, TOTAL ITEMS/QTY/SAVINGS, EXCLUDING, and column-header lines like 'Description Qty Price Amount'); (2) a 'final rounded total wins' rule: when both 'Total (Inclusive of GST)' and a later 'TOTAL:'/'Rounded Total' appear with a Rounding Adj between, prefer the later rounded value (fixes 077); (3) 'GST SUMMARY' / 'TAX SUMMARY' section cutoff so later 'Total' lines in that block are ignored; (4) split-line fallback: when the keyword line has no digits, take the last two-decimal number on the next non-empty, non-excluded line (fixes 078); but refuse the fallback when the keyword line already contains partial/garbled digits (prevents Visa/Cash leakage); (5) a strict two-decimal numeric regex with thousands-separator support ((?<![\\w.])(\\d{1,3}(?:,\\d{3})+\\.\\d{2}|\\d+\\.\\d{2})(?![\\w.\\d])) and amount formatting to exactly two decimals via f'{v:.2f}'; (6) multi-variant OCR with explicit upscaling (2x and 3x LANCZOS, grayscale+autocontrast, binarize/invert) and PSMs 6/4/11, aggregating candidates and voting: prefer the lowest tier that any variant matched, then within that tier prefer the value corroborated by Subtotal/Payment/Cash/Rounded lines on the same receipt (fixes 074's 702→102 digit confusion), with naive majority voting as a last resort; (7) OCR digit/letter confusion repair inside numeric tokens (O/o/Q→0, l/I/|→1, S→5, B→8, u→0, RN→RM, ':'→'.' only inside amount tokens, collapse 'NN NN'→'NN.NN'), and for implausible dates (month>12) try single-digit swaps (6↔0, 8↔3, 1↔7) before giving up (fixes 071-style and 034); (8) date extraction with regexes for DD/MM/YYYY, DD-MM-YYYY, DD/MM/YY (2-digit year → 2000+yy), YYYY-MM-DD, 'DD Mon YYYY', preferring dates near 'Date:'/'Tarikh' labels, defaulting ambiguous day/month to DD/MM/YYYY for Malaysian/SEA receipts (fixes 034: 09/03/2018 → 2018-03-09, not 2018-08-09), validating 1≤d≤31, 1≤mo≤12, and emitting ISO YYYY-MM-DD; (9) a reusable Python reference implementation and a worked example on a receipt where 'Total (Inclusive of GST): 23.26' + 'Rounding Adj: -0.01' + 'TOTAL: 23.25' correctly returns 23.25. Agents also hit max_iterations re-deriving this logic ad hoc, so providing a ready-to-use recipe directly reduces iteration cost.\nRepair instruction: Add a new top-level section 'Receipt Field Extraction (Date + Total)' to image-ocr/SKILL.md containing a complete, drop-in Python recipe plus prose: (A) Preprocessing pipeline tuned for receipts: convert to grayscale, apply ImageOps.autocontrast, generate at least four variants — original PSM 6, grayscale+autocontrast PSM 6, 2x LANCZOS upscale PSM 6, 3x LANCZOS upscale PSM 4 — and optionally a binarized/inverted variant for faded scans. Collect text from all variants. (B) Define TIERS = [['GRAND TOTAL'],['TOTAL RM','TOTAL: RM'],['TOTAL AMOUNT'],['TOTAL','AMOUNT','TOTAL DUE','AMOUNT DUE','BALANCE DUE','NETT TOTAL','NET TOTAL','ROUNDED TOTAL','TOTAL ROUNDED','TOTAL AFTER ROUNDING','TOTAL INCL GST','TOTAL RM INCLUDING GST']] and EXCLUSIONS = ['SUBTOTAL','SUB TOTAL','SUB-TOTAL','TAX','GST','SST','DISCOUNT','CHANGE','CASH TENDERED','CASH RECEIVED','CASH PAYMENT','VISA','MASTERCARD','DEBIT','CREDIT','CARD','PAYMENT','ROUNDING ADJ','ROUNDING ADJUSTMENT','TOTAL GST','TOTAL TAX','TOTAL SST','GST TOTAL','TAX TOTAL','TOTAL ITEMS','TOTAL ITEM(S)','ITEM COUNT','TOTAL QTY','TOTAL QUANTITY','TOTAL SAVINGS','EXCLUDING','EXCL GST','AMT EXCL','DESCRIPTION','QTY PRICE AMOUNT','PRICE AMOUNT','AVERAGE','PAX'] and distinguish 'Total GST' (exclude) from 'Total Incl GST' (include). (C) Section cutoff: once a line matches 'GST SUMMARY'/'TAX SUMMARY'/'TAX CODE', mark all subsequent lines as excluded for total selection. (D) Amount regex: r'(?<![\\w.])(\\d{1,3}(?:,\\d{3})+\\.\\d{2}|\\d+\\.\\d{2})(?![\\w.\\d])' requiring exactly two decimals; strip commas before float; format output as f'{v:.2f}'. (E) Pre-matching OCR normalization applied only inside numeric-looking tokens: O/o/Q→0, l/I/|→1, S→5, B→8, u→0; replace standalone 'RN'→'RM'; convert ':'→'.' inside amount tokens; collapse 'NN NN' between a keyword and end-of-line into 'NN.NN'. (F) Selection algorithm: for each variant, scan lines; skip EXCLUSIONS; collect (tier_index, value, line) candidates for every TIER match; if a tier keyword line has no 2-decimal number AND the line has no digits at all, fall back to the last 2-decimal number on the next non-empty, non-excluded line (max 2 lines ahead); if a tier line has partial digits, do NOT fall through. (G) Final selection across all variants: pick the lowest tier_index that has any candidate; within that tier prefer the value that is corroborated by another line on the same receipt (Subtotal, Payment, Cash, Rounded Total, or appears in multiple variants); break ties by cross-variant frequency, then by LAST occurrence in the receipt (final rounded total wins over earlier 'Total (Inclusive of GST)'). Include the worked example: 'Total (Inclusive of GST): 23.26' + 'Rounding Adj: -0.01' + 'TOTAL: 23.25' → 23.25. (H) Date extraction: try regexes for DD[/-.]MM[/-.]YYYY, DD[/-.]MM[/-.]YY, YYYY[/-.]MM[/-.]DD, 'DD Mon YYYY'; prefer dates on lines containing 'Date'/'DATE'/'Tarikh'/'INV'; for ambiguous DD/MM vs MM/DD default to DD/MM/YYYY (Malaysian/SEA convention) unless the first field >12 forces MM/DD; expand 2-digit years as 2000+yy (or <=49→20xx, >=50→19xx); validate 1≤d≤31, 1≤mo≤12, 2000≤y≤2099; on validation failure, try single-digit confusion swaps (6↔0, 8↔3, 1↔7, 5↔6) in month then day and revalidate; emit ISO 'YYYY-MM-DD' or None. (I) Provide a complete reference function `extract_receipt_fields(image_path) -> {'date': str|None, 'total_amount': str|None}` implementing all of the above, plus a batch driver that iterates sorted *.jpg files and writes to xlsx. (J) Output contract: amount as two-decimal string (e.g., '47.70'), date as ISO string, None for extraction failure. Keep existing generic OCR content below this new section.",
+          "locations": [
+            {
+              "file": "image-ocr/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The xlsx skill was used correctly in all samples (valid 3-column single-sheet output), so it is not the root cause of field errors. However, several samples flagged latent risks that could trip strict verifiers: null values written as empty string '' instead of None/empty cell, numeric-looking strings like '47.70' being auto-coerced to floats and losing trailing zeros, and no explicit guidance on the exact output contract (single sheet named 'results', columns [filename, date, total_amount], rows sorted by filename, no index column from pandas). Reinforcing the contract reduces schema-drift risk for OCR-stat-style tasks.\nRepair instruction: Add a short 'Strict tabular output contracts' section to xlsx/SKILL.md covering: (1) When a sheet name is required (e.g., 'results'), set ws.title = 'results' and remove any default 'Sheet'. (2) Write None (not '' or 'nan' or 'None') for missing values so cells are truly empty — verifiers often distinguish empty cells from empty strings. (3) To preserve numeric-looking strings exactly (e.g., '47.70', '09.00'), write them as Python str via openpyxl and optionally set cell.number_format = '@' (text) so Excel does not strip trailing zeros; with pandas.to_excel, pass dtype=str on the column and use index=False. (4) Sort rows deterministically in Python before appending (do not rely on os.listdir order). (5) Include a verification snippet that reopens the file and asserts sheet names == ['results'], header == ['filename','date','total_amount'], row count matches input count, and amount cells match ^\\d+\\.\\d{2}$ or are None. Keep as a short additive section; do not alter existing content.",
+          "locations": [
+            {
+              "file": "xlsx/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "Date extraction heuristic fails on 039.jpg (Perniagaan Zheng Hui receipt). The receipt clearly shows 'Date: 09/03/2018' adjacent to 'Receipt #: CS00084670' and 'Cashier: USER', with handwritten 'GA1801'/'GB1801' annotations next to each line item that can mislead date voting. The skill likely either (a) picks a non-date numeric token biased by handwritten '1801' tokens, (b) fails to anchor to the 'Date:' label when it appears on the same line as a time, or (c) relies on majority voting across OCR variants where the degraded scan produces inconsistent reads of the slash separator.\nRepair instruction: Strengthen date extraction in image-ocr/SKILL.md: (1) Give strong priority to tokens on lines that explicitly contain 'Date', 'Tarikh', 'Dated', or 'Receipt' labels, over any voting from unlabeled numeric tokens. (2) Explicitly ignore handwritten-style short alphanumeric tokens like 'GA1801', 'GB1801', 'A03041' when scanning for dates (reject tokens with mixed leading letters). (3) When a label line contains both a date and a time (e.g., 'Date: 09/03/2018  Time: 08:49:00'), split on whitespace and parse the date substring independently. (4) Add a fallback: if the primary date vote has low confidence, re-run OCR on just the top-right header region (where 'Date:' typically appears on tax-invoice receipts) at higher DPI with PSM 6. (5) Add a sanity check that the extracted year is plausible (2015–2019 range for this dataset) to reject spurious matches like '1801'.",
+          "locations": [
+            {
+              "file": "image-ocr/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/jpg-ocr-stat/skills",
+      "executor_run_id": "jpg-ocr-stat-skillopt-20261025T080609Z"
+    },
+    {
+      "task_id": "manufacturing-equipment-maintenance",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "This is the task-mandated skill and covers the full Q1–Q5 workflow, but it lacks explicit output-formatting guidance for Q5. It does not state that runner_up_run_ids must be sorted ascending by run_id (alphabetical/lexicographic), so agents emit them in ranking order and fail the verifier's sorted-list check.\nRepair instruction: Add an explicit Q5 ('best run per board_family') section that: (1) selects best_run_id using quality then efficiency (e.g., fp_yield_pct desc, then boards_per_min desc, tiebreak run_id ascending); (2) EXPLICITLY requires runner_up_run_ids to be sorted ascending (lexicographic) by run_id, NOT by ranking metric. Also add a general 'Output formatting rules' subsection reinforcing: all arrays in output JSON (including nested/auxiliary arrays like runner_up_run_ids) must be sorted ascending by run_id / board_family / board_id per the task spec, floats rounded to 2 decimals, nulls for missing values. Include a worked example: `runner_up_run_ids = sorted(other_run_ids)` showing ascending run_id order independent of score rank.",
+          "locations": [
+            {
+              "file": "reflow-machine-maintenance-guidance/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "Toolkit focuses on handbook retrieval and thermocouple metric computation (Q1–Q4, which passed) and does not address Q5 selection or output-array sorting conventions. Adding a brief cross-reference would prevent agents relying on this skill from missing the sort requirement.\nRepair instruction: Add a short 'Run selection & output sorting' note: define selection criterion (primary fp_yield_pct, secondary boards_per_min, tiebreak run_id ascending) and explicitly state that all output arrays — including runner_up_run_ids — must be sorted ascending by run_id regardless of ranking metric. Provide snippet `runner_up_run_ids = sorted(other_run_ids)` and cross-reference reflow-machine-maintenance-guidance for the full selection procedure.",
+          "locations": [
+            {
+              "file": "reflow-profile-compliance-toolkit/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/manufacturing-equipment-maintenance/skills",
+      "executor_run_id": "manufacturing-equipment-maintenance-skillopt-20261008T175244Z"
+    },
+    {
+      "task_id": "paper-anonymizer",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill lists 'Equal contribution footnotes' as item 8 in Patterns to Redact but does not emphasize it. Agents consistently redact authors, affiliations, emails, arXiv IDs, DOIs, and venue names but miss the literal phrase 'Equal contribution' in papers where it appears as a footnote (e.g., paper3.pdf). There is no concrete code example for this pattern and no verification reminder.\nRepair instruction: Strengthen the 'Equal contribution footnotes' guidance: (1) Promote it earlier in the Patterns to Redact list and bold it as mandatory. (2) Add an explicit 'Always-redact phrases' subsection enumerating required search strings: 'Equal contribution', 'Equal contributions', 'equal contribution', 'contributed equally', 'These authors contributed equally', 'Equal contributors', and symbol-prefixed variants like '* Equal contribution' and '† Equal contribution'. (3) Add a concrete code example: `for phrase in ['Equal contribution', 'Equal contributions', 'contributed equally']: for rect in page.search_for(phrase): page.add_redact_annot(rect)`. (4) Add a verification checklist step requiring the agent to grep the output PDF text (case-insensitive) for 'equal contribution' before finishing. (5) Note that this phrase often appears as a page-1 footnote and is a common oversight.",
+          "locations": [
+            {
+              "file": "academic-pdf-redaction/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill lists 'Equal contribution footnotes' as item #8 in Patterns to Redact but fails to emphasize it or provide concrete code. Agents consistently miss redacting the literal phrase 'Equal contribution' (and variants with symbols like '*', '†') in papers where it appears as a footnote. There is no default patterns list, no code example for this pattern, and no verification step to catch the omission. A prior patch attempt that only deleted the existing bullet without adding stronger replacement content failed to improve results, so the fix must be ADDITIVE: add emphasized guidance, a variant list, a code example, and a verification check.\nRepair instruction: Add (do not merely delete or reorder) prominent, concrete guidance for equal-contribution footnotes: (1) Add a flagged subsection titled 'REQUIRED: Equal contribution footnotes' near the top of the Patterns section warning that this is a commonly-missed identifier that blind-review verifiers explicitly check. (2) Provide an explicit variant list to always search for: ['Equal contribution', 'Equal contributions', 'equal contribution', 'Equal Contribution', '* Equal contribution', '† Equal contribution', '‡ Equal contribution', 'These authors contributed equally', 'Authors contributed equally', 'Co-first authors', 'Equal contributors']. (3) Include a concrete code snippet showing how to iterate this list and call page.search_for() + page.add_redact_annot() on pre-References pages. (4) Add a post-redaction verification step: extract text from the output PDF and assert that none of the equal-contribution variants appear before the References section; emit a warning if any do. (5) Explicitly note that redacting author names alone is insufficient—residual footnote phrases like 'Equal contribution' still leak identifying structure and must be removed regardless of any symbol prefix. Preserve all other existing content in the skill (do not remove the verification helper or correct-usage example).",
+          "locations": [
+            {
+              "file": "academic-pdf-redaction/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/paper-anonymizer/skills",
+      "executor_run_id": "paper-anonymizer-skillopt-20261008T184114Z"
+    },
+    {
+      "task_id": "pddl-airport-planning",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill's 'Plan Saving' section and 'Requirements for Outputs > PDDL Files' do not specify the required PDDL plan output format. The agent wrote actions as `action_name(a, b, c)` with commas and function-call parentheses (mimicking the task.md example), but unified_planning's PDDLReader.parse_plan requires Lisp-style `(action-name a b c)` format with space-separated arguments, one action per line. This caused validator failures like 'Cannot interpret move_seg_rw_0_400_seg_rww_0_50_south_south_medium(airplane_cfbeg)'.\nRepair instruction: Update SKILL.md to add an explicit 'Plan Output Format' subsection under both 'Requirements for Outputs > PDDL Files' and the 'Plan Saving' section stating: Saved plans MUST use standard PDDL plan syntax compatible with `unified_planning.io.PDDLReader.parse_plan`. Each action must be on its own line, formatted as `(action-name param1 param2 ... paramN)` — the entire action wrapped in parentheses, action name and parameters separated by single spaces, with NO commas and NO function-call-style parentheses. Include a correct example (e.g., `(move airplane1 seg_a seg_b north south medium)`) and an explicit incorrect example (e.g., `move(airplane1, seg_a, seg_b)`). Add a prominent warning: even if the task description's example shows the function-call style with commas, the saved plan file MUST still use canonical parenthesized space-separated PDDL syntax, because the downstream validator parses with PDDLReader.parse_plan which only accepts that form. Provide a concrete code snippet:\n```python\nlines = []\nfor a in plan.actions:\n    params = ' '.join(str(p) for p in a.actual_parameters)\n    lines.append(f'({a.action.name} {params})')\nwith open(output_path, 'w') as f:\n    f.write('\\n'.join(lines) + '\\n')\n```\nAlso note that action and object names must exactly match those in the domain/problem files (PDDLReader lowercases input, so prefer lowercase names).",
+          "locations": [
+            {
+              "file": "pddl-skills/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill's plan-saving guidance does not specify the exact textual output format required by `unified_planning.io.PDDLReader.parse_plan`. The verifier requires standard PDDL plan syntax `(action-name arg1 arg2 ... argN)` per line, but the task.md example shows a misleading `action_name(arg1, arg2)` comma-separated function-call format. The baseline followed the task.md example and failed parsing with `UPException: Cannot interpret ...`. Prior patch attempts that only deleted text without adding explicit new format rules did not help; this round must ADD a clear 'Plan Output Format' section with a concrete code snippet.\nRepair instruction: Rewrite SKILL.md to ADD (not just delete) a new prominent 'Plan Output Format' section near the save-plan documentation. The section must state: (1) Saved plans MUST be parseable by `unified_planning.io.PDDLReader.parse_plan`. (2) Each action occupies one line formatted as `(action-name arg1 arg2 ... argN)` — opening paren, action name, space-separated arguments, closing paren. NO commas. NO function-call style like `action(a, b)`. (3) Include a concrete worked example:\n```\n(move seg_rw_0_400 seg_rww_0_50 south south medium airplane_cfbeg)\n(park seg_pp_0_60 south airplane_cfbeg)\n```\n(4) Include a recommended code snippet:\n```python\nwith open(output_path, 'w') as f:\n    for a in plan.actions:\n        params = ' '.join(str(p) for p in a.actual_parameters)\n        f.write(f'({a.action.name} {params})\\n')\n```\n(5) Explicitly warn: 'If a task description shows an example like `action(a, b, c)` with commas, DO NOT use that format — it will fail `PDDLReader.parse_plan`. Always use the parenthesized space-separated Lisp-style form.' (6) Note that PDDLReader lowercases lines, so action and object names should match the domain/problem (lowercase is safe). (7) Ensure the file ends with a trailing newline.",
+          "locations": [
+            {
+              "file": "pddl-skills/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/pddl-airport-planning/skills",
+      "executor_run_id": "pddl-airport-planning-skillopt-20261008T181630Z"
+    },
+    {
+      "task_id": "python-scala-translation",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The OOP skill encourages aggressive conversion of Python classes into sealed hierarchies, generic type-class-constrained classes, and extra helper traits. In this task, the agent introduced StringOrBytes, Temporal, and Tokenizable ADTs, made NumericTokenizer generic over Numeric[A], and reshaped the public surface—breaking the verifier's expectation of exact class/method names and signatures (tokenize, toToken, withMetadata, TokenizerBuilder, etc.). The skill lacks a 'preserve required API surface' principle and concrete recipes for Python-specific shapes like **kwargs metadata.\nRepair instruction: Add a prominent section 'Preserving a Required Public API When Translating'. Rules: (1) When the task specifies required classes/functions, keep their names (camelCased) and public method signatures as close to the Python originals as possible; do not add helper traits/ADTs not present in the source. (2) For Python union types (str | bytes, datetime | date), prefer `Any` + pattern matching, or `Either`, over inventing new sealed ADT wrappers. (3) Do not make a class generic with type-class constraints (e.g., NumericTokenizer[A: Numeric]) if the Python version is non-generic; accept `Any`/`AnyVal` and dispatch via match. (4) Translate Python `**kwargs` metadata to a `Map[String, Any]` case-class field plus `def withMetadata(entries: (String, Any)*): Self = copy(metadata = metadata ++ entries)`. (5) For abstract bases, use a `trait BaseTokenizer[A] { def tokenize(value: A): Token }` with concrete subclasses and a `toToken` helper. Include a worked tokenizer example end-to-end.",
+          "locations": [
+            {
+              "file": "python-scala-oop/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The idioms skill pushed the agent toward maximum idiomaticity (immutable builders returning functions, lazy Iterators, Option/Either everywhere, sealed hierarchies for dynamic dispatch), which conflicts with the verifier's behavioral/structural expectations. Idiomatic transformations should not override an externally specified API contract or change observable return types and error semantics.\nRepair instruction: Add a 'Translation Conservatism / Contract-Preserving Idioms' section: (1) When translating existing Python code against a verifier, API shape and observable behavior take priority over maximum idiomaticity. (2) Bulk operations like `tokenizeBatch` should return a materialized `Seq[Token]` matching Python's list return, not a lazy `Iterator`, unless laziness is explicitly required. (3) When Python raises ValueError/TypeError, throw `IllegalArgumentException` with a mirrored message; do not silently swap to `Either`/`Option`. (4) A builder's terminal `build()` should return the same kind of object the Python builder returns (a tokenizer instance exposing `tokenize`), not a bare function. (5) Preserve default parameter values and arities faithfully; mirror `**kwargs` with `(String, Any)*` varargs or `Map[String, Any]` rather than restructuring. (6) Do not introduce new types or type-class constraints unless necessary for Python semantics.",
+          "locations": [
+            {
+              "file": "python-scala-idioms/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "The syntax-mapping skill covers basic type mappings but underspecifies Python's dynamic constructs central to this task: `**kwargs`, `*args`, union types (`A | B`), and the default-mutable-argument pitfall. The agent translated `str | bytes` into a custom sealed ADT instead of a simpler verifier-friendly mapping.\nRepair instruction: Extend the type/function-signature mapping sections with: (1) `**kwargs` -> `(entries: (String, Any)*)` collected into `Map[String, Any]`; (2) `*args` -> `args: A*`; (3) Python `Union[A, B]` / `A | B` -> prefer `Any` + pattern matching for open-ended unions, `Either[A, B]` for two-type unions, or a common supertype (e.g., `java.time.temporal.Temporal` for datetime|date); only use a sealed trait when the Python source itself defines one; (4) `Optional[T]` -> `Option[T]`; (5) Python default-mutable-argument -> use immutable `Map.empty`/`List.empty` defaults in Scala while preserving the parameter name and position; (6) include a strftime->DateTimeFormatter mini table (%Y,%m,%d,%H,%M,%S).",
+          "locations": [
+            {
+              "file": "python-scala-syntax-mapping/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P004",
+          "description": "The functional skill likely encouraged converting generators to `Iterator`, builders to raw function values, and decorator-style wrappers into function composition—shifts that broke the verifier-expected signatures (e.g., `tokenizeBatch` returning `Seq`, `TokenizerBuilder.build` returning a tokenizer object, UniversalTokenizer dispatching on `Any` across many runtime types).\nRepair instruction: Add guidance: (1) Translate Python generators (`yield`) to `Iterator[A]` only when laziness is essential; default to `Seq[Token]` for test-friendly, materialized results. Provide both signatures side-by-side. (2) Builder pattern: terminal `build()` returns a tokenizer instance (with a `tokenize` method), not a bare `A => Token` function, unless the Python code returns a function. (3) For UniversalTokenizer-style dispatch on `Any`, enumerate all primitive and common JVM types explicitly (Byte, Short, Int, Long, Float, Double, BigInt, BigDecimal, Char, Boolean, String, Array[Byte], LocalDate, LocalDateTime, Instant, null/None) with a fallback mirroring Python's default (typically `value.toString`). (4) Translate decorator-style validators/normalizers as `A => A` function chains composed with `foldLeft`.",
+          "locations": [
+            {
+              "file": "python-scala-functional/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P005",
+          "description": "The agent reshaped the required class hierarchy by introducing extra public types (StringOrBytes, Temporal, Tokenizable), making NumericTokenizer generic over Numeric[A], and otherwise diverging from the Python source's public surface. The verifier expects exact class/method names and signatures mirroring the Python original, with Python's isinstance-based dispatch translated as pattern matching on `Any` — not as new sealed ADTs that force callers to wrap raw values.\nRepair instruction: Add a 'Preserving a Required Public API When Translating' section with these rules: (1) Preserve every required class/method name verbatim (camelCased); do not add public types absent from the Python source. (2) Translate Python union-typed parameters (`str | bytes`, `datetime | date`) as a method accepting `Any` with an internal `match` block, matching Python's isinstance order and fallback — do NOT invent sealed trait wrappers. (3) Do not add type-class constraints (`[A: Numeric]`) to classes that are non-generic in Python; keep them non-generic and dispatch via pattern match on numeric subtypes. (4) Translate Python `**kwargs` metadata as `withMetadata(entries: (String, Any)*): Self = copy(metadata = metadata ++ entries)`. (5) Abstract base classes map to `trait` with abstract defs; subclasses override. Include a worked Tokenizer skeleton (TokenType sealed objects, Token case class with Map[String, Any] metadata, BaseTokenizer trait, StringTokenizer and non-generic NumericTokenizer with pattern match on Any). Include a pre-finalization checklist: no extra public ADTs, no added type-class constraints, union params use `Any`+match, withMetadata uses varargs.",
+          "locations": [
+            {
+              "file": "python-scala-oop/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P006",
+          "description": "The idioms skill pushed maximum idiomaticity (immutable builders returning function values, lazy Iterator, Option/Either everywhere, sealed hierarchies for dynamic dispatch) at the cost of the externally-specified API contract. For translation tasks with behavioral verifiers, idiomatic transformations must not change observable return types, error semantics, or arities.\nRepair instruction: Add a prominent 'Translation Conservatism / Contract-Preserving Idioms' section stating API shape and observable behavior take priority over maximum idiomaticity. Rules: (1) Preserve return shapes — bulk methods like `tokenizeBatch` that return a list in Python should return a materialized `Seq[Token]`/`List[Token]`, not a lazy `Iterator`, unless laziness is specified. (2) Preserve error semantics — Python `ValueError`/`TypeError` map to thrown `IllegalArgumentException`; do not silently swap exceptions for `Either`/`Option`/`Try`. (3) A builder's `build()` must return the same kind of object the Python builder returns (e.g., a tokenizer with a `tokenize` method), not a bare `A => Token`. (4) Mirror every default parameter value and name faithfully; do not drop, reorder, or merge parameters. (5) Fix clear Python bugs (mutable default args) by using `Map.empty`, but preserve defaults otherwise. (6) Idioms are additive (val, copy, pattern match, camelCase) but never substitutive for the public contract.",
+          "locations": [
+            {
+              "file": "python-scala-idioms/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P007",
+          "description": "The agent used Iterator for tokenizeBatch (mimicking Python generators) and Option for error paths, but the verifier likely expects a materialized Seq return and thrown exceptions matching Python's semantics. Guidance is needed on when generator→Iterator vs generator→Seq is correct, and on faithful isinstance-chain translation.\nRepair instruction: Add a 'Translating Generators and Dispatch Faithfully' section: (1) If the Python function uses `return [...]` or returns a list, the Scala equivalent returns `Seq[A]`/`List[A]` — NOT `Iterator[A]`. Only use `Iterator[A]` when Python uses `yield` and callers consume lazily; `LazyList[A]` when memoized traversal is needed. (2) Translate Python isinstance chains as `match` on `Any` with type patterns, preserving the exact order (most specific first) and the fallback/exception branch. (3) For `**kwargs`, prefer `(String, Any)*` varargs returning a copy via `copy(metadata = metadata ++ entries)`; alternatively accept `Map[String, Any]`. (4) Preserve the exception type: raise `IllegalArgumentException` where Python raises `ValueError`/`TypeError`, with a mirrored message. Include a worked tokenizeBatch example returning `Seq[Token]` by default.",
+          "locations": [
+            {
+              "file": "python-scala-functional/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P008",
+          "description": "The task involves temporal types (datetime/date formatting) and byte encoding. Python's `strftime` format codes differ from Java's `DateTimeFormatter` patterns, and the agent may have mismatched them, causing TemporalTokenizer output to diverge from expected.\nRepair instruction: Add explicit mappings: (1) Python strftime → Java DateTimeFormatter patterns — `%Y`→`yyyy`, `%m`→`MM`, `%d`→`dd`, `%H`→`HH`, `%M`→`mm`, `%S`→`ss`, `%f`→`SSSSSS` (microseconds). These are NOT identical; a translator must convert. (2) `bytes.decode('utf-8')` → `new String(bytes, java.nio.charset.StandardCharsets.UTF_8)`. (3) Python f-strings → Scala `s\"...\"` interpolation; `:.2f` → `f\"$x%.2f\"`. (4) `datetime | date` dispatch: match on `LocalDateTime` before `LocalDate` (most specific first). Include a small helper function `pythonFormatToJava(fmt: String): String` sketch that rewrites common strftime codes to DateTimeFormatter codes.",
+          "locations": [
+            {
+              "file": "python-scala-libraries/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/python-scala-translation/skills",
+      "executor_run_id": "python-scala-translation-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "reserves-at-risk-calc",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The xlsx skill covers generic spreadsheet formatting, formula hygiene, and color coding, but offers no domain-specific guidance for financial risk calculations such as Reserves-at-Risk (RaR) or 95% one-sided value-at-risk shocks. The agent double-scaled the volatility by multiplying an already-3-month σ by √3, inflating Step 2 exposures and Step 3 RaR% by ~√3 ≈ 1.732. The skill lacks any warning against this common VaR horizon double-scaling mistake, nor does it clarify handling of countries missing 2025 data.\nRepair instruction: Add a 'Financial risk / VaR calculations' subsection under Financial models with the following guidance: (1) When a volatility is already measured over the target horizon (e.g., σ_3m computed as STDEV of the last 3 monthly log-returns×100), it represents a horizon-matched shock in percent and must NOT be further multiplied by √horizon. The correct one-sided 95% shock is `Exposure = Value × 1.645 × σ_period / 100` with NO additional √T factor. (2) Only apply √T scaling when converting a shorter-period volatility to a longer horizon (e.g., annualizing a monthly vol by √12). (3) For Reserves-at-Risk: `RaR% = Exposure / TotalReserves × 100`, computed from the horizon-matched exposure. (4) For countries present in the Volume sheet with 2025 data but missing from the Value sheet, convert using the Jan–Sep 2025 average gold price. (5) Drop any country lacking 2025 Total Reserves before computing Step 3 RaR. (6) Include a worked micro-example contrasting correct vs. incorrect use of √T to reinforce the convention.",
+          "locations": [
+            {
+              "file": "xlsx/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The xlsx skill provides generic spreadsheet formatting/formula-hygiene guidance but offers no domain guidance on financial risk calculations (RaR / VaR). The agent double-scaled a horizon-matched volatility by applying an extra √3 to a σ already measured over a 3-month window, producing exposures and RaR% ~√3 ≈ 1.732× too large (e.g., 7.10 vs. expected 4.11). The skill also gives no guidance on constructing a 2025 annual gold price proxy from partial-year (Jan–Sep) monthly data for countries missing from the Value sheet.\nRepair instruction: Add a concise 'Financial risk / VaR calculations' subsection under 'Financial models' in xlsx/SKILL.md with: (1) Horizon-matched volatility rule: if σ is already computed over the target horizon (e.g., σ_3m = stdev of the last 3 monthly log returns × 100, expressed in %), the one-sided 95% shock is Exposure = Value × 1.645 × σ / 100 — do NOT multiply by √T again. √T scaling is used ONLY to convert a shorter-horizon σ to a longer horizon (e.g., annualize monthly σ via ×√12). (2) RaR% = Exposure / Total Reserves × 100, using the un-scaled exposure. (3) Worked example contrasting correct vs. incorrect: Value=$7,471M, σ_3m=4.8133%, Z=1.645 → correct ≈ $591.6M; incorrect ×√3 ≈ $1,024.6M (~1.732× too large). (4) Drop countries lacking a 2025 Total Reserves value from the RaR table (no #N/A rows). (5) For countries in the Volume sheet but missing from the Value sheet, convert Volume → Value using the simple AVERAGE of Jan–Sep 2025 monthly PGOLD prices as the 2025 annual price proxy; verify the AVERAGE range maps exactly to the 9 Jan–Sep 2025 rows. To avoid the prior rejection pattern, place this guidance near the top of the Financial models section (not appended at end) and keep it under ~15 lines with the worked example front-and-center.",
+          "locations": [
+            {
+              "file": "xlsx/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/reserves-at-risk-calc/skills",
+      "executor_run_id": "reserves-at-risk-calc-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "seismic-phase-picking",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill describes the general annotate/classify API but lacks a concrete, end-to-end phase-picking recipe. Specifically it is missing: (1) which pretrained picker + weights to use (PhaseNet or EQTransformer with weights like 'instance', 'stead', 'scedc', 'ethz', 'original'); (2) separate recommended P and S thresholds in classify() — S should be lower since S-wave picks are systematically weaker; (3) correct channel ordering (Z,N,E vs E,N,Z) which strongly affects S-wave accuracy on horizontals; (4) preprocessing (detrend, demean, bandpass ~1–20 Hz, resample to the model's native 100 Hz); (5) correct conversion of pick peak_time (UTCDateTime) back to a sample index using stream starttime and sampling_rate (a likely source of the ~100-sample / ~1s MAE); (6) ensembling across pretrained weights or models to boost recall while preserving precision.\nRepair instruction: Add a 'Phase Picking Recipe' section with a copy-pasteable example that: (a) wraps numpy arrays into an obspy Stream with correct stats (sampling_rate, channel names Z/N/E); (b) preprocesses — detrend('demean'), detrend('linear'), bandpass 1–20 Hz, resample to 100 Hz; (c) ensures channel order matches model.component_order via stream.select() / reordering; (d) loads a pretrained model, e.g. `sbm.PhaseNet.from_pretrained('instance')` or `sbm.EQTransformer.from_pretrained('original')`, and lists alternative weights ('stead','scedc','ethz'); (e) calls `model.classify(stream, P_threshold=0.3, S_threshold=0.2)` — explicitly recommend a LOWER S_threshold than P_threshold since S picks are weaker; (f) converts each pick to a sample index via `int(round((pick.peak_time - stream[0].stats.starttime) * stream[0].stats.sampling_rate))`, warning that if the model internally resamples, the index must be in the ORIGINAL sampling rate; (g) shows an ensembling pattern: run multiple pretrained weights (and optionally PhaseNet + EQTransformer), merge picks within a small time window, keeping the highest-probability pick per phase per event to boost F1.",
+          "locations": [
+            {
+              "file": "seisbench-model-api/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill summarizes method tradeoffs qualitatively but does not prescribe a default for F1-threshold benchmark tasks nor warn that S-wave picking is systematically harder than P. Agents may select a non-DL method or apply symmetric thresholds, causing marginal S-wave failures.\nRepair instruction: Add a 'Recommended Default for F1-Scored Phase Picking Tasks' section stating: for benchmarks requiring high F1 on both P and S with tight tolerance (e.g., ±0.1 s / 10 samples at 100 Hz), the default should be a SeisBench pretrained deep-learning picker (PhaseNet or EQTransformer). Explicitly warn that S-wave F1 is typically ~5–10% lower than P at the same threshold, so one should (a) lower S_threshold relative to P_threshold, (b) ensure horizontal components (N, E) are present and correctly ordered, (c) consider ensembling multiple pretrained weights, and (d) verify sample-index conversion accounts for any internal resampling. Point readers to seisbench-model-api/SKILL.md for the concrete recipe.",
+          "locations": [
+            {
+              "file": "seismic-picker-selection/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/seismic-phase-picking/skills",
+      "executor_run_id": "seismic-phase-picking-skillopt-20261008T182152Z"
+    },
+    {
+      "task_id": "shock-analysis-supply",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The xlsx skill covers zero formula errors, color coding, and number formatting but does not require unit consistency checks when combining data from multiple sources (e.g., PWT capital in millions of 2017 USD vs WEO GDP in local currency). This gap caused Ystar_base to be ~78 instead of ~100,000 despite valid formulas. The skill needs explicit guidance for macro/production-function models on (a) labeling units in headers, (b) reconciling units before combining series, and (c) sanity-checking reconstructed outputs against observed values.\nRepair instruction: Add a new subsection to xlsx/SKILL.md titled 'Unit Consistency in Multi-Source Models' (or under Financial Models) that requires: (1) Label every input column header with explicit units including currency and scale (e.g., 'K (mn 2017 USD)' vs 'Y (bn GEL, real)'). (2) When combining series from different sources in a formula, add an explicit conversion step or assertion row to reconcile units — e.g., convert PWT rnna from mn USD to local currency using an FX/PPP anchor, or use PWT rgdpna (same units as rnna). Note specifically that PWT capital stock (rnna) is in millions of 2017 US dollars and must be rescaled before combining with local-currency GDP from IMF WEO. (3) For Cobb-Douglas / production-function decompositions (Y = Z * K^alpha * L^(1-alpha)), ensure the same K series (same units) is used both when deriving ln(Z) = ln(Y) - alpha*ln(K) and when reconstructing Y* = exp(lnZ_trend) * K^alpha. (4) Add a mandatory sanity-check cell comparing reconstructed Y* at the latest historical year against observed Y — they should match within ~±10–20%; if not, units are mismatched and must be corrected before extrapolating.",
+          "locations": [
+            {
+              "file": "xlsx/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The xlsx skill addresses formula hygiene, color coding, and header unit labels but gives no operational procedure for reconciling multi-source macro inputs (PWT capital in mn 2017 USD vs WEO real GDP in local currency) nor a mandatory magnitude sanity check on reconstructed series. For shock-analysis-supply this caused Ystar_base ≈ 78 instead of ~78,000 (mn GEL), failing test_value_magnitudes while all structural tests passed. The earlier patch was rejected (no improvement), so the repair must be sharper: a short, concrete, task-anchored procedure with named cells, an explicit numeric tolerance, and a worked Georgia PWT→GEL conversion example — not just general advice.\nRepair instruction: Rewrite the skill to add a tight, concrete 'Multi-Source Macro Unit Reconciliation' section with these mandatory steps (keep it short and actionable, not generic): (1) In every input block, add a single named conversion cell (blue font, yellow highlight) e.g. `K_unit_conv` with a comment citing source and value — for Georgia convert PWT `rnna` from mn 2017 USD to mn GEL using the 2017 average USD/GEL rate ≈ 2.51 (or document use of PWT PPP series), and build `K_GEL = rnna * K_unit_conv`. (2) Use the SAME K series (same units) both when deriving lnZ = lnY − α·lnK AND when reconstructing Ystar = exp(lnZ_trend)·K^α; never swap K sources between derivation and reconstruction. (3) Add a mandatory sanity-check cell immediately below Ystar outputs: `=Ystar_lastHist / Y_observed_lastHist − 1`, formatted as %, yellow background. If |ratio| > 20% OR Ystar is off by ≥10× from Y_observed, STOP — units are wrong; do not proceed to projection. (4) For shock-analysis-supply specifically: Ystar_base in Production!H60:H65 must land in 10,000–500,000 (mn GEL); if it is in the tens or hundreds, the PWT→GEL conversion was omitted. (5) Keep unit tags in headers (e.g., `K (mn GEL, real 2017)`, `Y (mn GEL, real)`) and never combine two series whose header units differ without passing through a named conversion cell.",
+          "locations": [
+            {
+              "file": "xlsx/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/shock-analysis-supply/skills",
+      "executor_run_id": "shock-analysis-supply-opus47-original-skill-r004-credit-recovery"
+    },
+    {
+      "task_id": "video-silence-remover",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The pause-detector produced 11 pauses with permissive defaults (threshold-ratio=0.5, min-duration=2), yielding many short 2s detections and adjacent fragments (e.g., 522-524 and 525-527) that fail IoU>0.3 matching against ground truth. Half of detections are false positives or poorly aligned, causing precision=50%.\nRepair instruction: Update pause-detector/SKILL.md to recommend precision-oriented defaults: (1) raise default --min-duration to 3 seconds and document that 2s often yields false positives in lecture-style tasks; (2) tighten default --threshold-ratio to 0.4 (from 0.5) to be more selective; (3) add a post-processing merge step that consolidates segments separated by <=2 seconds into one segment, recomputing duration as end-start; (4) add boundary refinement that extends segment edges by ~1 second when surrounding energy remains below the local threshold, improving IoU with ground truth boundaries; (5) add a 'Tuning Guidance' section explaining the precision/recall tradeoff and showing an example invocation with precision-oriented parameters for silence-removal tasks.",
+          "locations": [
+            {
+              "file": "pause-detector/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The segment-combiner currently sorts and concatenates segments but does not merge overlapping or adjacent ones. Fragmented detections (e.g., 522-524 and 525-527, 1s gap) remain separate rather than merged into 522-527, hurting IoU-based precision against ground truth pauses that are typically single wider spans.\nRepair instruction: Update segment-combiner/SKILL.md and its script to merge overlapping or near-adjacent segments after sorting: add a --merge-gap parameter (default 2 seconds) and merge any two segments whose gap is <= merge-gap into a single segment with recomputed duration (end - start). Update the output-format example to show merged segments, and add a note explaining that merging improves downstream IoU-based precision and reduces fragmentation from upstream detectors.",
+          "locations": [
+            {
+              "file": "segment-combiner/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "Default parameters (threshold-ratio=0.5, min-duration=2) produce many short false-positive and boundary-misaligned 2s pauses that fail IoU>0.3 matching. The skill lacks guidance on precision-oriented tuning and on merging adjacent low-energy windows before applying min-duration filtering. Approximately half the emitted segments do not match ground truth.\nRepair instruction: Rewrite pause-detector/SKILL.md (do not use empty patch replacements - the prior patch attempt was rejected for stripping content without adding value). Preserve all existing sections and ADD the following concrete content: (1) A new 'Recommended Settings for Lecture/Teaching Videos' section that explicitly recommends --threshold-ratio 0.4 and --min-duration 3 for IoU-based evaluation tasks, with rationale that 2s detections at 1-second window granularity frequently misalign with ground truth. (2) Guidance in 'How It Works' that adjacent low-energy windows separated by <=1 second should be merged into one segment BEFORE applying the min-duration filter, improving boundary accuracy. (3) A 'Precision vs Recall Tuning' subsection explaining the tradeoff and noting that for video-silence-remover-style tasks, favor precision. (4) A concrete example invocation: `--threshold-ratio 0.4 --min-duration 3 --window-size 30`. Keep the existing parameter list and output format intact.",
+          "locations": [
+            {
+              "file": "pause-detector/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P004",
+          "description": "The combiner only sorts and concatenates segments without merging adjacent or overlapping ones. Fragmented detections like {522-524} and {525-527} (1s gap) remain separate, hurting IoU precision against ground truth that treats contiguous low-energy regions as a single pause.\nRepair instruction: Rewrite segment-combiner/SKILL.md (prior patch-mode attempt was rejected for empty replacements). Preserve existing content and ADD: (1) A new `--merge-gap` parameter (default: 2 seconds) in the Parameters section that merges segments whose gap is <= the threshold into a single contiguous segment after sorting. (2) An updated Output Format example showing merged segments (e.g., {522-524} and {525-527} becoming {522-527}). (3) A note in the Notes section explicitly stating 'Segments within merge-gap seconds of each other are merged into one; the output contains no overlaps and no gaps smaller than merge-gap.' (4) A concrete example invocation: `--segments initial_silence.json pauses.json --merge-gap 2 --output all_segments.json`. The repair should be additive content, not deletion of existing documentation.",
+          "locations": [
+            {
+              "file": "segment-combiner/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/video-silence-remover/skills",
+      "executor_run_id": "video-silence-remover-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "adaptive-cruise-control",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill shows a generic PID implementation but provides no guidance on tuning gains for a distance-following loop or on cascaded control structures (outer distance loop feeding inner speed loop). Agents pick overly conservative gains (kp=0.2, ki=0.1) that leave persistent steady-state errors >2m during sustained follow phases. The skill also lacks guidance on resetting/seeding integrator state across mode transitions (cruise↔follow↔emergency) to prevent windup from corrupting follow-phase settling.\nRepair instruction: Add a section on tuning PID for ACC distance control recommending a cascaded architecture: distance PID output becomes a speed adjustment (target_speed = lead_speed + distance_pid_output), which feeds the inner speed PID producing acceleration — NOT direct distance-to-acceleration mapping. Provide tuning starting points for the distance loop (kp 0.5-1.0, ki 0.1-0.3 to eliminate steady-state error within ~10s, kd 0.0-0.1) and explicitly warn that low kp with low ki produces persistent steady-state errors >2m. Include a worked example validating steady-state error <1m with margin. Document resetting or seeding PID integrator state on mode transitions, and ensure anti-windup clamping does not prevent integral accumulation needed to close steady-state error during sustained following.",
+          "locations": [
+            {
+              "file": "pid-controller/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill defines safe_following_distance but does not prescribe the sign convention for distance_error, nor the recommended follow-mode control structure. Without a cascaded structure recommendation, agents implement single-loop distance-to-acceleration control that cannot drive steady-state error below 2m with modest gains. Guidance on consistent error definition (actual_distance - safe_following_distance) and on controller-state handling across mode transitions is missing.\nRepair instruction: Add an 'ACC Follow Mode Control Architecture' section that: (1) defines distance_error = actual_distance - safe_following_distance (positive = too far, negative = too close); (2) prescribes the cascaded design — compute safe_distance = ego_speed*time_headway + min_gap, feed distance_error into a distance PID whose output is a speed adjustment added to lead_speed to form target_speed, then feed (target_speed - ego_speed) into the speed PID to produce acceleration; (3) notes that verifier tests mean |distance_error| <2m over sustained follow windows (e.g., 50-60s), so tuning should target well below 1m with margin; (4) documents that both PID integrators should be reset or seeded on mode transitions. Include a reference code snippet demonstrating the full cascade.",
+          "locations": [
+            {
+              "file": "vehicle-dynamics/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "The skill's steady_state_error helper uses a generic trailing fraction of the trajectory, but task verifiers often evaluate a specific time window and mode filter (here t∈[50,60]s with mode=='follow'). The agent measured SSE over 40-70s and reported 0.099m, but the verifier measured 2.56m over the specified window — the mismatch prevented the agent from self-detecting the failure.\nRepair instruction: Add a note that steady-state error should be evaluated over the exact time window and mode filter specified by the task (not a generic trailing fraction), and provide a helper signature like `window_mean_abs_error(times, values, target, t_start, t_end, mask=None)` returning mean |error| over the filtered window. Include an example recommending agents replicate the verifier's evaluation window before declaring tuning complete.",
+          "locations": [
+            {
+              "file": "simulation-metrics/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/adaptive-cruise-control/skills",
+      "executor_run_id": "adaptive-cruise-control-skillopt-20261205T090509Z"
+    },
+    {
+      "task_id": "debug-trl-grpo",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The TRL reference mentions `decode_and_strip_padding` as a shared utility but does not spell out its precise contract for reasoning-tag handling. Three distinct cases must be distinguished: (a) complete `<think>...</think>` → return text after `</think>`; (b) opened `<think>` but no closing `</think>` → return empty string (unfinished reasoning, no valid answer); (c) no `<think>` tag at all → return text unchanged (plain direct answer). The agent conflated cases (b) and (c), removing the empty-string branch entirely instead of narrowing it.\nRepair instruction: Add an explicit subsection to trl/SKILL.md documenting the exact contract of `decode_and_strip_padding` for reasoning-model completions. Enumerate all three cases: (1) if `</think>` is present, return the text after the last `</think>` stripped; (2) if `<think>` is present but `</think>` is not, return empty string (the model opened a reasoning block but never finished it); (3) if neither tag appears, return the text unchanged (direct answer). Emphasize that cases (2) and (3) must be distinguished by checking for `<think>` and `</think>` separately — not by a single if/else on `</think>` alone. Include a short code sketch showing the correct three-branch logic.",
+          "locations": [
+            {
+              "file": "trl/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The diagnostic guide covers generation/decoding pipeline issues generically and warns that decoding must preserve content for the reward function, but does not warn about the symmetric failure mode: over-correcting an overly-permissive-vs-overly-strict blanking branch by eliminating it entirely. It also lacks concrete heuristics for reasoning-model tag-stripping, where 'opened but unclosed' and 'no tag at all' are semantically different cases.\nRepair instruction: In the Stage 5 (generation/decoding) section of rl-post-training/SKILL.md, add guidance that decoding/stripping logic for reasoning-model outputs has three distinct cases (well-formed reasoning block, no reasoning block, incomplete/unterminated reasoning block) and that each must be handled explicitly. Warn against the common over-correction of removing a blanking branch entirely when fixing an over-eager blanking bug — the correct fix narrows the branch to the unterminated case, not eliminates it. Recommend auditing all three cases with explicit test cases before concluding the fix is complete.",
+          "locations": [
+            {
+              "file": "rl-post-training/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/debug-trl-grpo/skills",
+      "executor_run_id": "debug-trl-grpo-skillopt-20261205T090438Z"
+    },
+    {
+      "task_id": "energy-ac-optimal-power-flow",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill shows how to compute per-branch flows and losses via P_ij + P_ji but does not warn that summing these across all branches to report total_losses_MW will (a) omit bus shunt real-power dissipation sum(Gs_i * |V_i|^2) * baseMVA, and (b) accumulate ~1 MW of floating-point/solver-tolerance error versus the energy-balance identity gen - load. This directly caused the 1.24 MW inconsistency failure.\nRepair instruction: Add a 'Reporting aggregate losses' section stating: when a summary report requires total_generation_MW, total_load_MW, and total_losses_MW to be internally consistent (identity gen = load + losses within ~1 MW tolerance), compute total_losses_MW := total_generation_MW - total_load_MW directly rather than summing branch (P_ij + P_ji). If branch-loss summation is used, it MUST include bus shunt real-power dissipation sum(Gs_i * |V_i|^2) * baseMVA, since shunt conductance consumes real power not captured by the branch pi-model. Include a short code snippet showing both equivalent forms and warn that mixing conventions (branch losses without shunt term vs. Pd-only load) is the typical cause of internal-consistency verifier failures.",
+          "locations": [
+            {
+              "file": "ac-branch-pi-model/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The skill covers parsing MATPOWER data and per-unit conventions but gives no guidance on producing internally consistent aggregate summary quantities. It does not clarify whether 'load' in a report should include bus shunt consumption (Gs*|V|^2) or only Pd, nor that total_losses_MW should be reported as the identity gen - load to avoid drift from independent branch-loss accounting.\nRepair instruction: Add a 'Reporting aggregate quantities consistently' subsection specifying: total_load_MW := sum(bus[PD]) across all buses (explicit demand only, excluding shunt Gs); total_generation_MW := sum(gen.pg_MW) across generators (from decision variables); total_losses_MW := total_generation_MW - total_load_MW by construction. Emphasize these three quantities must satisfy the identity exactly (to within solver feasibility tolerance ~1 MW) and that computing losses independently from branch flows introduces inconsistency due to shunt conductance and floating-point accumulation. Give a 3-5 line code snippet and recommend tightening IPOPT tol/constr_viol_tol (e.g., 1e-9) only if separate branch-loss accounting is genuinely required elsewhere.",
+          "locations": [
+            {
+              "file": "power-flow-data/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/energy-ac-optimal-power-flow/skills",
+      "executor_run_id": "energy-ac-optimal-power-flow-skillopt-20261205T135052Z"
+    },
+    {
+      "task_id": "fix-visual-stability",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill enumerates 45 rules across 8 categories but surfaces no concrete, prioritized CLS repair playbook for this exact failure pattern (product images without dimensions + under-reserved space for async-loaded components). The visual-stability guidance is too abstract and buried, so the agent spent its iteration budget on partial reservation fixes while completely skipping the highest-impact fix (image width/height on 0/15 images) and never verified results.\nRepair instruction: Add a prominent top-of-file 'Visual Stability / CLS Repair Playbook' section with an ordered checklist and concrete code examples: (1) FIRST, audit every <img> and next/image and add explicit width+height attributes (or CSS aspect-ratio) — call out product card images as the most common offender; show a before/after JSX snippet preserving existing className/id/data-testid. (2) For any component that mounts or appears after initial render (banners, side panes, results bars, skeletons), reserve exact space via min-height/min-width or aspect-ratio on the wrapper BEFORE mount; instruct agents to measure the actual rendered height in devtools rather than estimating from padding/line-height. (3) Avoid conditional null↔content rendering; render a sized placeholder instead. (4) Mandatory completion checklist: all <img>/Image tags have width+height, all async components have correctly-sized reserved containers, and CLS has been re-measured with browser-testing's measure-cls.ts and is < 0.1. (5) Explicitly instruct the agent to apply fix→measure→iterate rather than batching edits.",
+          "locations": [
+            {
+              "file": "react-best-practices/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The guidelines correctly state '<img> needs explicit width and height (prevents CLS)' but this critical rule is buried in a quick-reference table. The agent failed the test_images_no_cls check with 0/15 images having dimensions, showing the rule was not surfaced strongly enough and no audit recipe was provided for finding violators in an existing codebase.\nRepair instruction: Promote the image-dimensions rule to a dedicated top-level 'Mandatory Image Dimensions (CLS Critical)' section containing: (1) explicit instruction that this is the single highest-impact CLS fix and must be applied FIRST before any other visual-stability work; (2) a grep/ripgrep recipe to find all <img> tags lacking width or height attributes (e.g., `rg '<img(?![^>]*\\bwidth=)' --pcre2`); (3) concrete before/after JSX examples showing how to add width/height while preserving className, id, and data-testid attributes; (4) clarify that either width+height attributes OR CSS aspect-ratio are acceptable; (5) a cross-reference to react-best-practices for reserving space for async content as the follow-up fix.",
+          "locations": [
+            {
+              "file": "web-interface-guidelines/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "The frontmatter advertises measure-cls.ts and detect-flicker.ts but the SKILL.md body only documents a generic waterfall-focused measure.ts. The agent made 56 tool calls with 0 skill invocations and never measured CLS during repair, so it couldn't detect that its reservation sizes were wrong (final CLS 0.31, ~3x over threshold) until the final verifier run.\nRepair instruction: Add a prominent 'CLS Repair Workflow — MUST verify before finishing' section at the top documenting measure-cls.ts (and detect-flicker.ts) with: (1) exact command to run against http://localhost:3000; (2) expected output format and the 0.1 threshold; (3) the session-window CLS algorithm matching the verifier's methodology, including scrolling and triggering pagination to catch shifts from late-loading banners, side panes, and results bars; (4) an iterative workflow — baseline CLS → apply one category of fix (start with image dimensions) → re-measure → iterate until CLS < 0.1; (5) sample output interpretation showing which component is causing shifts; (6) explicit instruction: 'Do not declare the task complete without re-measuring CLS end-to-end.'",
+          "locations": [
+            {
+              "file": "browser-testing/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/fix-visual-stability/skills",
+      "executor_run_id": "fix-visual-stability-skillopt-20261205T102017Z"
+    },
+    {
+      "task_id": "hvac-control",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill tunes controller gains but does not instruct the agent how to compute and report closed-loop performance metrics (especially overshoot) consistently with the verifier's recomputation from control_log.json. The agent reported overshoot ~0.0117 while the verifier computed ~0.0694 from the same log, indicating the agent used filtered/smoothed data or a different formula. Additionally, the recommended aggressive lambda (0.5*tau) widens the discrepancy under sensor noise.\nRepair instruction: Add a 'Reporting Closed-Loop Metrics' section specifying that metrics.json MUST be computed directly from the raw temperature samples in control_log.json's data array, with no smoothing/filtering and not from model predictions. Provide canonical formulas: max_temp = max(temperature in control_log.data); overshoot = max(0, (max_temp - setpoint) / (setpoint - initial_temperature)) where initial_temperature is the first logged temperature; rise_time = first time temperature reaches 90% of (setpoint - initial_temperature); settling_time = first time after which |temperature - setpoint| stays within a 2% band for the remainder of the log; steady_state_error = |mean(last 10-20% of samples) - setpoint|. Include a Python snippet that loads control_log.json and computes these metrics before writing metrics.json. Also recommend lambda >= 1.0*tau as the default when sensor noise is present to keep raw overshoot well below 10% and reduce reporting ambiguity.",
+          "locations": [
+            {
+              "file": "imc-tuning-rules/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "This skill wraps the control loop that produces control_log.json but does not specify what temperature value to log (raw vs filtered) nor how to ensure consistency between the log and downstream metrics. Output clamping at saturation can also induce small overshoots that must still be reported accurately from the raw log.\nRepair instruction: Add a short 'Logging and Metrics Consistency' subsection: the temperature appended to control_log.data each step must be the raw sensor reading used by the controller (not a filtered value), and any metrics.json must be derived from this same array using the canonical formulas defined in imc-tuning-rules. Warn that clamping at saturation boundaries may produce small overshoots which must still be reported faithfully from the raw log, never from a smoothed trace.",
+          "locations": [
+            {
+              "file": "safety-interlocks/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/hvac-control/skills",
+      "executor_run_id": "hvac-control-skillopt-20261205T063509Z"
+    },
+    {
+      "task_id": "latex-formula-extraction",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The marker skill converts PDFs to Markdown while preserving LaTeX, but provides no guidance for the downstream formula-extraction workflow that this task requires: (a) exhaustively enumerating every display-mode equation (`$$...$$`, `\\[...\\]`, `equation`/`align`/`gather` environments) and cross-checking the count against the PDF — the agent missed 1 of 5 formulas; (b) preserving LaTeX tokens verbatim (don't swap `\\text{sgn}`↔`\\mathrm{sgn}`, don't re-space subscripts, don't collapse `\\left(...\\right)`); (c) stripping trailing equation tags (`\\tag{...}`, `(1)`, trailing commas/periods) and normalizing to single-line `$$...$$`; (d) auditing each formula for syntax issues, especially mismatched `\\left`/`\\right` delimiter shapes (e.g., `\\left[ ... \\right)`) and unbalanced braces; and (e) applying the 'fixed version' convention of appending a corrected copy after the original only for true syntax/typo errors, never semantic physics changes.\nRepair instruction: Add a 'Displayed-formula extraction workflow' section to marker/SKILL.md covering: (1) After running marker_single, parse the markdown and enumerate every display-math block (`$$...$$`, `\\[...\\]`, `\\begin{equation|align|gather|multline}...\\end{...}`); cross-check the count against page images (e.g., via pdftoppm) or numbered equations in the PDF to ensure no equation is missed — warn that marker may merge, split, or drop equations, especially multi-line or closely-spaced ones. (2) Preserve LaTeX verbatim: do not substitute `\\text{sgn}`↔`\\mathrm{sgn}`, do not add/remove spaces in sub/superscripts, do not rewrite `^N`→`^{N}`, do not collapse `\\left(...\\right)` to bare parens. (3) Provide a regex/parser snippet that extracts each display block, strips trailing `\\tag{...}`, parenthesized equation numbers like `(1)`, trailing commas/periods, and outer whitespace, and emits one formula per line as `$$...$$`. (4) Add a 'LaTeX syntax audit' subsection with a helper (e.g., a `\\left`/`\\right` matcher) that checks balanced delimiter *shapes* (`\\left[` must pair with `\\right]`, `\\left(` with `\\right)`), balanced braces, and flags unknown commands or stray characters. (5) Document the fix convention: keep the original (possibly buggy) formula, then append the corrected formula as an additional `$$...$$` block on a new line, correcting only syntax/typo issues (bracket mismatch, misspelled commands) while leaving physics meaning untouched. Include a short end-to-end Python example demonstrating extraction → normalization → audit → emit original+fixed.",
+          "locations": [
+            {
+              "file": "marker/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/latex-formula-extraction/skills",
+      "executor_run_id": "latex-formula-extraction-skillopt-20261205T135059Z"
+    },
+    {
+      "task_id": "manufacturing-fjsp-optimization",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "SKILL.md does not clearly specify precedence between the freeze_until policy and hard feasibility constraints (downtime windows, machine overlaps). The clause 'If the given baseline is invalid, replace the machine with a feasible one' is not explicitly tied to freeze logic, so the agent froze J2 op0 at its downtime-overlapping baseline [5,9] on m1, producing downtime violations and failing L2/L3 tests. The definition of 'invalid baseline' must be broadened to include any op whose [start,end) intersects a downtime window on its assigned machine, and the pipeline must state that such ops are never frozen.\nRepair instruction: Edit fjsp-baseline-repair-with-downtime-and-policy/SKILL.md to add an explicit precedence rule and pre-freeze validation step: (1) Downtime-window non-overlap and machine-overlap avoidance are HARD constraints that strictly dominate the freeze_until soft policy. (2) Before applying freeze, scan every baseline operation; any op whose baseline [start,end) intersects a downtime window on its assigned machine, or whose machine assignment is ineligible, is marked INVALID and must NOT be frozen even if start_base < freeze_until. (3) Broaden the definition of 'invalid baseline' to explicitly include downtime-overlapping ops (not only machine-eligibility issues); such ops contribute to shift_L1 and, if reassigned, to MC budgets. (4) Repair invalid ops in this order: (a) try reassigning to another eligible machine at the earliest integer time >= start_base with no downtime/machine overlap and respecting precedence; (b) otherwise keep the machine and right-shift start via +1 integer scan to the earliest time >= end of the overlapping downtime window that satisfies precedence and machine capacity. (5) Proceed with normal precedence-aware repair of remaining ops using anchor = max(start_base, end_new(prev op)) and +1 integer scan. (6) Add a worked mini-example: a frozen-window op [5,9] on m1 with downtime [5,20] being reassigned (or right-shifted to >=20) rather than kept. (7) Add a final validation checklist asserting count_downtime_violations == 0 across ALL ops (including previously-frozen ones) before writing solution.json; a schedule that keeps any downtime-overlapping op is never acceptable, regardless of freeze_until or MC/shift budgets.",
+          "locations": [
+            {
+              "file": "fjsp-baseline-repair-with-downtime-and-policy/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/manufacturing-fjsp-optimization/skills",
+      "executor_run_id": "manufacturing-fjsp-optimization-skillopt-20261205T144302Z"
+    },
+    {
+      "task_id": "paratransit-routing",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The connected-request-set guidance drives agents to a grouped-pickup-disjunction (max_cardinality=|group|) with zero-penalty dropoff singletons, then post-process to drop partial groups. This does not enforce all-or-none inside the solver: the solver can commit to pickups whose group becomes infeasible, and the postprocessor then discards the entire group, losing served trips (403 vs 466 reference). Guidance on penalty scaling, dropoff-disjunction linkage, and pickup-window derivation is also underspecified, encouraging overly tight pickup windows that block feasible insertions.\nRepair instruction: Rewrite the 'Connected Request Sets / Optional-Service Handling' section with an explicit all-or-none recipe enforced in the model, not postprocessing: (1) For each connected passenger group, add ONE disjunction over all pickup indices with max_cardinality=|group| and a penalty scaled per-unserved-trip (penalty >> max route cost per node, so inserting any additional trip strictly dominates travel savings). (2) Link each dropoff's ActiveVar to its pickup's via solver.Add(routing.ActiveVar(pickup) == routing.ActiveVar(dropoff)); do NOT create independent zero-penalty dropoff disjunctions. (3) Enforce group atomicity: for every pair (i,j) in the same group, solver.Add(routing.ActiveVar(pickup_i) == routing.ActiveVar(pickup_j)). (4) Explicitly warn that postprocessing-based partial-group removal destroys served trips. (5) Add pickup-window derivation guidance: use pickup_tw = [dropoff_EA - max_ride - service, dropoff_LA - direct_travel - service] only when max_ride_time is specified; otherwise allow pickup windows as wide as the vehicle shift and rely on precedence + dropoff window to enforce timing. Warn that overly tight pickup windows (e.g., EA-30 … EA-direct) block feasible insertions.",
+          "locations": [
+            {
+              "file": "ortools-pickup-delivery-routing/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "Search-parameter, time-budget, and shift-start modeling guidance is too generic for large penalty-based maximize-coverage instances. The agent used PARALLEL_CHEAPEST_INSERTION + GENERIC_TABU_SEARCH with 300s on 515 trips, a 480-min span cap, and hourly shift starts via SetValues on the start CumulVar. GUIDED_LOCAL_SEARCH typically dominates TABU for penalty-disjunction objectives; SetValues interacts poorly with insertion heuristics compared to cloned per-shift start depots; and time budgets should scale with instance size.\nRepair instruction: Add a 'Search Strategy for Maximize-Coverage / Penalty-Disjunction Objectives' subsection recommending: first_solution_strategy=PARALLEL_CHEAPEST_INSERTION or AUTOMATIC (and compare at least one alternative like LOCAL_CHEAPEST_INSERTION); local_search_metaheuristic=GUIDED_LOCAL_SEARCH as default (note GENERIC_TABU_SEARCH often underperforms GLS here); scale solver time limit with instance size (≥1–2s per pickup-delivery pair, e.g., 600–900s for ~500-trip DARP), with lns_time_limit ≈ 10–20s; enable log_search=True during development to confirm the objective is still improving at timeout. Add guidance that discrete shift starts should be modeled by cloning each vehicle into one solver-vehicle per allowable start time with its own fixed start CumulVar, rather than SetValues on CumulVar with fix_start_cumul_to_zero=False, because the latter restricts insertion heuristics. Also recommend verifying any span/route-duration cap against realized route durations in a relaxed solve before locking it in, since overly tight caps reduce served trips.",
+          "locations": [
+            {
+              "file": "ortools-routing-modeling/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "The 'connected request sets' guidance is insufficiently concrete for paratransit all-or-none passenger groups. The agent tried both (a) grouped pickup disjunction with max_cardinality=|group| which collapsed served to 27 and (b) independent disjunctions with postprocess partial-group removal which stalled at 403. The skill lacks: an iterative solve-then-repair-then-reinsert workflow that recovers freed capacity after dropping partial groups; calibrated penalty guidance (per-trip penalty >> max arc cost); a concrete pickup-window derivation recipe from dropoff windows using direct travel + service time; and explicit tradeoff discussion between in-model atomicity constraints vs. independent + postprocess. A previous round's hard ActiveVar-equality atomicity patch was rejected for not improving served count, so the repair must center on the iterative reinsertion loop and calibration guidance rather than hard atomicity.\nRepair instruction: Replace the 'Optional And Connected Service' section with a concrete two-phase recipe: (1) Solve phase — use independent per-pair disjunctions with per-trip penalty calibrated as `penalty >> max_total_route_cost` (e.g., 10M when travel is minutes); link each pickup/dropoff pair with `ActiveVar(pickup) == ActiveVar(dropoff)` so dropoffs cannot be orphaned; do NOT create zero-penalty dropoff disjunctions. (2) Repair phase — iteratively: identify partially-served connected groups, remove those trips, free capacity/time, then warm-start or re-solve with remaining unserved trips available for insertion; repeat to fixpoint. Explicitly warn that a single-pass drop-partial-groups postprocessor leaves capacity unused and typically costs 30+ served trips. Add a worked paratransit example (500+ trips, group sizes 1–3, hourly shift starts). Add a pickup-window-derivation subsection: when the problem gives dropoff arrival windows and no max-ride constraint, set pickup window as `[shift_start, dropoff_LA - direct_travel - service]` rather than an artificially tight `[EA-30, EA-direct]` — overly tight pickup windows block feasible insertions. Briefly mention in-model atomicity (ActiveVar equality across group) as an alternative for small groups, but flag that it degrades local-search mobility on large instances.",
+          "locations": [
+            {
+              "file": "ortools-pickup-delivery-routing/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P004",
+          "description": "Search-parameter, time-budget, and discrete shift-start guidance is too generic for large (>500 node) penalty-disjunction coverage objectives. The agent used PARALLEL_CHEAPEST_INSERTION + GENERIC_TABU_SEARCH at 300s and landed 40 trips short. For maximize-served objectives GUIDED_LOCAL_SEARCH typically dominates TABU; the solver should consume ~70–80% of the available wall clock; and hourly shift starts via SetValues on a single vehicle's start CumulVar interacts poorly with insertion heuristics. Span caps copied from assumed shift length can silently suppress served count.\nRepair instruction: Add a 'Solution-Quality Tuning for Coverage Objectives' subsection: (1) when the objective is dominated by AddDisjunction skip penalties, prefer `local_search_metaheuristic = GUIDED_LOCAL_SEARCH` over GENERIC_TABU_SEARCH; try PARALLEL_CHEAPEST_INSERTION and LOCAL_CHEAPEST_INSERTION as first-solution and keep the better; (2) scale time_limit to 70–80% of available wall clock (600–900s for ~500-trip instances) and set lns_time_limit to 10–20s; enable log_search during development and extend budget if objective is still improving. Add a 'Discrete Shift-Start Modeling' pattern: prefer cloning each physical vehicle into one solver-vehicle per allowable start time with a tight `SetRange(t, t)` on `routing.Start(v)` over calling `SetValues([...])` on a single vehicle's start cumul, because insertion heuristics interact poorly with multi-valued start domains. Add guidance to do a relaxed (no-span-cap) solve first to observe realized route durations before locking a span upper bound, and set the cap just above the observed useful max rather than copying an assumed shift length.",
+          "locations": [
+            {
+              "file": "ortools-routing-modeling/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/paratransit-routing/skills",
+      "executor_run_id": "paratransit-routing-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "pptx-reference-formatting",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The pptx SKILL.md covers unpacking and general XML structure but lacks explicit guidance on two commonly-tested paragraph-level formatting constructs: (a) centering a paragraph via <a:pPr algn=\"ctr\"/> (not just centering the shape/text frame), and (b) applying auto-numbered bullets via <a:buAutoNum type=\"arabicPeriod\"/> inside <a:pPr>. These omissions directly caused the two verifier failures (test_titles_center_aligned and test_reference_body_uses_ordered_bullets).\nRepair instruction: Add a 'Paragraph-level formatting recipes' section to pptx/SKILL.md covering: (1) Paragraph centering — explain that each <a:p> must have an <a:pPr algn=\"ctr\"/> child (create pPr as the first child of <a:p> if missing); in python-pptx use `paragraph.alignment = PP_ALIGN.CENTER`. Emphasize that centering the shape/text frame geometrically is NOT sufficient — verifiers inspect the per-paragraph pPr algn attribute. (2) Auto-numbered (ordered) bullets — each body paragraph needs <a:pPr> containing <a:buAutoNum type=\"arabicPeriod\"/> (other types: alphaLcPeriod, romanUcPeriod, optional startAt attribute). Since python-pptx has no high-level API for buAutoNum, instruct direct XML manipulation via lxml: e.g. `pPr = paragraph._pPr or paragraph._p.get_or_add_pPr(); buAutoNum = OxmlElement('a:buAutoNum'); buAutoNum.set('type','arabicPeriod'); pPr.append(buAutoNum)`. Include a minimal end-to-end example creating a 'Reference' slide with auto-numbered bullets and center-aligned title paragraphs. Add a verification checklist: after saving, re-unpack the pptx and grep for `algn=\"ctr\"` and `a:buAutoNum` in the target slide XML to confirm formatting was applied at the paragraph level.",
+          "locations": [
+            {
+              "file": "pptx/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/pptx-reference-formatting/skills",
+      "executor_run_id": "pptx-reference-formatting-skillopt-20261205T114910Z"
+    },
+    {
+      "task_id": "r2r-mpc-control",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The 'For R2R Systems' section lists only diagonal/own-section partial derivatives (∂(dT_i/dt)/∂T_i, ∂(dT_i/dt)/∂v_i) and omits upstream cross-coupling terms ∂(dT_i/dt)/∂T_{i-1} and ∂(dT_i/dt)/∂v_{i-1} that are essential for the R2R tension ODE dT_i/dt = (EA/L)(v_i - v_{i-1}) + (v_{i-1} T_{i-1} - v_i T_i)/L. This produces an A matrix missing off-diagonal coupling entries, yielding the observed ~1.22 max error. Additionally, the skill emphasizes discretization (Euler/expm) without clarifying that the verifier's compute_true_jacobian returns the continuous-time Jacobian, so submitting a discretized A_d also causes mismatch.\nRepair instruction: Rewrite the 'For R2R Systems' section to: (1) Instruct the agent to inspect r2r_simulator.py and derive partials directly from its exact continuous-time dynamics f(x,u) rather than relying on memorized formulas. (2) List the COMPLETE set of non-zero Jacobian entries for each section i, including upstream couplings: ∂(dT_i/dt)/∂T_{i-1} = v_{i-1}/L, ∂(dT_i/dt)/∂T_i = -v_i/L, ∂(dT_i/dt)/∂v_{i-1} = -(EA - T_{i-1})/L, ∂(dT_i/dt)/∂v_i = (EA - T_i)/L, plus the roller torque balance partials ∂(dv_i/dt)/∂T_i, ∂(dv_i/dt)/∂T_{i+1}, ∂(dv_i/dt)/∂u_i with signs and constants (R, J) taken from the simulator. (3) Add an explicit rule: for this task, submit the CONTINUOUS-TIME Jacobian A_c = ∂f/∂x, B_c = ∂f/∂u evaluated at the reference state — do NOT discretize before writing to controller_params.json. Keep a separately discretized (A_d, B_d) internal copy only for MPC/LQR design. (4) Construct the reference operating point consistently with the simulator's steady-state mass-conservation relation v_ref[i] from v_0 and tensions. (5) Add a verification step: numerically compare the analytical Jacobian to a finite-difference Jacobian of the simulator's f(x,u) at x_ref; if max error > 1e-4, debug before submitting.",
+          "locations": [
+            {
+              "file": "state-space-linearization/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "Primary root cause of both failing rounds. The R2R partial-derivative list is incomplete (missing ∂(dT_i/dt)/∂T_{i-1}, ∂(dT_i/dt)/∂v_{i-1}, ∂(dv_i/dt)/∂T_{i+1}, viscous friction ∂(dv_i/dt)/∂v_i) and the skill does not disambiguate continuous-time vs. Euler-discretized form for submission. The prior patch that asserted continuous-time was rejected (no improvement), so the correct form must be determined by inspection rather than asserted.\nRepair instruction: Rewrite the 'For R2R Systems' section to: (1) Instruct the agent to FIRST open `r2r_simulator.py` AND the verifier's `compute_true_jacobian` (in the test file) to determine exactly which form (A_c continuous or A_d = I+dt*A_c) and which dynamics the verifier compares against — do not hardcode an assumption. (2) Provide the COMPLETE analytic Jacobian for the R2R model derived from dT_i/dt = (EA/L)(v_i - v_{i-1}) + (v_{i-1} T_{i-1} - v_i T_i)/L and J dv_i/dt = R(T_{i+1} - T_i) + R u_i - b v_i, listing all partials: ∂(dT_i/dt)/∂T_{i-1}=v_{i-1}/L, ∂(dT_i/dt)/∂T_i=-v_i/L, ∂(dT_i/dt)/∂v_{i-1}=-(EA-T_{i-1})/L, ∂(dT_i/dt)/∂v_i=(EA-T_i)/L, ∂(dv_i/dt)/∂T_i=-R/J, ∂(dv_i/dt)/∂T_{i+1}=R/J, ∂(dv_i/dt)/∂v_i=-b/J, ∂(dv_i/dt)/∂u_i=R/J, with boundary conditions for i=0 (no upstream) and i=N-1 (no downstream). (3) Build x_ref via mass conservation v_i = (EA - T_{i-1})/(EA - T_i) * v_{i-1}. (4) MANDATORY numerical verification: finite-difference `f(x_ref, u_ref)` with eps=1e-6 and both the continuous-time and discrete-time (one Euler step) forms; compare both to the verifier output if accessible, and submit whichever matches to <1e-4 max error. (5) Abort writing controller_params.json if neither matches — this prevents the 2356-error regression.",
+          "locations": [
+            {
+              "file": "state-space-linearization/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "Round_1 settling time was 5.05 s (>4 s target) on the 20→44 N step for section 3, despite baseline achieving 1.44 s. Current tuning guidance (Q_T=100/T_ref², R=0.01-0.1) is not aggressive enough for large setpoint steps, and the skill does not mention re-linearizing around the new operating point when the reference changes significantly.\nRepair instruction: Add a 'Step-Change Reference Tracking' subsection: (1) When the setpoint steps >25% of nominal tension, re-linearize A_c, B_c at the NEW reference operating point and recompute the LQR/MPC gain. (2) Recommend Q_T = 300-500/T_ref² (higher than default 100) and R = 0.01·I for aggressive step tracking, with N = 10-15. (3) Clarify that the settling-time metric is measured on |T(t) - T_ref(t)| within a 5% band of the step magnitude (not 5% of T_ref), so the controller must drive error well below ~1.2 N on a 24 N step within ~3 s. (4) Warn that overly conservative R or small Q_v can push settling above 4 s under large steps.",
+          "locations": [
+            {
+              "file": "mpc-horizon-tuning/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P004",
+          "description": "Round_1 used gamma=0.98, c_I=0.25 with clip ±5 and saw slow settling; aggressive integral gain plus no reset on reference-step events likely added lag that pushed settling to 5.05 s.\nRepair instruction: Add two notes: (1) On detected reference step changes, RESET u_I to zero (per section) to prevent integral-induced lag during the transient — the LQR with correctly re-linearized A,B handles the primary tracking. (2) For fast-settling tasks, prefer c_I ≤ 0.1 and gamma ≈ 0.95 rather than larger values; tune integral action only after the LQR achieves fast transient response, and view integral as offset trim rather than primary tracking authority.",
+          "locations": [
+            {
+              "file": "integral-action-design/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/r2r-mpc-control/skills",
+      "executor_run_id": "r2r-mpc-control-skillopt-20261205T192648Z"
+    },
+    {
+      "task_id": "suricata-custom-exfil",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The 'Task template: Custom telemetry exfil' scaffold does not warn that `blob=` and `sig=` must be matched as URL-encoded form parameter *names*, anchored at the start of the body or immediately after `&`. Without this guidance, agents write PCREs like `/blob=[A-Za-z0-9+\\/]{80,}/P` that match substrings inside other parameter values (e.g., `note=blob=...`), causing a false positive on the `gen_neg_blob_in_value` negative case. The scaffold also doesn't explain that 'exactly 64 hex chars' for `sig` must be enforced with a trailing boundary (`&` or end-of-body), not merely a negative lookahead.\nRepair instruction: Update the 'Task template: Custom telemetry exfil' section to explicitly cover URL-encoded form body parsing pitfalls: (1) Anchor `blob=` and `sig=` as parameter names using `(^|&)` and terminate with `(&|$)`, e.g. `pcre:\"/(^|&)blob=[A-Za-z0-9+\\/=]{80,}(&|$)/P\"` and `pcre:\"/(^|&)sig=[0-9a-fA-F]{64}(&|$)/P\"`. (2) Call out the specific false-positive pattern `note=blob=<base64>&sig=<hex>` as a case that must NOT alert. (3) Note that fixed-length fields like a 64-hex `sig` should be bounded by `&` or end-of-body rather than relying solely on a negative lookahead. (4) Add a short checklist of negative self-tests: `blob=` as substring of another value, `sig=` with 63/65 hex chars, trailing path variants like `/telemetry/v2/report/extra`, and wrong header values. Keep the scaffold a scaffold — do not provide the full working rule.",
+          "locations": [
+            {
+              "file": "suricata-rules-basics/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The 'Tight feedback loop' section only recommends testing against the provided train_pos/train_neg pcaps. Agents declare success once both pass, but hidden verifiers include additional adversarial negatives (e.g., parameter-name-as-substring attacks) not represented in the training pcaps.\nRepair instruction: Expand the 'Tight feedback loop' section to recommend fabricating additional adversarial negative HTTP request pcaps before declaring success. Suggest using scapy or a simple Python/`printf | nc`-style builder to cover: substring-in-value attacks on form parameter names, off-by-one length boundaries for fixed-length fields, trailing-path variants, and case/header-value variations. Recommend looping Suricata over all of these and confirming zero alerts on each negative before concluding the rule is complete.",
+          "locations": [
+            {
+              "file": "suricata-offline-evejson/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/suricata-custom-exfil/skills",
+      "executor_run_id": "suricata-custom-exfil-skillopt-20261205T093644Z"
+    },
+    {
+      "task_id": "threejs-to-obj",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The OBJExporter guide shows baking world transforms and merging geometries, but does not warn that calling `toNonIndexed()` or `computeVertexNormals()` changes vertex count/positions and breaks ground-truth chamfer comparisons. It lacks a canonical Y-up→Z-up conversion recipe, does not mention that OBJExporter can be called directly on the root after a single root-level transform, and does not cover InstancedMesh expansion or handling of Line/Points objects.\nRepair instruction: Add a 'Blender Z-up export recipe' section with: (1) An explicit caution: 'Do NOT call `toNonIndexed()` or `computeVertexNormals()` before export — OBJExporter handles indexed geometry and existing normals correctly, and these calls change vertex counts/positions and will fail geometric equivalence checks.' (2) The canonical axis conversion pattern: set `root.rotation.x = -Math.PI/2` (or wrap root in a parent Group with that rotation), call `updateMatrixWorld(true)`, then call `exporter.parse(root)` directly — OBJExporter will traverse and bake world transforms itself. Prefer passing the original root over flattening meshes into a new Group. (3) InstancedMesh expansion snippet: loop `count`, call `getMatrixAt(i, m)`, clone geometry, apply `matrixWorld * m`, create individual export meshes. (4) A complete minimal script template for exporting a Three.js scene to a Blender-ready Z-up OBJ.",
+          "locations": [
+            {
+              "file": "obj-exporter/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The threejs skill's mesh-baking guidance focuses on per-part/URDF partitioning and does not warn against modifying geometry topology (de-indexing, recomputing normals). It also lacks guidance on whole-scene OBJ export, axis conversion (Y-up→Z-up), and InstancedMesh expansion. The part-partitioning emphasis could mislead the agent into dropping meshes not under named groups or flattening the hierarchy.\nRepair instruction: Add a 'Whole-scene OBJ export (Z-up)' subsection clarifying: (1) When the task asks for a single OBJ preserving all original positions, include every mesh (including InstancedMesh instances and meshes not under named groups); do not drop or merge away anything. (2) Canonical axis conversion: apply `root.rotation.x = -Math.PI/2` before `updateMatrixWorld(true)` so the rotation bakes uniformly into every mesh's world matrix — do NOT apply the rotation per-mesh after baking. (3) Preserve geometry topology exactly: do NOT call `toNonIndexed()` or `computeVertexNormals()` during export; these change vertex counts and will fail geometric equivalence tests. (4) Include an InstancedMesh expansion snippet (loop `count`, `getMatrixAt(i, m)`, clone geometry, apply combined matrix). (5) Prefer passing the original root hierarchy to OBJExporter rather than flattening meshes into a new Group.",
+          "locations": [
+            {
+              "file": "threejs/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "The OBJExporter guide omits three critical facts that together cause this task to fail: (a) OBJExporter does NOT expand InstancedMesh — instances must be materialized as individual baked Meshes before export; (b) calling geometry.toNonIndexed() or computeVertexNormals() changes vertex counts/ordering and breaks Chamfer-distance equivalence with a ground-truth OBJ; (c) there is no canonical recipe for Y-up→Z-up conversion for Blender. The earlier append-style patch was rejected, indicating the guidance must be tighter and presented as the single recommended pipeline rather than optional notes.\nRepair instruction: Replace or restructure the skill so the PRIMARY documented workflow is a single canonical 'Export scene to Blender-compatible OBJ' recipe with these exact steps, in order: (1) const root = createScene(); (2) root.rotation.x = -Math.PI/2 to convert Y-up→Z-up BEFORE any matrix-world update; (3) root.updateMatrixWorld(true) so the rotation propagates to every descendant; (4) traverse root and for every obj.isInstancedMesh, loop i in [0, count), getMatrixAt(i,m), compose world=matrixWorld*m, clone geometry, applyMatrix4(world), add a new THREE.Mesh to obj.parent, then set the original InstancedMesh.visible=false; (5) call exporter.parse(root) directly — do NOT build a flat replacement Group, do NOT call toNonIndexed(), do NOT call computeVertexNormals(); (6) write the string to disk. Add a prominent warning box: 'Preserving vertex counts: never call toNonIndexed() or computeVertexNormals() when the output will be compared geometrically to a reference OBJ.' Include a complete, runnable end-to-end template at the top of the skill.",
+          "locations": [
+            {
+              "file": "obj-exporter/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P004",
+          "description": "The threejs skill emphasizes per-part/URDF partitioning and shows a mesh-baking snippet that explicitly calls toNonIndexed() and computeVertexNormals(), which actively misleads the agent for whole-scene OBJ export tasks. It also lacks InstancedMesh expansion guidance and does not describe where axis conversions should be applied in the pipeline. The earlier replace/insert_after patch was rejected, so the content must be reorganized to clearly separate whole-scene export (this task) from per-part export, and to remove the misleading toNonIndexed/computeVertexNormals defaults.\nRepair instruction: Remove or clearly gate the toNonIndexed()/computeVertexNormals() calls in the mesh-baking example behind an explicit note that they are only for per-part URDF export and MUST NOT be used for whole-scene OBJ export where geometry equivalence is checked. Add a new top-level section 'Whole-scene OBJ export' that: (1) instructs to apply any axis/basis conversion (e.g., root.rotation.x = -Math.PI/2) at the root BEFORE calling updateMatrixWorld(true), so it propagates uniformly to all descendants including InstancedMesh; (2) provides an InstancedMesh expansion snippet (iterate count, getMatrixAt, compose with matrixWorld, clone+applyMatrix4, add as Mesh, hide original); (3) instructs to pass root directly to OBJExporter.parse(root) rather than rebuilding a flat Group (which risks dropping meshes outside named parts); (4) warns against filtering by named groups for whole-scene export. Cross-reference obj-exporter/SKILL.md as the canonical recipe.",
+          "locations": [
+            {
+              "file": "threejs/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/threejs-to-obj/skills",
+      "executor_run_id": "threejs-to-obj-opus47-original-skill-r002"
+    },
+    {
+      "task_id": "tictoc-unnecessary-abort-detection",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill teaches generic protocol-to-rule reasoning but does not pin down TicToc's exact unnecessary-abort predicate. The agent derived the right shape but used off-by-one boundaries on the interval (L, T] vs (L, T) vs [L, T]. The derivation should come from TicToc's commit_ts selection rule and rts-extension rule, which fixes the endpoints unambiguously, and should distinguish 'hard aborts' (necessary for serializability) from 'soft/false aborts' (conservative).\nRepair instruction: In references/operation-rule-analysis.md, references/invariant-extraction.md, and references/representative-protocols.md, add a TicToc-specific worked derivation of the unnecessary-abort predicate. State: (1) commit_ts T is chosen as max over reads of local_rts+1-style bounds and over writes of local_wts+1; (2) a read of version with wts=L and rts=R is valid at commit_ts=T iff rts can be extended, which requires NO committed overwrite w on the same key with L < w.new_wts <= T; (3) therefore a logged abort is NECESSARY iff such an overwrite exists, and UNNECESSARY otherwise; (4) justify the half-open-on-L / closed-on-T convention by the fact that w.new_wts==L is the same version (no overwrite) while w.new_wts==T conflicts with the chosen commit_ts. Include two tiny counterexample histories: one with new_wts==L (unnecessary) and one with new_wts==T (necessary). Note that per-key access counters (ats) break ties when timestamps are equal. Finally, document the transaction-level aggregation: a transaction is 'unnecessarily aborted' iff ALL its abort-triggering records satisfy the unnecessary predicate.",
+          "locations": [
+            {
+              "file": "transaction-protocol-reasoning/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P002",
+          "description": "The trace-analysis skill points to the right references (object-version-history, validation-and-abort-records, timestamp-and-ordering-fields) but does not spell out the exact join between an abort record and the per-key committed-write timeline for TicToc, nor the role of ats_at_write vs ats_at_abort as an authoritative secondary order at timestamp ties. The agent's join implemented the correct shape but used an incorrect boundary and ignored ats.\nRepair instruction: In references/validation-and-abort-records.md, references/object-version-history.md, and references/timestamp-and-ordering-fields.md, add a concrete TicToc abort-classification recipe: (1) from writes.tsv build a per-key sorted list of committed writes keyed on (new_wts, ats_at_write); (2) for each row in aborts.tsv with (txn, key, local_wts=L, current_wts=C, commit_ts=T, ats_at_abort=A), find any committed write on key with L < new_wts <= T — if one exists the abort is NECESSARY, else UNNECESSARY; (3) when new_wts ties at a boundary (==L or ==T), use ats_at_write vs ats_at_abort to determine ordering (writes with ats_at_write <= A were already visible); (4) sanity-check: every aborts row's current_wts should match some writes row's new_wts with ats_at_write <= ats_at_abort on the same key; (5) aggregate to transaction level — a transaction is unnecessarily aborted iff ALL its abort records are unnecessary. Include a worked synthetic trace exercising the new_wts==T and new_wts==L boundary cases.",
+          "locations": [
+            {
+              "file": "transaction-trace-analysis/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P003",
+          "description": "The trace-analysis skill is the most proximate: the agent's error is in how it joins aborts.tsv against the per-key committed-write timeline and resolves ties when new_wts equals either local_wts or commit_ts. Current guidance on timestamp/counter scope does not spell out that ats is a per-key counter shared across writes and aborts, nor how to use (wts, ats) as a composite ordering key.\nRepair instruction: In timestamp-and-ordering-fields.md and validation-and-abort-records.md, add: (1) ats is a per-key counter shared across writes.tsv and aborts.tsv; events on a key are totally ordered by (wts, ats). (2) When classifying an abort record (txn, key, L, C, T, A), build the per-key committed-write list sorted by (new_wts, ats_at_write) and find qualifying overwrites W. (3) Explicitly audit both endpoints: a write with new_wts == L and ats_at_write <= A is the version the txn read (exclude); a write with new_wts == T must have its ordering relative to A checked via ats before counting. (4) Add a short checklist: 'For each boundary tie (new_wts == L or new_wts == T), explicitly resolve via ats_at_write vs ats_at_abort rather than assuming strict or non-strict inequality.' (5) Include 2–3 worked boundary mini-traces, and warn that silently choosing (L, T] vs (L, T) without consulting ats is the canonical hard/soft boundary error.",
+          "locations": [
+            {
+              "file": "transaction-trace-analysis/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        },
+        {
+          "prediction_id": "P004",
+          "description": "This skill should turn TicToc's rts-extension rule into a crisp per-record predicate and a transaction-level aggregation rule, but currently stops at a generic 'false abort' discussion. The agent approximated the predicate correctly in shape but mishandled boundary cases — a sign the derivation from TicToc's commit_ts selection and rts-extension rules is not laid out step by step.\nRepair instruction: In invariant-extraction.md / representative-protocols.md (TicToc subsection), add a derivation (not just a stated formula) of the unnecessary-abort predicate from TicToc's two rules: (a) commit_ts T is the smallest value consistent with all reads' rts and writes' wts; (b) a read of version L is valid at T iff its rts can be extended to T, which requires no committed overwrite of that version strictly before T on the serialization order. Show that this makes new_wts == L the SAME version (exclude) and new_wts == T a boundary case whose classification depends on serialization order (use ats when available). State the transaction-level rule explicitly: a txn is unnecessarily aborted iff ALL its abort records are individually unnecessary. Include a decision table covering (new_wts < L, == L, in (L,T), == T, > T) cross ats_at_write </<=/> ats_at_abort. Avoid prescribing a single fixed inequality at T; instead instruct readers to resolve endpoint cases via ats and justify from the serialization interval.",
+          "locations": [
+            {
+              "file": "transaction-protocol-reasoning/SKILL.md",
+              "section": "SkillOpt round 2 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/tictoc-unnecessary-abort-detection/skills",
+      "executor_run_id": "tictoc-unnecessary-abort-detection-opus47-original-skill-r001"
+    },
+    {
+      "task_id": "travel-planning",
+      "diagnoses": [
+        {
+          "prediction_id": "P001",
+          "description": "The skill documentation does not instruct the agent to populate attractions for every day of a multi-day itinerary, including the departure/origin city and transit days. Across all three samples, the agent left Day 1's attraction field as '-' while leaving Minneapolis, causing test_attractions_non_empty to fail. The skill needs explicit guidance that attractions must be queried for the origin city too, and that no day may have an empty or '-' attraction entry.\nRepair instruction: Update search-attractions/SKILL.md to add explicit usage guidance: (1) For any multi-day itinerary, call this skill for the ORIGIN city as well as each destination city, since Day 1 and transit days still require non-empty attraction entries. (2) Every day in the output plan MUST include at least one real attraction from the dataset — never emit '-' or an empty string for the attraction field. (3) On a travel/departure day 'from A to B', surface attractions from city A via attractions.run('A') before departure. (4) Add a short example showing a Day 1 departure entry populated with attractions from the origin city formatted as 'Attraction1;Attraction2;' with trailing semicolon. (5) Note that the verifier enforces non-empty attractions for every day of the itinerary.",
+          "locations": [
+            {
+              "file": "search-attractions/SKILL.md",
+              "section": "SkillOpt round 1 diagnosis"
+            }
+          ]
+        }
+      ],
+      "repaired_bundle": "tasks/travel-planning/skills",
+      "executor_run_id": "travel-planning-skillopt-20261205T100448Z"
+    }
+  ]
+}

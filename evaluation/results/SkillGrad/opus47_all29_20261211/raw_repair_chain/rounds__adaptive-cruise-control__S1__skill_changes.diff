@@ -1,0 +1,626 @@
+--- before/csv-processing/SKILL.md
++++ after/csv-processing/SKILL.md
+@@ -7,59 +7,55 @@
+ 
+ ## Reading CSV
+ 
++A column in the input file is not automatically a log of something already
++computed — it may be a per-row pipeline input the deliverable must consume.
++Inspect the structure before deciding how each column will be used.
++
+ ```python
+ import pandas as pd
+ 
+ df = pd.read_csv('data.csv')
+ 
+-# View structure
+ print(df.head())
+ print(df.columns.tolist())
+ print(len(df))
++print(df.isnull().sum())   # which columns are sparse, and where the gaps start
+ ```
++
++A column that is null for a prefix and populated afterwards marks a phase
++change (a second object appears, a sensor comes online) — that transition is
++usually where the deliverable's non-trivial behaviour begins, and therefore
++where validation must be aimed.
+ 
+ ## Handling Missing Values
+ 
+ ```python
+-# Read with explicit NA handling
+ df = pd.read_csv('data.csv', na_values=['', 'NA', 'null'])
+-
+-# Check for missing values
+ print(df.isnull().sum())
+ 
+-# Check if specific value is NaN
+ if pd.isna(row['column']):
+-    # Handle missing value
++    pass  # handle missing value
+ ```
++
++Do not backfill a supplied column with a simulated estimate. If the file
++provides it, the deliverable reports it; a substituted estimate silently
++replaces ground truth for every following row.
+ 
+ ## Accessing Data
+ 
+ ```python
+-# Single column
+ values = df['column_name']
+-
+-# Multiple columns
+ subset = df[['col1', 'col2']]
+ 
+-# Filter rows
+ filtered = df[df['column'] > 10]
+ filtered = df[(df['time'] >= 30) & (df['time'] < 60)]
+-
+-# Rows where column is not null
+ valid = df[df['column'].notna()]
+ ```
+ 
+ ## Writing CSV
+ 
+ ```python
+-import pandas as pd
+-
+-# From dictionary
+-data = {
+-    'time': [0.0, 0.1, 0.2],
+-    'value': [1.0, 2.0, 3.0],
+-    'label': ['a', 'b', 'c']
+-}
++data = {'time': [0.0, 0.1], 'value': [1.0, 2.0], 'label': ['a', 'b']}
+ df = pd.DataFrame(data)
+ df.to_csv('output.csv', index=False)
+ ```
+@@ -84,16 +80,21 @@
+ ## Common Operations
+ 
+ ```python
+-# Statistics
+ mean_val = df['column'].mean()
+-max_val = df['column'].max()
+-min_val = df['column'].min()
+-std_val = df['column'].std()
+-
+-# Add computed column
+ df['diff'] = df['col1'] - df['col2']
+ 
+-# Iterate rows
+ for index, row in df.iterrows():
+     process(row['col1'], row['col2'])
+ ```
++
++## Common Pitfalls
++
++- **Filtering the deliverable's time range before writing it**: a filter used
++  for analysis must not reach the output writer. Verify `len(df)` after the
++  write against the expected row count.
++- **Trusting a column's name over its role**: the same header appears both as
++  an input and as an output column across tasks. Confirm the role from the task
++  contract, not from the header.
++- **Substituting for a sparse input column**: where the file stops supplying a
++  value, the deliverable's behaviour is the task; filling the gap with a
++  computed estimate hides the very comparison that would expose an error.
+--- before/simulation-metrics/SKILL.md
++++ after/simulation-metrics/SKILL.md
+@@ -1,9 +1,36 @@
+ ---
+ name: simulation-metrics
+-description: Use this skill when calculating control system performance metrics such as rise time, overshoot percentage, steady-state error, or settling time for evaluating simulation results.
++description: Use this skill when calculating control system metrics like rise time, overshoot, steady-state error, or settling time, and when scoping those metrics over the correct time range.
+ ---
+ 
+ # Control System Performance Metrics
++
++## Metrics Are Only Evidence Over the Full Evaluated Range
++
++Compute every metric over the deliverable's complete time range. A metric
++computed over a filtered window or a selected subset is not a weaker version of
++the same result — it measures a different system, and reporting it as a pass
++covers whatever the excluded rows contain.
++
++```python
++def metric_scope(rows, window=None, row_filter=None):
++    """Return the rows a metric covers, plus a label stating that scope."""
++    lo, hi = window or (min(r['time'] for r in rows), max(r['time'] for r in rows))
++    subset = [r for r in rows if lo <= r['time'] <= hi]
++    if row_filter:
++        subset = [r for r in subset if row_filter(r)]
++    full = len(subset) == len(rows)
++    return subset, ('full range' if full else f'rows {lo}-{hi} only')
++```
++
++Label the scope in the same breath as the score. A score over a narrowed
++window is a different claim than one over the full range, and only the latter
++can be reported as a target met.
++
++Read references/validate-against-source-of-truth-rows.md when the deliverable
++is derived from input data that joins back row-by-row, or when a tuning score
++is the pass criterion. Skip when no external reference exists and targets are
++stated against the model's own output.
+ 
+ ## Rise Time
+ 
+@@ -11,16 +38,13 @@
+ 
+ ```python
+ def rise_time(times, values, target):
+-    """Calculate rise time (10% to 90% of target)."""
+     t10 = t90 = None
+-
+     for t, v in zip(times, values):
+         if t10 is None and v >= 0.1 * target:
+             t10 = t
+         if t90 is None and v >= 0.9 * target:
+             t90 = t
+             break
+-
+     if t10 is not None and t90 is not None:
+         return t90 - t10
+     return None
+@@ -28,11 +52,8 @@
+ 
+ ## Overshoot
+ 
+-How much response exceeds target, as percentage.
+-
+ ```python
+ def overshoot_percent(values, target):
+-    """Calculate overshoot percentage."""
+     max_val = max(values)
+     if max_val <= target:
+         return 0.0
+@@ -41,36 +62,35 @@
+ 
+ ## Steady-State Error
+ 
+-Difference between target and final settled value.
+-
+ ```python
+ def steady_state_error(values, target, final_fraction=0.1):
+-    """Calculate steady-state error using final portion of data."""
+-    n = len(values)
+-    start = int(n * (1 - final_fraction))
++    start = int(len(values) * (1 - final_fraction))
+     final_avg = sum(values[start:]) / len(values[start:])
+     return abs(target - final_avg)
+ ```
+ 
+ ## Settling Time
+ 
+-Time to stay within tolerance band of target.
+-
+ ```python
+ def settling_time(times, values, target, tolerance=0.02):
+-    """Time to settle within tolerance of target."""
+     band = target * tolerance
+     lower, upper = target - band, target + band
+-
+     settled_at = None
+     for t, v in zip(times, values):
+         if v < lower or v > upper:
+             settled_at = None
+         elif settled_at is None:
+             settled_at = t
+-
+     return settled_at
+ ```
++
++## Context for a Score
++
++A metric measures the model against the target it was tuned toward. It cannot
++detect a misclassified input channel, and it cannot distinguish a correct
++model from a self-consistent wrong one. Pair every reported score with a
++comparison against the external data it claims to represent, and treat a
++divergence there as an upstream modelling fault rather than a tuning problem.
+ 
+ ## Usage
+ 
+@@ -78,8 +98,22 @@
+ times = [row['time'] for row in results]
+ values = [row['value'] for row in results]
+ target = 30.0
++subset, label = metric_scope(results)
+ 
++print(f"Scope: {label}")
+ print(f"Rise time: {rise_time(times, values, target)}")
+ print(f"Overshoot: {overshoot_percent(values, target)}%")
+ print(f"SS Error: {steady_state_error(values, target)}")
+ ```
++
++## Common Pitfalls
++
++- **A self-consistent score read as correctness**: the score shares its target
++  with the model that produced the output, so it certifies coherence, not
++  correctness. Only a join back to the source data settles correctness.
++- **Silently narrowed scope**: a window or filter that excludes the phase
++  under test turns a failure into a pass. Always print the scope label next to
++  the number.
++- **Validating the segment that cannot fail**: the trivially-exact phase
++  matches under any model. Choose validation rows by coupling, not by
++  convenience.
+--- before/simulation-metrics/references/validate-against-source-of-truth-rows.md
++++ after/simulation-metrics/references/validate-against-source-of-truth-rows.md
+@@ -0,0 +1,100 @@
++# Validating Against Source-of-Truth Rows
++
++Trigger: the deliverable is derived from an input dataset that can be joined
++back row-by-row, and a pass criterion (a metric, a score, or "targets met")
++is about to be reported.
++
++## The failure this prevents
++
++A deliverable can be numerically wrong at nearly every row while passing every
++internal check: row count correct, columns correct, score excellent. That
++combination arises when the score is computed by the same code path that
++produced the output, so it measures coherence, not correctness. The only
++independent evidence is the input data the output claims to represent.
++
++## Step 1 — Choose the hard rows
++
++Pick validation rows by coupling density, not by convenience.
++
++```python
++def hard_rows(results, key=None):
++    """Rows most likely to expose a modelling error."""
++    if key is None:
++        # Default: rows where a secondary mode is active
++        candidates = [r for r in results if r.get('mode', 'cruise') != 'cruise']
++    else:
++        candidates = [r for r in results if key(r)]
++    if not candidates:
++        raise ValueError("no hard rows found — check the mode/phase derivation")
++    n = len(candidates)
++    return [candidates[i] for i in (0, n // 2, n - 1)]
++```
++
++If `hard_rows` raises, the phase or mode derivation is itself suspect — a
++deliverable with no non-trivial phase either has the wrong classification
++upstream or the wrong mode logic. Stop and inspect the mode column before
++validating anything else.
++
++## Step 2 — Join and print both values
++
++```python
++import pandas as pd
++
++results = pd.DataFrame(results)
++source = pd.read_csv('source.csv', na_values=['', 'NA', 'null'])
++
++for row in hard_rows(results.to_dict('records')):
++    match = source[source['time'] == row['time']]
++    if match.empty:
++        print(f"t={row['time']}: no matching source row — time grid mismatch")
++        continue
++    src = match.iloc[0]
++    for col in ('distance', 'lead_speed'):
++        gap = abs(row[col] - src[col])
++        print(f"t={row['time']:7.1f} {col:10s} out={row[col]:9.3f} "
++              f"src={src[col]:9.3f} gap={gap:9.3f} {'OK' if gap < 1e-6 else 'FAIL'}")
++```
++
++Report the printed gaps, not the verdict word alone. A gap of 10 m between a
++delivered column and its source column is the finding; "validated" is not.
++
++## Step 3 — Act on the result
++
++Branch on the printed comparison:
++
++- **All sampled rows within tolerance** → the wiring is sound on those rows.
++  Widen to a full-column comparison (`(results[col] - source[col]).abs().max()`)
++  to confirm the sample was not lucky; only then report completion.
++- **A derived column diverges while its source column matches** → the
++  derivation is wrong. Recheck the formula against the task statement, not
++  against the tuning objective.
++- **A source-matching column diverges** → the channel was not read from the
++  input. Go back to the channel classification and confirm it is MEASURED and
++  assigned inside the loop.
++- **Time grid mismatch (no matching source row)** → fix the timestep
++  alignment first; every downstream comparison is meaningless until the rows
++  line up.
++
++Do not tune gains in response to a divergence in a source-matching column.
++Tuning changes the model's behaviour; the divergence proves the model should
++not be producing that channel at all.
++
++## Step 4 — Declare scope of any score
++
++```python
++score_rows = metric_scope(results, window=(40, 70), row_filter=None)[1]
++if score_rows != 'full range':
++    print(f"NOTE: tuned and scored on {score_rows}")
++```
++
++A report that says "sse = 0.011" without a scope is an incomplete claim. The
++scope must equal the full evaluated range for the score to serve as a pass
++criterion; otherwise the partial scope is stated explicitly and the claim is
++weakened accordingly — never upgraded to "targets met".
++
++## Verification of this procedure
++
++The procedure is complete when, for every source-matching column, the maximum
++absolute gap over all rows is below tolerance and the scope label attached to
++each reported metric reads "full range". If either check fails, return to the
++branch above that matches the failing column's class and re-run from Step 2.
+--- before/vehicle-dynamics/SKILL.md
++++ after/vehicle-dynamics/SKILL.md
+@@ -1,94 +1,120 @@
+ ---
+ name: vehicle-dynamics
+-description: Use this skill when simulating vehicle motion, calculating safe following distances, time-to-collision, speed/position updates, or implementing vehicle state machines for cruise control modes.
++description: Use this skill when simulating vehicle motion, separating measured input channels from model-integrated state, computing following distances, time-to-collision, or mode state machines.
+ ---
+ 
+ # Vehicle Dynamics Simulation
++
++## Classify Channels Before Writing the Simulation Loop
++
++Before writing any simulation code, read the task's data contract and split the
++output columns into two classes. Write the list down in the file — the decision
++must be fixed before coding, not discovered mid-run.
++
++- **MEASURED** — the input file supplies this value for every timestep. Read it
++  per row and log it as-is; never hold it as a state variable.
++- **INTEGRATED** — the model produces this value from its own state
++  (ego speed is the canonical integrated channel).
++
++```python
++# Decide from the data contract, before any loop is written
++CHANNELS = {name: 'INTEGRATED' for name in output_columns}
++for name in output_columns:
++    if name in input_columns:            # supplied per row -> MEASURED
++        CHANNELS[name] = 'MEASURED'
++    elif name in DERIVED_NAMES:          # depends on both classes
++        CHANNELS[name] = 'DERIVED'
++record(CHANNELS)   # persist the decision; do not re-derive it later
++```
++
++A contract sentence that names the input file as the source for certain fields
++— "collected from real-world driving", "uses the input for fields A, B" —
++assigns every field it names to MEASURED. That sentence outranks whether an
++integration rule happens to apply to the quantity.
++
++When a MEASURED channel and an INTEGRATED channel are physically coupled, keep
++the measured value verbatim and derive only the dependent diagnostics from it;
++never re-integrate the measured channel from its first non-null value.
++
++Read references/recorded-input-vs-simulated-state.md when the output mixes
++recorded and integrated channels, or when a derived diagnostic depends on both.
++Skip when the task states the simulation generates all channels from initial
++conditions alone.
+ 
+ ## Basic Kinematic Model
+ 
+ For vehicle simulations, use discrete-time kinematic equations.
+ 
+-**Speed Update:**
+ ```python
+ new_speed = current_speed + acceleration * dt
+-new_speed = max(0, new_speed)  # Speed cannot be negative
++new_speed = max(0, new_speed)            # speed cannot be negative
++new_position = current_position + speed * dt
++delta = lead_speed - ego_speed
++new_gap = current_gap + delta * dt       # INTEGRATED channels only
+ ```
+ 
+-**Position Update:**
+-```python
+-new_position = current_position + speed * dt
+-```
+-
+-**Distance Between Vehicles:**
+-```python
+-# When following another vehicle
+-relative_speed = ego_speed - lead_speed
+-new_distance = current_distance - relative_speed * dt
+-```
++The gap update applies only to a channel classified INTEGRATED above. If the
++input data carries a gap column, that column wins and this line must not run.
+ 
+ ## Safe Following Distance
+ 
+-The time headway model calculates safe following distance:
+-
+ ```python
+ def safe_following_distance(speed, time_headway, min_distance):
+-    """
+-    Calculate safe distance based on current speed.
+-
+-    Args:
+-        speed: Current vehicle speed (m/s)
+-        time_headway: Time gap to maintain (seconds)
+-        min_distance: Minimum distance at standstill (meters)
+-    """
++    """Target gap based on current speed."""
+     return speed * time_headway + min_distance
+ ```
+ 
++Derive the tracking error from whichever gap is authoritative — the measured
++one when it exists — so the target and the gap are never compared across
++different sources.
++
+ ## Time-to-Collision (TTC)
+ 
+-TTC estimates time until collision at current velocities:
++```python
++def time_to_collision(gap, ego_speed, lead_speed):
++    """Returns None if not approaching (ego slower than lead)."""
++    relative_speed = ego_speed - lead_speed
++    if relative_speed <= 0:
++        return None
++    return gap / relative_speed
++```
+ 
+-```python
+-def time_to_collision(distance, ego_speed, lead_speed):
+-    """
+-    Calculate time to collision.
+-
+-    Returns None if not approaching (ego slower than lead).
+-    """
+-    relative_speed = ego_speed - lead_speed
+-
+-    if relative_speed <= 0:
+-        return None  # Not approaching
+-
+-    return distance / relative_speed
+-```
++Pass the authoritative gap from the classification above. A TTC built on an
++integrated gap while the deliverable reports a measured gap fires mode
++transitions at the wrong timestep.
+ 
+ ## Acceleration Limits
+ 
+-Real vehicles have physical constraints:
+-
+ ```python
+ def clamp_acceleration(accel, max_accel, max_decel):
+-    """Constrain acceleration to physical limits."""
+     return max(max_decel, min(accel, max_accel))
+ ```
+ 
+ ## State Machine Pattern
+ 
+-Vehicle control often uses mode-based logic:
+-
+ ```python
+ def determine_mode(lead_present, ttc, ttc_threshold):
+-    """
+-    Determine operating mode based on conditions.
+-
+-    Returns one of: 'cruise', 'follow', 'emergency'
+-    """
++    """Returns one of: 'cruise', 'follow', 'emergency'."""
+     if not lead_present:
+         return 'cruise'
+-
+     if ttc is not None and ttc < ttc_threshold:
+         return 'emergency'
+-
+     return 'follow'
+ ```
++
++Mode switches inherit every upstream channel: build `ttc` from the
++authoritative gap, or the mode column silently contradicts the reported gap
++column.
++
++## Common Pitfalls
++
++- **Re-integrating a supplied channel**: seeding a state variable from the
++  first non-null value of a measured column and integrating from there makes
++  every downstream column self-consistent and wrong. When you catch yourself
++  writing `x += rate*dt` for a channel that also appears in the input file,
++  stop and re-read the data contract.
++- **Validating only the easy phase**: the segment where the model is trivially
++  exact will match regardless of whether a channel was misclassified. Validate
++  on the segment with the most coupling.
++- **Tuning against your own output**: a score that compares the model to its
++  own target certifies internal coherence only. Compare against the input data.
+--- before/vehicle-dynamics/references/recorded-input-vs-simulated-state.md
++++ after/vehicle-dynamics/references/recorded-input-vs-simulated-state.md
+@@ -0,0 +1,101 @@
++# Recorded vs Integrated Channels
++
++Trigger: the deliverable contains a channel that also appears as a column in
++the input data, and at least one other channel must be produced by the model.
++
++## Why the branch exists
++
++A discrete-time update such as `gap -= relative_speed * dt` is correct for a
++channel the model owns. Applied to a channel the input file already supplies
++for every row, it overwrites ground truth with a quantity that drifts away
++from it — and because every downstream column is derived from that state
++variable, the result is internally consistent, passes any self-referential
++check, and is still wrong at nearly every row. The two branches are not
++interchangeable, and the choice is made once, from the data contract, before
++the loop is written.
++
++## Classification procedure
++
++```python
++def classify_channels(output_columns, input_columns, contract_text):
++    """Split output columns into MEASURED / INTEGRATED / DERIVED."""
++    classes = {}
++    for col in output_columns:
++        if col in input_columns:
++            classes[col] = 'MEASURED'
++        elif col in DERIVED_FROM.get(col, set()) or col.endswith(('_error', '_ttc')):
++            classes[col] = 'DERIVED'
++        else:
++            classes[col] = 'INTEGRATED'
++    return classes
++
++# Verification: every MEASURED channel must exist as a column in the input
++missing = [c for c, k in classes.items() if k == 'MEASURED' and c not in input_columns]
++```
++
++If a channel is classified INTEGRATED but the contract text names it as an
++input field ("uses the input for fields A, B"), the classification is wrong —
++re-read the contract and flip it to MEASURED. Record the classification in the
++source file as a comment so it survives the next edit.
++
++## Wiring the loop
++
++```python
++for row in sensor_rows:
++    # MEASURED: read per row, never a state variable
++    distance = row['distance']
++    lead_speed = row['lead_speed']
++
++    # INTEGRATED: model state, advanced by the command
++    accel = controller.compute(ego_speed, lead_speed, distance, dt)
++    accel = clamp_acceleration(accel, max_accel, max_decel)
++    ego_speed = max(0.0, ego_speed + accel * dt)
++
++    # DERIVED: depend only on the authoritative sources above
++    distance_error = distance - safe_following_distance(ego_speed, headway, min_gap)
++    ttc = time_to_collision(distance, ego_speed, lead_speed)
++    mode = determine_mode(lead_present, ttc, ttc_threshold)
++
++    results.append({'time': row['time'], 'speed': ego_speed,
++                    'distance': distance, 'distance_error': distance_error,
++                    'ttc': ttc, 'mode': mode})
++```
++
++## Runtime verification
++
++After the loop, check the coupling on the segment where the two classes
++actually interact — rows with a lead present:
++
++```python
++coupled = [r for r in results if r['mode'] != 'cruise']
++worst = max(abs(r['distance'] - src.loc[src['time'] == r['time'], 'distance'].iloc[0])
++            for r in coupled)
++assert worst < 1e-6, f"measured channel drifted by {worst:.3f} m"
++```
++
++If the assertion fires, the distance channel was being integrated instead of
++read. Corrective action, in order: (1) confirm `distance` is assigned inside
++the loop from the row, not from a carried variable; (2) confirm no
++`distance -= rate*dt` or `distance += rate*dt` line touches it; (3) if a
++variable named for the channel is initialised outside the loop, delete it and
++re-run — an initialised-then-integrated channel is the exact failure this
++chapter guards. Re-run the assertion before any further tuning.
++
++## Mixed case: recorded gap drives the controller
++
++The controller may consume the measured gap while its own output feedback
++remains the integrated speed. This is the normal arrangement for a
++following-distance loop: measured inputs enter `compute`, one state variable
++(the ego speed) is advanced, and the next iteration re-reads the gap from the
++file. Do not close the loop by feeding the previous iteration's gap back in —
++that reintroduces the integration.
++
++## Edge cases
++
++- **Missing values in the measured channel**: forward-fill or treat the row as
++  cruise; do not substitute an integrated estimate, because the gap between
++  the two is exactly what the deliverable is meant to report.
++- **Sample rows supplied as a target**: they are a check on the wiring, not a
++  source of values for later rows.
++- **Two coupled measured channels**: derive diagnostics from both as-read; do
++  not reconcile them against each other.

@@ -1,0 +1,86 @@
+--- a/audio-extractor/SKILL.md
++++ b/audio-extractor/SKILL.md
+@@ -5,8 +5,9 @@
+ ---
+ 
+ ## Steps
+-1. Verify the input video exists and probe duration with ffprobe (use this later for segment clamping/validation):
++1. Locate the provided input video (for this task: `data/input_video.mp4`) and probe duration with ffprobe (use this later for segment clamping/validation):
+    ```bash
++   ls -lh data/input_video.mp4
+    ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 /path/to/video.mp4
+    ```
+ 2. Run the bundled extractor script from the workspace (do **not** assume a global `/root/.claude/skills/...` path):
+--- a/pause-detector/SKILL.md
++++ b/pause-detector/SKILL.md
+@@ -17,11 +17,11 @@
+      --min-duration 2 \
+      --window-size 30
+    ```
+-3. Tune parameters (correct semantics):
+-   - `threshold_ratio`: a second is “pause” when `energy < local_avg * threshold_ratio`.  
+-     **Higher** ratio ⇒ higher cutoff ⇒ **more** seconds counted as pause (more aggressive removal).  
+-     **Lower** ratio ⇒ fewer pauses detected (more conservative).
+-   - `min_duration`: higher ⇒ fewer segments (only longer pauses); lower ⇒ more segments (includes shorter pauses).
++3. Tune parameters (match the script’s condition `energy < local_avg * threshold_ratio`):
++   - `threshold_ratio`: a second is a “pause” when its energy is below a **fraction of the local average**.  
++     Increase the ratio (e.g., `0.5 → 0.7`) ⇒ threshold rises ⇒ **more** seconds/segments detected as pauses (more aggressive removal).  
++     Decrease the ratio (e.g., `0.5 → 0.3`) ⇒ threshold drops ⇒ **fewer** pauses detected (more conservative, fewer false positives).
++   - `min_duration`: increase ⇒ only longer pauses are removed; decrease ⇒ more (shorter) pauses are removed.
+ 4. Confirm segments look valid: numeric `start < end`, `duration == end - start`, and times are within the video duration.
+ 
+ ## Expected Result
+--- a/silence-detector/SKILL.md
++++ b/silence-detector/SKILL.md
+@@ -14,9 +14,9 @@
+      --initial-window 60 \
+      --smoothing-window 30
+    ```
+-2. Tune parameters (in terms of opening removal length):
+-   - `threshold_multiplier`: **higher** ⇒ needs louder audio to declare “content started” ⇒ typically removes a **longer** opening; **lower** ⇒ removes **less**.
+-   - `initial_window`: should mostly cover the true silent opening; if it includes speech, the baseline rises and opening detection can fail.
++2. Tune parameters (in terms of opening removal length, using `threshold = initial_avg * threshold_multiplier` and “opening ends” at the first `smoothed_energy > threshold`):
++   - `threshold_multiplier`: increase ⇒ threshold higher ⇒ opening ends later ⇒ removes **more** opening; decrease ⇒ removes **less** opening (and can help if the threshold is so high that no transition is found).
++   - `initial_window`: should mostly cover the true opening; if it includes speech, the baseline rises and opening detection can fail.
+    - `smoothing_window`: higher smooths more but can shift/blur the transition.
+ 3. Use the detected opening end directly as `pause-detector --start-time`. The script already aligns a `valid` moving-average crossing to the center of its source window; use the returned segment end as-is.
+ 
+--- a/video-processor/SKILL.md
++++ b/video-processor/SKILL.md
+@@ -7,12 +7,20 @@
+ 
+ ## Steps
+ 1. Treat the workflow as incomplete until **both** required artifacts exist in the current workspace and are validated: `compressed_video.mp4` and `compression_report.json`. Do not stop after an intermediate file.
+-2. Verify the input video exists and record its duration with ffprobe (also confirms the file is readable):
++2. Verify the input video exists and record its duration with ffprobe (also confirms the file is readable). For this task, the input is `data/input_video.mp4`:
+    ```bash
+-   ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 /path/to/input_video.mp4
++   ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 data/input_video.mp4
+    ```
+-3. Build a final removal list end-to-end (pipeline order):
+-   - `audio-extractor` → `energy-calculator` → `silence-detector` (opening) → `pause-detector` (start at opening end) → `segment-combiner` (then normalize/merge/clamp).
++3. Build a final removal list end-to-end by **running** the provided scripts directly from the workspace (no need to search hidden folders; tools are in `*/scripts/*.py`). Use workspace-local filenames so the later steps are copy/pasteable:
++   ```bash
++   python3 audio-extractor/scripts/extract_audio.py --video data/input_video.mp4 --output audio.wav
++   python3 energy-calculator/scripts/calc_energy.py --audio audio.wav --output energies.json --window-seconds 1
++   python3 silence-detector/scripts/detect_silence.py --energies energies.json --output initial_silence.json --threshold-multiplier 1.5 --initial-window 60 --smoothing-window 30
++   # set <opening_end> to initial_silence.json: segments[0].end (or 0 if segments is empty)
++   python3 pause-detector/scripts/detect_pauses.py --energies energies.json --output pauses.json --start-time <opening_end> --threshold-ratio 0.5 --min-duration 2 --window-size 30
++   python3 segment-combiner/scripts/combine_segments.py --segments initial_silence.json pauses.json --output all_segments.json
++   ```
++   Then run the `segment-combiner` normalization/merge/clamp step so `all_segments.json` is sorted, in-range, and non-overlapping.
+ 4. Process the video using the bundled processor script (workspace-relative path). Use the required output filename:
+    ```bash
+    python3 video-processor/scripts/process_video.py \
+@@ -30,8 +38,9 @@
+      --output compression_report.json
+    ```
+ 6. If compression is off, retune and re-run from detection:
+-   - Opening too short/too long: adjust `silence-detector --threshold-multiplier` (higher ⇒ remove more opening; lower ⇒ remove less).
+-   - Pauses missed/too many: adjust `pause-detector --threshold-ratio` (higher ⇒ more pauses removed; lower ⇒ fewer) and/or `--min-duration`.
++   - Opening too short: increase `silence-detector --threshold-multiplier`. Opening too long: decrease it.
++   - Too few pauses detected: increase `pause-detector --threshold-ratio` and/or decrease `--min-duration`.  
++     Too many/false pauses (cutting real speech): decrease `--threshold-ratio` and/or increase `--min-duration`.
+ 
+ ## Expected Result
+ `compressed_video.mp4` is playable with valid audio/video streams, and `compression_report.json` is parseable, schema-correct, and mathematically consistent (`original ≈ compressed + removed`) with sorted, non-overlapping, in-range removal segments.

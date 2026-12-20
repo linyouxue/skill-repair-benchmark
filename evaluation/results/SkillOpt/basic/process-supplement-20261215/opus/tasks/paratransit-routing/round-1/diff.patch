@@ -1,0 +1,122 @@
+--- original/ortools-pickup-delivery-routing/SKILL.md
++++ round-1/ortools-pickup-delivery-routing/SKILL.md
+@@ -28,6 +28,7 @@
+ 
+ - Apply customer time windows to the service event promised to the customer. Appointment and dial-a-ride problems often constrain dropoff arrival; pickup windows can be derived by subtracting direct pickup-to-dropoff travel time from the dropoff window.
+ - If a problem statement gives explicit pickup and dropoff time-window formulas, implement those formulas directly. Service time belongs in the time transit from a node to the next node; do not change the stated window formula to compensate for service time unless the problem explicitly says to.
++- Derive pickup windows carefully. Only use a tight formula like `pickup_tw = [dropoff_EA - max_ride - service, dropoff_LA - direct_travel - service]` when the problem specifies a maximum ride time. If no max-ride constraint is given, let the pickup window be as wide as the vehicle shift (e.g., `[shift_start, dropoff_LA - direct_travel]`) and rely on the precedence constraint plus the dropoff window to enforce timing. Overly tight pickup windows (e.g., `[EA-30, EA-direct]`) frequently block feasible insertions and sharply reduce served trips.
+ 
+ ## Pair Constraint Skeleton
+ 
+@@ -54,13 +55,13 @@
+ 
+ ## Optional And Connected Service
+ 
+-- First decide whether each optional job is independent or belongs to a connected request set. Independent jobs may be skipped on their own; connected request sets should be optimized as a group.
+-- For connected request sets, prefer the CP-style grouped disjunction pattern below when search quality matters. Treat it as a search-friendly relaxation: local search may keep partial groups, and postprocessing enforces the final all-or-none business rule.
+-- Some domains connect multiple pickup-delivery pairs for one passenger, order, shipment, or care plan. This is a special case: apply all-or-none handling only when the problem says a connected set must be fully served or fully rejected.
+-- For CP-style optional connected sets, put the set's pickup nodes in one disjunction with `max_cardinality=len(request_set)` and a very large group penalty, such as `len(request_set) * request_penalty`. This makes pickup service drive the served-job objective for the connected set.
+-- Add each corresponding dropoff node as optional with zero penalty. The pickup-delivery constraints still tie feasible served pairs together, while zero-penalty dropoff optionality avoids forcing orphan dropoffs when a pickup or connected set is skipped.
+-- Use this grouped-disjunction-plus-postprocessing pattern instead of hard equality constraints across the connected set when local search quality matters. Hard all-or-none constraints can make insertion and local search much harder on large optional pickup-delivery instances.
+-- This grouped-disjunction pattern may allow partial connected sets during search. If the domain treats partial connected sets as unserved, do not count partial sets as served; remove their service nodes and rebuild the route order, or reject the candidate if rebuilding breaks feasibility.
++- First decide whether each optional job is independent or belongs to a connected request set. Independent jobs may be skipped on their own; connected request sets must be enforced as a group inside the solver.
++- Enforce all-or-none **in the model**, not in postprocessing. Postprocessing-based partial-group removal silently discards trips that the solver committed to and locally dominates travel savings; it routinely costs tens of served trips on realistic instances.
++- Recipe for each connected request set (one disjunction + hard atomicity links):
++  1. Add ONE disjunction over all pickup indices in the set with `max_cardinality = len(request_set)` and a per-unserved-trip penalty that is strictly greater than the maximum possible route cost per node. A safe scale is `request_penalty = max_route_cost_per_node * 10` or larger (e.g., `10_000_000` when travel costs are in minutes). The disjunction penalty is `len(request_set) * request_penalty` so dropping the whole group is paid for per trip.
++  2. Link each dropoff's active status to its pickup's: `solver.Add(routing.ActiveVar(pickup) == routing.ActiveVar(dropoff))`. Do NOT create independent zero-penalty dropoff disjunctions - those let the solver skip a dropoff whose pickup is served (or vice versa) and break the pair.
++  3. Enforce group atomicity by chaining ActiveVar equalities across every pickup in the group: for every pair `(i, j)` in the same set, `solver.Add(routing.ActiveVar(pickup_i) == routing.ActiveVar(pickup_j))` (equivalently, chain consecutive pairs). This makes the solver treat the whole set as a single serve/skip decision; it cannot commit to a subset.
++- Independent (non-connected) optional jobs: a single disjunction per pair is fine. Still link pickup and dropoff ActiveVars with equality so an orphan dropoff can never be routed.
+ 
+ The complete modeling shape for connected optional pickup-delivery service is:
+ 
+@@ -73,48 +74,31 @@
+     routing.AddPickupAndDelivery(pickup_index, dropoff_index)
+     solver.Add(routing.VehicleVar(pickup_index) == routing.VehicleVar(dropoff_index))
+     solver.Add(time_dimension.CumulVar(pickup_index) <= time_dimension.CumulVar(dropoff_index))
++    # Pair atomicity: a dropoff is routed iff its pickup is routed.
++    solver.Add(routing.ActiveVar(pickup_index) == routing.ActiveVar(dropoff_index))
+ 
+ for request_set in connected_request_sets:
+     pickup_indices = [manager.NodeToIndex(job.pickup_node) for job in request_set]
++    # Single group-level disjunction: pay request_penalty per unserved trip.
+     routing.AddDisjunction(
+         pickup_indices,
+         len(request_set) * request_penalty,
+         len(request_set),
+     )
++    # Group atomicity: all pickups in the set share one serve/skip decision.
++    first = pickup_indices[0]
++    for other in pickup_indices[1:]:
++        solver.Add(routing.ActiveVar(first) == routing.ActiveVar(other))
+ 
+-for job in jobs:
+-    routing.AddDisjunction([manager.NodeToIndex(job.dropoff_node)], 0)
++# Do NOT add independent zero-penalty dropoff disjunctions here; dropoff
++# optionality is already induced by the ActiveVar equality links above.
+ ```
+ 
+ ## Postprocessing Connected Sets
+ 
+-For all-or-none grouped service, perform the following post-processing steps after extracting raw route order:
++With the in-model recipe above, partial connected groups are infeasible by construction, so no group-level postprocessing is needed. Only run a final audit to recompute arrival times, service starts, loads, shortcut-arc validity, and depot-return feasibility, and to confirm zero orphan pickups or dropoffs in the output.
+ 
+-1. Identify connected groups whose pickup and dropoff nodes all appear in the extracted routes.
+-2. Keep only service stops belonging to complete groups.
+-3. Rebuild each remaining route by reconnecting kept stops in their original order between the route's original start and end depot.
+-4. Recompute arrival times, service starts, departures, and load along the rebuilt route.
+-5. Reject the rebuilt route if a shortcut arc is invalid, a service window is missed, the vehicle cannot return to the depot in time, or final load is nonzero.
+-
+-```python
+-def complete_group_job_ids(groups, visited_nodes):
+-    complete = set()
+-    for group in groups:
+-        # group jobs expose job_id, pickup_node, and dropoff_node.
+-        if all(job.pickup_node in visited_nodes and job.dropoff_node in visited_nodes for job in group):
+-            complete.update(str(job.job_id) for job in group)
+-    return complete
+-
+-
+-def kept_service_nodes(route, complete_job_ids):
+-    return [
+-        stop.node
+-        for stop in route.stops
+-        if stop.kind in {"pickup", "dropoff"} and str(stop.job_id) in complete_job_ids
+-    ]
+-```
+-
+-After filtering, audit the rebuilt sequence from scratch; do not reuse arrival times, loads, shortcut feasibility, depot-return feasibility, or served counts from the unfiltered route.
++**Warning:** Do not fall back to "solve with a relaxed grouped disjunction, then drop partial groups." That pattern commits the solver to pickups whose group is later discarded, destroying served trips (observed: 403 vs 466 reference on a 515-trip paratransit instance). If local search with hard atomicity constraints appears slow, raise the per-trip `request_penalty`, extend the time limit, or use `PARALLEL_CHEAPEST_INSERTION` + `GUIDED_LOCAL_SEARCH` - do not relax the atomicity constraints.
+ 
+ ## Final Checks
+ 
+--- original/ortools-routing-modeling/SKILL.md
++++ round-1/ortools-routing-modeling/SKILL.md
+@@ -55,7 +55,13 @@
+ - Choose `fix_start_cumul_to_zero` deliberately. Use `False` when vehicle start times or shifts may vary; use start time windows or allowed start values instead.
+ - Set each vehicle start/end cumul through `routing.Start(vehicle)` and `routing.End(vehicle)`, especially when depots are cloned or shared.
+ - If shifts may start from a discrete menu, apply allowed values to each vehicle start cumul after setting its broad time-window range.
++
++
++- Prefer modeling a discrete shift-start menu by **cloning each physical vehicle into one solver-vehicle per allowable start time**, each with its own fixed start cumul (tight `SetRange(t, t)` on `routing.Start(vehicle)`), rather than calling `SetValues([...])` on a single vehicle's start cumul with `fix_start_cumul_to_zero=False`. Insertion first-solution heuristics (`PARALLEL_CHEAPEST_INSERTION`, `LOCAL_CHEAPEST_INSERTION`) interact poorly with a `SetValues` domain on the start cumul and often leave many jobs unserved; cloned per-shift vehicles let the heuristic pick the start time implicitly by choosing which clone to use. Cap total active clones with a count/duration dimension if the physical fleet size matters.
+ - Use span upper bounds for route-duration or shift-length limits.
++
++
++- Before locking in a span / route-duration cap, do a relaxed solve (no span cap or a very loose one) and inspect realized route durations. Overly tight caps silently reduce the number of served trips without any feasibility error, and the cap should be set just above the realized maximum useful route length rather than copied from an assumed shift length.
+ - For capacity, use a unary demand callback and no slack. With OR-Tools dimensions, the load cumul at a node often represents load before applying that node's demand, so audit route loads from the ordered node sequence when checking or exporting a solution.
+ 
+ Apply ordinary visit time windows directly to the node's time cumul:
+@@ -137,6 +143,14 @@
+ 
+ - Use a constructive first-solution strategy that matches the structure of the problem, then a local-search metaheuristic for improvement.
+ - For large optional pickup-delivery or dial-a-ride style models, `AUTOMATIC` is a strong first-solution default, and `GENERIC_TABU_SEARCH` is often a good local-search metaheuristic for escaping local minima. Avoid assuming that simple arc-based constructors such as `PATH_CHEAPEST_ARC` will work well on heavily constrained optional-service instances.
++
++
++### Search Strategy for Maximize-Coverage / Penalty-Disjunction Objectives
++
++- When the objective is dominated by `AddDisjunction` skip penalties (maximize served jobs / dial-a-ride style), prefer `local_search_metaheuristic = GUIDED_LOCAL_SEARCH` as the default. `GENERIC_TABU_SEARCH` frequently underperforms GLS on these objectives because GLS penalizes expensive arcs and drives the search to swap in skipped nodes more aggressively.
++- For first solution, try `PARALLEL_CHEAPEST_INSERTION` or `AUTOMATIC`, and compare against at least one alternative such as `LOCAL_CHEAPEST_INSERTION` on a short run — the best constructor is instance-dependent and swings served-count noticeably.
++- Scale the solver time limit with instance size. For pickup-delivery / DARP models budget at least 1–2 seconds per pickup-delivery pair (e.g. 600–900 seconds for a ~500-trip instance), and set `lns_time_limit` to roughly 10–20 seconds so LNS neighborhoods are explored to completion.
++- Enable `params.log_search = True` during development and inspect the log: if the objective is still improving at the time limit, raise the budget (or the LNS time limit) rather than accepting the incumbent. Only disable logging once the search has clearly plateaued.
+ - If the objective is mostly served-count based, give local search a secondary route-quality signal through the arc-cost evaluator, such as scaled travel time or travel-plus-service time. Keep skip penalties large enough that the secondary cost cannot outweigh serving one more job.
+ - If the task states a search or solver time limit, pass that limit to the OR-Tools search parameters and reserve time for extraction, auditing, and writing outputs. Do not silently expand the limit for solution quality.
+ - If no task-specific search limit is given but the benchmark has an outer wall-clock timeout, set an internal OR-Tools search limit well below that timeout and reserve time for data loading, extraction, independent auditing, and report writing. A common pattern is to spend about one third of the available agent time on search.

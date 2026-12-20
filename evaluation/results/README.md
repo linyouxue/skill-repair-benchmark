@@ -1,4 +1,5 @@
 **请每个方法单独建立一个目录**
+
 大致最后结构如下：
 ```text
 results/
@@ -125,3 +126,15 @@ method-skill   → after/
 脚本优先根据 executor_request.json、result.json 和 benchmark_result.json 中的运行条件判断 Before / After。
 转换脚本会额外生成 trajectory_timeline_index.json，用于记录各任务 before/after 轨迹的对应关系，供后续批量分析使用，请勿手工修改。
 请把所有模型运行轨迹转换完成之后把文件夹上传上来
+
+## Claude人工标注结果
+
+[Claude Gold28，2026-10-07](HumanAnnotated-Claude-Gold28-20261007/README.md)：原15题加新增13题；制造排程契约冲突另列，LaTeX的独立verifier修订与原FAIL分别保留。包含28题完整最终bundle、真实执行轨迹、验收证据及29组RI/D标注。
+
+## 十题跨模型结果
+
+[Gemini / DeepSeek 十题合并结果](HumanAnnotated-CrossModel-10Tasks-20261008/README.md)：Gemini与OpenHands不适配；PDDL、Scala、Flink、Video按具体模型组合保留共同机制，四模型共同复现的是Scala。
+
+## SkillOpt 基础实验
+
+[原题修复与过程补档](SkillOpt/basic/README.md)包括 GPT‑5.2 的 31 题和 Opus 4.7 的 29 题。[控制变量实验](../../controlled-skill-repair-experiments/result/skillopt-gpt5.2-controlled22/README.md)单列 22 条条件的成绩、选版与运行证据。

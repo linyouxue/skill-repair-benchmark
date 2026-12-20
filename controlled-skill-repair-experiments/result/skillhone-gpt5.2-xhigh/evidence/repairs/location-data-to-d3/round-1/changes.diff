@@ -1,0 +1,293 @@
+--- a/d3-visualization/SKILL.md
++++ b/d3-visualization/SKILL.md
+@@ -72,8 +72,8 @@
+ 
+ ### Offline + dependency determinism
+ - Do **not** load D3 from a CDN.
+-- Pin D3 to a specific version (default: **d3@7.9.0**).
+-- Prefer vendoring a minified D3 bundle (e.g., `vendor/d3.v7.9.0.min.js`) or bundling with a lockfile.
++- Pin D3 to a specific version that matches the task requirement (default: **D3 v6**, e.g. **d3@6.7.0**).
++- Prefer vendoring a minified D3 bundle (e.g., `vendor/d3.v6.min.js` or `vendor/d3.v6.7.0.min.js`) or bundling with a lockfile.
+ 
+ ### File determinism
+ - Stable SVG output:
+@@ -94,7 +94,7 @@
+   chart.svg         # exported SVG (optional but nice)
+   chart.png         # rasterized (optional)
+ vendor/
+-  d3.v7.9.0.min.js  # pinned D3 library
++  d3.v6.min.js      # pinned D3 v6 library (or d3.v6.x.y.min.js)
+ ```
+ 
+ ---
+@@ -171,6 +171,78 @@
+ }
+ ```
+ 
++#### Composite marks (e.g., bubble + label): keep clicks/hover working
++
++If you draw a **shape** (e.g., `<circle>`) and then a **text label** on top, the text can accidentally block mouse events.
++
++Two safe patterns:
++
++**Pattern A — disable pointer events on overlay text** (simple and common):
++```javascript
++node.append('text')
++  .text(d => d.label)
++  .attr('text-anchor', 'middle')
++  .attr('dy', '0.35em')
++  .style('pointer-events', 'none'); // critical: let the circle receive clicks
++```
++
++**Pattern B — attach handlers to the parent `<g>`** (works even if text receives events):
++```javascript
++const node = svg.selectAll('g.node')
++  .data(data, d => d.id)
++  .join('g')
++  .attr('class', 'node')
++  .style('cursor', 'pointer');
++
++node.on('click', (event, d) => setSelected(d.id));
++```
++
++Tip: prefer `mouseenter`/`mouseleave` on the interactive target to avoid tooltip flicker when moving between child elements.
++
++#### Two-way linking (chart ↔ table) with a single selection state
++
++When a task requires **bidirectional selection** (click bubble → highlight row, click row → highlight bubble), use **one shared selection key** and update both views from one place.
++
++Minimal pattern:
++```javascript
++let selectedId = null;
++
++function setSelected(id) {
++  selectedId = id;
++  bubbles.classed('selected', d => d.id === selectedId);
++  rows.classed('selected', d => d.id === selectedId);
++}
++
++bubbles.on('click', (event, d) => setSelected(d.id));
++rows.on('click', (event, d) => setSelected(d.id));
++```
++
++Event-bus pattern (useful when chart and table live in different files):
++```javascript
++const SELECTION_EVENT = 'd3vis:selected'; // shared event type across files (declare with `var` in non-module scripts to avoid redeclare errors)
++
++function emitSelect(id) {
++  window.dispatchEvent(new CustomEvent(SELECTION_EVENT, { detail: { id } }));
++}
++
++window.addEventListener(SELECTION_EVENT, (e) => {
++  const id = e.detail?.id;
++  bubbles.classed('selected', d => d.id === id);
++  rows.classed('selected', d => d.id === id);
++});
++
++bubbles.on('click', (event, d) => emitSelect(d.id));
++rows.on('click', (event, d) => emitSelect(d.id));
++```
++
++#### Interactivity acceptance checklist (manual)
++
++Before shipping, verify these behaviors in the browser:
++- Clicking **the shape or its label text** selects the item (label overlay must not block clicks).
++- Exactly one item is selected at a time (previous selection clears).
++- Selecting in the chart highlights the corresponding table row **immediately**, and selecting in the table highlights the corresponding chart mark.
++- Interactive marks use `cursor: pointer` and selection styling is visible (e.g., stroke on bubbles, background on rows).
++
+ ### Conditional interactivity
+ 
+ Sometimes only certain elements should be interactive:
+--- a/d3-visualization/scripts/bubble_chart_example.js
++++ b/d3-visualization/scripts/bubble_chart_example.js
+@@ -73,30 +73,56 @@
+         .force('x', d3.forceX(d => sectorPositions[d.sector].x).strength(0.5))
+         .force('y', d3.forceY(d => sectorPositions[d.sector].y).strength(0.5));
+ 
+-    // Create bubbles
+-    const bubbles = svg.selectAll('circle')
+-        .data(data)
++    // Create a <g> wrapper per node so labels don't block clicks.
++    // Keep the label non-interactive (pointer-events: none), and attach
++    // mouse handlers to the *circle* so the selection datum is correct.
++    const nodes = svg.selectAll('g.bubble-node')
++        .data(data, d => d.ticker)
++        .join('g')
++        .attr('class', 'bubble-node')
++        .style('cursor', 'pointer');
++
++    const bubbles = nodes.selectAll('circle')
++        .data(d => [d])
+         .join('circle')
+         .attr('class', 'bubble')
+         .attr('r', d => d.radius)
+         .attr('fill', d => colorScale(d.sector))
+         .attr('opacity', 0.7)
+         .on('mouseover', function(event, d) {
+-            // Only show tooltip if has complete data
+-            if (d.sector !== 'ETF') {
++            // Only show tooltip if this datum has the fields your UI needs.
++            // Prefer checking actual data fields rather than category labels.
++            if (d.hasValue && d.ticker && d.name && d.sector) {
+                 showTooltip(event, d);
+             }
++        })
++        .on('mousemove', function(event) {
++            // Keep tooltip following the pointer.
++            d3.select('#tooltip')
++                .style('left', (event.pageX + 10) + 'px')
++                .style('top', (event.pageY - 10) + 'px');
+         })
+         .on('mouseout', hideTooltip)
+         .on('click', function(event, d) {
+             selectBubble(d.ticker);
+         });
+ 
++    // Add label text inside each bubble.
++    // IMPORTANT: pointer-events disabled so text overlay doesn't block clicks.
++    nodes.selectAll('text')
++        .data(d => [d])
++        .join('text')
++        .attr('class', 'bubble-label')
++        .text(d => d.ticker)
++        .attr('text-anchor', 'middle')
++        .attr('dy', '0.35em')
++        .style('font-size', '10px')
++        .style('fill', '#111')
++        .style('pointer-events', 'none');
++
+     // Update positions on each tick
+     simulation.on('tick', () => {
+-        bubbles
+-            .attr('cx', d => d.x)
+-            .attr('cy', d => d.y);
++        nodes.attr('transform', d => `translate(${d.x},${d.y})`);
+     });
+ }
+ 
+@@ -117,13 +143,30 @@
+     d3.select('#tooltip').classed('visible', false);
+ }
+ 
++// Use `var` so this file can coexist with other example scripts on the same page
++// without triggering "Identifier has already been declared" errors.
++var D3VIS_SELECTION_EVENT = 'd3vis:selected';
++
++function emitSelection(id) {
++    if (typeof window === 'undefined') return;
++    window.dispatchEvent(new CustomEvent(D3VIS_SELECTION_EVENT, {detail: {id}}));
++}
++
+ function selectBubble(ticker) {
+     // Highlight selected bubble
+     d3.selectAll('.bubble')
+         .classed('selected', d => d.ticker === ticker);
+ 
+-    // Trigger table highlight if exists
+-    if (typeof highlightTableRow === 'function') {
+-        highlightTableRow(ticker);
+-    }
++    // Emit selection so a table (if listening) can sync.
++    emitSelection(ticker);
+ }
++
++// If a table emits selections, listen and update bubbles.
++if (typeof window !== 'undefined') {
++    window.addEventListener(D3VIS_SELECTION_EVENT, (e) => {
++        const id = e?.detail?.id;
++        if (id) {
++            d3.selectAll('.bubble').classed('selected', d => d.ticker === id);
++        }
++    });
++}
+--- a/d3-visualization/scripts/interactive_table_example.js
++++ b/d3-visualization/scripts/interactive_table_example.js
+@@ -7,6 +7,17 @@
+  * - Formatted numbers
+  * - Click to sort columns
+  */
++
++// Simple event-bus for bidirectional linking (chart ↔ table).
++// Either view can emit a selection; both views listen and update.
++// Use `var` so this file can coexist with other example scripts on the same page
++// without triggering "Identifier has already been declared" errors.
++var D3VIS_SELECTION_EVENT = 'd3vis:selected';
++
++function emitSelection(id) {
++    if (typeof window === 'undefined') return;
++    window.dispatchEvent(new CustomEvent(D3VIS_SELECTION_EVENT, {detail: {id}}));
++}
+ 
+ function createInteractiveTable(data) {
+     const container = d3.select('#table-container');
+@@ -43,8 +54,10 @@
+         const rows = tbody.selectAll('tr')
+             .data(data, d => d.ticker)  // Key function for stable updates
+             .join('tr')
++            .style('cursor', 'pointer')
+             .on('click', function(event, d) {
+-                selectRow(d.ticker);
++                // Emit selection so the chart (if listening) can sync.
++                emitSelection(d.ticker);
+             });
+ 
+         rows.selectAll('td')
+@@ -57,6 +70,16 @@
+     }
+ 
+     renderTable(data);
++
++    // Listen for selection events from the chart and highlight the matching row.
++    if (typeof window !== 'undefined') {
++        window.addEventListener(D3VIS_SELECTION_EVENT, (e) => {
++            const id = e?.detail?.id;
++            if (id) {
++                highlightTableRow(id);
++            }
++        });
++    }
+ 
+     // Sorting function
+     let sortAscending = true;
+@@ -95,22 +118,10 @@
+     };
+ }
+ 
+-function selectRow(ticker) {
+-    // Highlight row
++function highlightTableRow(ticker) {
++    // Keep a single visual state for selection.
+     d3.selectAll('#data-table tbody tr')
+         .classed('selected', function(d) {
+-            return d && d.ticker === ticker;
+-        });
+-
+-    // Trigger chart highlight if exists
+-    if (typeof highlightBubble === 'function') {
+-        highlightBubble(ticker);
+-    }
+-}
+-
+-function highlightTableRow(ticker) {
+-    d3.selectAll('#data-table tbody tr')
+-        .classed('highlighted', function(d) {
+             return d && d.ticker === ticker;
+         });
+ }
+@@ -167,13 +178,10 @@
+     background: #f9f9f9;
+ }
+ 
+-tr.selected {
++tr.selected,
++tr.highlighted {
+     background: #e3f2fd !important;
+     border-left: 3px solid #2196f3;
+-}
+-
+-tr.highlighted {
+-    background: #fff9c4 !important;
+ }
+ </style>
+ `;

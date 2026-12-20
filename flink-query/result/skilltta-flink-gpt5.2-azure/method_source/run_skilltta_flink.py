@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Run the existing SkillTTA stages against the Flink repair-set evidence."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import importlib.util
+import json
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+BASE_URL = "https://maas.tatucloud.com/deployer/coding_tatu/v1"
+MODEL = "gpt-5.2@AZUREOPENAI-default"
+DELIVERED_MODEL = "gpt-5.2-2025-12-11"
+MAX_COMPLETION_TOKENS = 32768
+REASONING_EFFORT = "xhigh"
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def file_map(root: Path) -> dict[str, str]:
+    return {
+        p.relative_to(root).as_posix(): sha256(p)
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and not p.is_symlink()
+    }
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+class AuditedCaller:
+    def __init__(self, api_key: str, log_root: Path):
+        if not api_key:
+            raise ValueError("WML_API_KEY is empty")
+        self.api_key = api_key
+        self.log_root = log_root
+
+    def call(self, call_id: str, system: str, content: str, stage: str) -> dict[str, Any]:
+        directory = self.log_root / call_id
+        directory.mkdir(parents=True, exist_ok=False)
+        payload = {
+            "model": MODEL,
+            "max_completion_tokens": MAX_COMPLETION_TOKENS,
+            "reasoning_effort": REASONING_EFFORT,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": content},
+            ],
+        }
+        request_path = directory / "request.json"
+        request_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        audit = {
+            "call_id": call_id,
+            "stage": stage,
+            "endpoint": BASE_URL + "/chat/completions",
+            "model": MODEL,
+            "reasoning_effort": REASONING_EFFORT,
+            "max_completion_tokens": MAX_COMPLETION_TOKENS,
+            "request_sha256": sha256(request_path),
+            "credential_in_request": False,
+        }
+        write_json(directory / "request_audit.json", audit)
+
+        for attempt in range(1, 4):
+            attempt_dir = directory / f"attempt-{attempt:03d}"
+            attempt_dir.mkdir()
+            response_path = attempt_dir / "response.json"
+            config = f'header = "Authorization: Bearer {self.api_key}"\n'
+            command = [
+                "curl", "--silent", "--show-error", "--connect-timeout", "30",
+                "--max-time", "3600", "--config", "-", "--output", str(response_path),
+                "--write-out", "%{http_code}", "-H", "content-type: application/json",
+                "--data-binary", f"@{request_path}", f"{BASE_URL}/chat/completions",
+            ]
+            started = time.time()
+            result = subprocess.run(command, input=config.encode(), capture_output=True)
+            elapsed = round(time.time() - started, 3)
+            status = result.stdout.decode("ascii", errors="replace").strip()
+            response: dict[str, Any] = {}
+            if response_path.exists():
+                try:
+                    response = json.loads(response_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    pass
+            receipt = {
+                **audit,
+                "attempt": attempt,
+                "curl_exit_code": result.returncode,
+                "http_status": status,
+                "elapsed_sec": elapsed,
+                "response_sha256": sha256(response_path) if response_path.exists() else None,
+                "response_model": response.get("model"),
+                "response_id": response.get("id"),
+                "finish_reason": ((response.get("choices") or [{}])[0].get("finish_reason")),
+                "usage": response.get("usage"),
+                "stderr": result.stderr.decode("utf-8", errors="replace")[:2000],
+                "error_body": bool(response.get("error")),
+            }
+            write_json(attempt_dir / "receipt.json", receipt)
+            if result.returncode == 0 and status == "200" and not response.get("error"):
+                content = ((response.get("choices") or [{}])[0].get("message") or {}).get("content")
+                if not isinstance(content, str) or not content.strip():
+                    raise RuntimeError(f"Provider returned no text for {call_id}")
+                if response.get("model") != DELIVERED_MODEL:
+                    raise RuntimeError(f"Unexpected delivered model {response.get('model')!r}")
+                with request_path.open("rb") as source, gzip.open(
+                    str(request_path) + ".gz", "wb", compresslevel=6
+                ) as target:
+                    shutil.copyfileobj(source, target)
+                request_path.unlink()
+                return response
+            if attempt < 3:
+                time.sleep(5 * attempt)
+        raise RuntimeError(f"Provider call failed after three preserved attempts: {call_id}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--method-source", type=Path, required=True)
+    parser.add_argument("--env", type=Path, required=True)
+    parser.add_argument("--retrieval-data", type=Path, required=True)
+    parser.add_argument("--task-prompt", type=Path, required=True)
+    parser.add_argument("--failure-output", type=Path, required=True)
+    parser.add_argument("--allowed-feedback", type=Path, required=True)
+    parser.add_argument("--execution-metadata", type=Path, required=True)
+    parser.add_argument("--original-skills", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+
+    spec = importlib.util.spec_from_file_location("skilltta_original", args.method_source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Cannot load the preserved SkillTTA adapter")
+    core = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(core)
+
+    inputs = {
+        "task_prompt": args.task_prompt.resolve(),
+        "failure_output": args.failure_output.resolve(),
+        "allowed_feedback": args.allowed_feedback.resolve(),
+        "execution_metadata": args.execution_metadata.resolve(),
+        "original_skills": args.original_skills.resolve(),
+        "retrieval_data": args.retrieval_data.resolve(),
+        "method_source": args.method_source.resolve(),
+    }
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    evidence = output / "method_evidence"
+    skills = output / "working_skills"
+    shutil.copytree(inputs["original_skills"], skills)
+    prompt = inputs["task_prompt"].read_text(encoding="utf-8")
+    training = {
+        "actual_baseline_output": inputs["failure_output"].read_text(encoding="utf-8"),
+        "allowed_per_job_feedback": json.loads(inputs["allowed_feedback"].read_text(encoding="utf-8")),
+        "execution_metadata": json.loads(inputs["execution_metadata"].read_text(encoding="utf-8")),
+    }
+    retrieval_ids = core.RETRIEVALS["flink-query"]
+    retrieval = core.load_bigcodebench(inputs["retrieval_data"], retrieval_ids)
+    credential = core.read_env(args.env.resolve()).get("WML_API_KEY", "")
+    caller = AuditedCaller(credential, evidence / "model_calls")
+
+    write_json(
+        output / "input_provenance.json",
+        {
+            "training_inputs": {
+                "task_prompt_sha256": sha256(inputs["task_prompt"]),
+                "failure_output_sha256": sha256(inputs["failure_output"]),
+                "allowed_feedback_sha256": sha256(inputs["allowed_feedback"]),
+                "execution_metadata_sha256": sha256(inputs["execution_metadata"]),
+                "original_skill_files_sha256": file_map(inputs["original_skills"]),
+                "retrieval_corpus_sha256": sha256(inputs["retrieval_data"]),
+            },
+            "holdout_data_accessed": False,
+            "gold_or_verifier_accessed_by_adapter": False,
+            "method_source_sha256": sha256(inputs["method_source"]),
+            "model": MODEL,
+            "reasoning_effort": REASONING_EFFORT,
+            "endpoint": BASE_URL,
+        },
+    )
+
+    synthesis = core.model_json(
+        caller,
+        "synthesis-r0",
+        "skilltta_retrieval_synthesis",
+        "You are the retrieval-and-temporary-synthesis stage of SkillTTA. Return strict JSON only.",
+        {
+            "task_prompt": prompt,
+            "retrieved_passing_examples": retrieval,
+            "instruction": (
+                "Synthesize a reusable temporary task-guidance Skill that transfers useful problem-solving "
+                "patterns from these examples to the Flink task. Do not use or infer hidden Gold or verifier "
+                "details. Return keys skill_markdown and rationale. skill_markdown must be complete Markdown "
+                "with YAML frontmatter name: skilltta-task-guidance."
+            ),
+        },
+    )
+    guidance = synthesis.get("skill_markdown")
+    if not isinstance(guidance, str) or not guidance.strip():
+        raise ValueError("Synthesis returned no skill_markdown")
+    guidance_dir = skills / "skilltta-task-guidance"
+    guidance_dir.mkdir()
+    (guidance_dir / "SKILL.md").write_text(guidance.rstrip() + "\n", encoding="utf-8")
+    write_json(evidence / "synthesis.json", synthesis)
+
+    diagnosis = core.model_json(
+        caller,
+        "diagnosis-r0",
+        "evidence_grounded_diagnosis",
+        "You are the evidence-grounded diagnosis stage of SkillTTA. Return strict JSON only.",
+        {
+            "task_prompt": prompt,
+            "current_skill_files": core.text_files(skills),
+            "training_failure_evidence": training,
+            "instruction": (
+                "Diagnose concrete defects in the supplied reusable Skill bundle using only the supplied "
+                "repair-set baseline output, authorized per-job feedback, and execution metadata. Do not solve "
+                "the end task or claim access to holdout splits, hidden Gold, or verifier implementation. "
+                "Return keys diagnoses, affected_files, repair_plan, preservation_constraints, confidence."
+            ),
+        },
+    )
+    write_json(evidence / "diagnosis.json", diagnosis)
+
+    rounds = []
+    for number in (1, 2):
+        repair = core.model_json(
+            caller,
+            f"repair-r{number}",
+            "iterative_repair",
+            "You are the iterative repair stage of SkillTTA. Return strict JSON only.",
+            {
+                "repair_round": number,
+                "task_prompt": prompt,
+                "diagnosis": diagnosis,
+                "training_failure_evidence": training,
+                "current_skill_files": core.text_files(skills),
+                "instruction": (
+                    "Repair or self-review the reusable Skill bundle from the diagnosis and repair-set evidence. "
+                    "Preserve unrelated correct guidance and attachments. Do not solve the end task or hard-code "
+                    "answers. Return keys updates, rationale, residual_risks. updates maps only existing relative "
+                    "file paths to complete replacement text; use an empty object if no change is warranted."
+                ),
+            },
+        )
+        repair["applied_updates"] = core.apply_updates(skills, repair.get("updates", {}))
+        rounds.append(repair)
+        write_json(evidence / f"repair_round_{number}.json", repair)
+
+    target = output / "repaired_skill"
+    shutil.copytree(skills, target)
+    write_json(output / "candidate_sha256.json", file_map(target))
+    write_json(
+        output / "adapter_audit.json",
+        {
+            "method": "SkillTTA retrieval + temporary synthesis + training-evidence diagnosis + two iterative repair rounds",
+            "task_id": "flink-query",
+            "model": MODEL,
+            "delivered_model": DELIVERED_MODEL,
+            "reasoning_effort": REASONING_EFFORT,
+            "base_url": BASE_URL,
+            "retrieved_examples": retrieval_ids,
+            "model_calls": 4,
+            "changed_files_by_round": [r["applied_updates"] for r in rounds],
+            "holdout_splits_read": [],
+            "gold_read": False,
+            "verifier_read": False,
+            "credential_logged": False,
+        },
+    )
+    print(json.dumps({"output": str(output), "skill_files": len(file_map(target)), "model_calls": 4}))
+
+
+if __name__ == "__main__":
+    main()

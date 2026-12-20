@@ -1,0 +1,1190 @@
+--- before/csv-processing/SKILL.md
++++ after/csv-processing/SKILL.md
+@@ -110,3 +110,7 @@
+   later collapses distinct states — condition absent, value zero, never
+   computed — into one, so the output cannot answer why a row is empty. Compute
+   at the row, and encode the contract's meaning for absence.
++- **A probe that rebinds its own frame**: an inspection that assigns over the
++  `df` it is reading has measured its own output — the same closed loop as
++  validating the model against its own attributes. Bind a copy (`probe =
++  df.copy()`) and assert the row count before and after.
+--- before/pid-controller/SKILL.md
++++ after/pid-controller/SKILL.md
+@@ -77,12 +77,22 @@
+ one, because the plant state and its accumulated error carry across it.
+ 
+ Decision rule: if a residual error survives a change in `Kp`/`Ki`, the loop's
+-mechanism is at fault, not its constants. Three structural readings, three
++mechanism is at fault, not its constants. Four structural readings, four
+ different fixes — a non-zero `reset()` count means the history was wiped; an
+-integral that does not move means it was gated by the wrong band; and a
+-command held at its limit for more than ~1 s while the quantity it reacts to is
+-not in an emergency means the residual is *pegged* — the error sign or the
+-error channel is wrong, and no band or gain change reaches it.
++integral that does not move means it was gated by the wrong band; a command held
++at its limit for more than ~1 s while the quantity it reacts to is not in an
++emergency means the residual is *pegged*, so the error sign or channel is wrong;
++and a standing error larger than the reach of the loop's own output band means
++the loop is *authority-limited*, so no gain inside that band can null it.
++
++The last of these is a check to run **before the first candidate**, not a
++diagnosis to reach after a sweep: compare the standing error against the outer
++loop's output band in one subtraction. A sweep inside a band that cannot reach
++the target explores a space the answer is not in, and its flat result will be
++read as "needs more samples". A standing error larger than the band is a
++topology finding — acceleration-level rather than speed-level output, or a
++direct feedforward path — and never a gain finding; widening the band until the
++offset fits makes the check green with the design unchanged.
+ 
+ Read references/anti-windup-scope.md when the output of one controller feeds
+ the setpoint of another, when a residual error is insensitive to gain, when the
+@@ -112,12 +122,15 @@
+ - **Clearing state where you meant to limit it**: a per-step `reset()` and a
+   saturated gate produce the same zero-integral symptom but need opposite
+   remedies. Both are structural; neither is fixed by a gain sweep.
+-- **Smoothing a wrong error instead of diagnosing it**: a bumpless-transfer
+-  term, a widened saturation band, or a raised emergency threshold all make a
+-  pegged loop behave smoothly. If the error was wrong-signed or read from the
+-  wrong channel, the smooth version is wrong with better manners — route it to
+-  the channel classification first.
++- **Smoothing a wrong error, or a band too narrow to hold it**: a
++  bumpless-transfer term, a widened clamp band, or a raised emergency threshold
++  all make a mis-sized loop behave smoothly. If the error was wrong-signed,
++  read from the wrong channel, or larger than the band that must null it, the
++  smooth version is wrong with better manners — route it to the channel
++  classification or to the cascade topology, not to the gains, and never widen
++  the band to admit the observed behaviour.
+ - **Treating a structural defect as a tuning problem**: repeated gain searches
+   that all plateau near the same residual error indicate the loop's mechanism,
+-  not its constants. Inspect the integrator history — movement *and* reset
+-  count — and the command's time at its limit, before the next sweep.
++  not its constants. Compare the standing error against the output band first,
++  then inspect the integrator history — movement *and* reset count — and the
++  command's time at its limit, before the next sweep.
+--- before/pid-controller/references/anti-windup-scope.md
++++ after/pid-controller/references/anti-windup-scope.md
+@@ -54,16 +54,27 @@
+ accumulate the integral and then have the caller decide whether it "should
+ have". Accumulation happens inside the conditional, not before it.
+ 
+-## Runtime branch — gated, wiped, pegged, or tunable?
+-
+-Four mechanisms produce a residual that does not fall. They need different
+-remedies, so the diagnosis is a four-way branch, ordered so the cheapest
+-structural check comes first.
++## Runtime branch — gated, wiped, pegged, authority-limited, or tunable?
++
++Five mechanisms produce a residual that does not fall. They need different
++remedies, so the diagnosis is a five-way branch, ordered so the cheapest
++structural check comes first. The fourth is the newest and the subtlest: the
++command is not at the actuator limit (so the peg test does not fire) and the
++integrator is moving (so the frozen test does not fire), yet the residual cannot
++fall because the loop's *own* output band is narrower than the error it must
++null.
+ 
+ ```python
+ PEG_MIN_S, PEG_RATIO = 1.0, 1.5
+-
+-def diagnose_residual(loop, history, gain_variants, state=None):
++AUTHORITY_TOL = 0.0
++
++def authority_reach(band, direction=+1):
++    """Largest correction this loop's own clamp permits, in its units."""
++    low, high = band
++    return (high - 0.0) if direction > 0 else (0.0 - low)
++
++def diagnose_residual(loop, history, gain_variants, state=None,
++                      standing_error=None, direction=+1):
+     """Decide whether a standing error is structural or a tuning problem."""
+     residuals = [abs(h['error']) for h in history[-N:]]
+     trend = residuals[-1] - residuals[0]
+@@ -88,6 +99,17 @@
+                 f"distance/ref_gap={state['distance']/state['ref_gap']:.2f} and "
+                 f"ttc={state['ttc']} — the error sign or channel is wrong")
+ 
++    # Branch C: the loop's own output band cannot span the error it must null.
++    # One subtraction, no hold-time, because the command sits at its band
++    # rather than at the actuator limit and may enter and leave it freely.
++    if standing_error is not None:
++        reach = authority_reach(loop.band, direction)
++        if abs(standing_error) - reach > AUTHORITY_TOL:
++            return 'authority-limited', (
++                f"standing error {abs(standing_error):.2f} exceeds this loop's "
++                f"band reach {reach:.2f} (band {loop.band}) — no gain inside "
++                f"the band can null it; the cascade topology is wrong")
++
+     if frozen:
+         return 'frozen-integrator', (
+             f"integral moved {int_movement:.3e} while error held at "
+@@ -97,6 +119,11 @@
+         return 'tuning', 'residual responds to gain changes'
+     return 'inconclusive', 'widen the sweep before concluding'
+ ```
++
++Branch C sits after the peg test because a genuinely pegged loop is the cheaper
++finding to act on, and before the frozen test because a bounded-authority loop
++can integrate perfectly well — the integral moves, the command moves, and the
++error simply never reaches zero.
+ 
+ ## Corrective action per verdict
+ 
+@@ -109,6 +136,16 @@
+   from the wrong channel. Return to the channel classification. A
+   "bumpless-transfer" term added here smooths the discontinuity and hides the
+   wrong sign; it does not correct it.
++- **`authority-limited`** → change the cascade, not the clamp. Either route the
++  gap loop's output through an acceleration-level stage (its reach is the
++  actuator's, not a speed band's), or feed the lead rate directly while the gap
++  is short, or add a lead-rate feedforward term. **Widening the band to admit
++  the offset is the vacuous fix**: the assertion goes green, the actuator demand
++  grows, and the design is unchanged — the same failure as widening an
++  emergency threshold to admit observed braking
++  (`vehicle-dynamics/references/acceleration-limits.md`). Cross-link
++  `simulation-metrics/references/mechanism-assertions.md`'s `assert_authority`,
++  which is the pre-sweep form of this same test.
+ - **`frozen-integrator`** → unbind the integrator from the actuator band: give
+   the outer loop its own band, or gate it on the downstream loop's saturation
+   state. Then re-run.
+@@ -116,14 +153,16 @@
+   criterion.
+ - **`inconclusive`** → widen the sweep once before concluding.
+ 
+-In all three structural cases, do not run another gain sweep first: a loop with
++In all four structural cases, do not run another gain sweep first: a loop with
+ no working integral behaves proportionally, so every sweep plateaus at the same
+-offset.
++offset, and a loop whose band cannot reach the target plateaus regardless of its
++integral.
+ 
+ ## Verification
+ 
+ ```python
+-diag, why = diagnose_residual(loop, history, gain_variants, state)
++diag, why = diagnose_residual(loop, history, gain_variants, state,
++                              standing_error, direction)
+ 
+ if diag == 'reset-in-loop':
+     assert loop.resets == 0, (
+@@ -136,6 +175,12 @@
+     assert ratio <= PEG_RATIO or state['ttc'] is not None, (
+         f"still pegged: command at limit with distance/ref_gap={ratio:.2f} and "
+         f"ttc={state['ttc']} — reclassify the channel, do not sweep gains")
++elif diag == 'authority-limited':
++    reach = authority_reach(loop.band, direction)
++    assert abs(standing_error) <= reach, (
++        f"standing error {abs(standing_error):.2f} still outside band reach "
++        f"{reach:.2f} — change the cascade (acceleration-level output or a "
++        f"direct feedforward path); do not widen band {loop.band}")
+ 
+ assert residuals[-1] < prior_residual - TOL or standalone_ok, (
+     "residual unchanged — re-examine the band assignment and the reset sites, "
+@@ -148,5 +193,10 @@
+ Failing the reset assertion sends you back to the call sites, not to the tuning
+ section. Failing the peg assertion sends you to
+ `vehicle-dynamics/references/recorded-input-vs-simulated-state.md`: the
+-correction is upstream of every gain. A loop whose integrator moves but whose
+-error still does not fall is a genuine tuning case and may then be swept.
++correction is upstream of every gain. Failing the authority assertion means the
++band was left in place and the residual never had a chance — implement the
++topology change and re-run; if the topology change was made and the standing
++error persists, the offset is not what you computed (re-derive it against the
++row-joined source) rather than a reason to widen the band. A loop whose
++integrator moves but whose error still does not fall is a genuine tuning case
++and may then be swept.
+--- before/simulation-metrics/SKILL.md
++++ after/simulation-metrics/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: simulation-metrics
+-description: Use this skill when computing control-system metrics, choosing the range a metric covers, deciding whether a target is attainable, or sequencing a tune-simulate-report pipeline that must end with shipped artifacts.
++description: Use this skill when computing control metrics, choosing a metric's range, judging target attainability, or sequencing a tune-simulate-report pipeline that must ship artifacts.
+ ---
+ 
+ # Control System Performance Metrics
+@@ -15,26 +15,31 @@
+ 1. Write the contract into the source file: the exact formula for every output
+    column, the channel classification, and the run commands in order.
+ 2. Write the pipeline as an ordered list of (phase, script, **task-named output
+-   path**). The paths are the ones the task statement names; a number printed,
+-   an attribute inspected, or a file under a scratch directory is not an
+-   artifact, and the phase closes only when the file exists at its deliverable
+-   path.
++   path**), including the artifact sweep as a phase with a scheduled iteration
++   index. The paths are the ones the task statement names; a number printed, an
++   attribute inspected, or a file under a scratch directory is not an artifact.
+ 3. Run the pipeline end-to-end immediately, with bad gains, so every artifact
+    exists on disk before any number is good. A rough complete run outranks a
+    refined incomplete one.
+-4. Convert the task's targets into one named, numeric pass criterion over the
++4. Sweep the artifacts — existence **and** provenance — at the scheduled index
++   and on every entry into the ship reserve. A downstream file present while the
++   upstream file it consumes is absent is a failed row, not a passed one: a
++   missing artifact is honest, an unattributable one certifies a phase that
++   never ran.
++5. Convert the task's targets into one named, numeric pass criterion over the
+    full evaluated range, and write it down before searching.
+-5. Search against that criterion only, with a fixed budget. When the search
+-   stops improving, stop and ship — a new search, or a new structural rewrite,
+-   is not an improvement.
+-6. Reserve the last portion of the run budget for simulate + report. When the
++6. Search against that criterion only, with a fixed budget. Count candidates:
++   when the last `PLATEAU_N` (≈5) moved the criterion by less than
++   `IMPROVEMENT_FLOOR`, the search has established invariance — run a
++   feasibility test, not another candidate, and never restart with a new
++   structure as if it were an improvement.
++7. Reserve the last portion of the run budget for simulate + report. When the
+    budget enters that reserve with any target unmet, leave tuning
+    unconditionally and write the met/not-met table: honest achieved values are
+    the deliverable, and a run that dies with the report unwritten ships nothing.
+-7. Regenerate every derived artifact after any upstream change. A stored tuning
++8. Regenerate every derived artifact after any upstream change. A stored tuning
+    file, a cached metrics table, or a report written against an earlier
+    structure is stale the moment the structure moves.
+-8. End every phase by writing the artifact that phase produces, at its path.
+ 
+ Read references/commit-to-attested-contract.md when the run has more than one
+ phase, or when a stored tuning/config file is consumed by a later step.
+@@ -57,27 +62,36 @@
+         bad = [(r['time'], r[col], s) for r in rows
+                if (s := source.at(r['time'], col)) is not None
+                and abs(r[col] - s) > tol]
+-        msg = f"{col} recorded but diverges from source"
+-    else:
+-        bad = [(r['time'], r[col], None) for r in rows[1:]
+-               if abs(r[col] - (rows[rows.index(r) - 1][col]
+-                   + (rows[rows.index(r) - 1]['lead_speed']
+-                      - rows[rows.index(r) - 1]['speed']) * dt)) > tol]
+-        msg = f"{col} produced but the step update does not hold"
+-    assert not bad, f"{msg} at t={bad[0][0]}: {bad[0][1:]}"
+-```
++        if bad:
++            raise SystemExit(f"{col} recorded but diverges at t={bad[0]}")
++        return
++    for t in range(1, len(rows)):
++        prev, cur = rows[t - 1], rows[t]
++        expected = prev[col] + (prev['lead_speed'] - prev['speed']) * dt
++        if abs(cur[col] - expected) > tol:
++            raise SystemExit(
++                f"{col} produced but the step update fails at t={cur['time']}: "
++                f"{cur[col]} vs {expected}")
++```
++
++Both forms test *delivered rows* and neither tests reachability. A target the
++loop must null is a third claim: the error it must remove has to lie inside the
++band its output can span. Compare the two in one subtraction before the first
++candidate — an offset larger than the band is a topology finding (speed-level
++versus acceleration-level cascade), not a gain finding, and widening the band to
++fit it makes the check green with the design unchanged.
+ 
+ Two triggers fire on this section. A mechanism sentence with no assertion
+ behind it is untested prose — write the assertion in the same edit. And a
+ diagnostic whose verdict is *about the deliverable's own assumption* (a
+ data-consistency check that finds the data unreachable, a score that disagrees
+-with the sign of the physical response) is a stop signal, not an observation to
+-footnote: halt, return to the channel classification, and re-run before
+-reporting anything.
++with the sign of the physical response, an inequality the design fails) is a
++stop signal, not an observation to footnote: halt, return to the channel
++classification, and re-run before reporting anything.
+ 
+ Read references/mechanism-assertions.md when a delivered column has a stated
+-per-step rule, or when a self-check's verdict implicates the modelling
+-assumption rather than the data.
++per-step rule, when a self-check's verdict implicates the modelling assumption,
++or when a loop must null a standing error.
+ Skip when the deliverable has no per-step mechanism worth asserting and every
+ diagnostic compares the output to an independent source.
+ 
+@@ -107,6 +121,38 @@
+ is derived from input data that joins back row-by-row, or when a tuning score
+ is the pass criterion. Skip when no external reference exists and targets are
+ stated against the model's own output.
++
++## Spend Iterations Deliberately
++
++The iteration budget is shared between the search and the tooling that performs
++it, and in observed runs the tooling took nearly all of it. Three rules, each
++about an attempt that cannot fail visibly:
++
++```python
++ATTEMPT_LIMIT = 2
++
++def attempt(key, action, log):
++    """Same form, same key: past the limit the next attempt must differ."""
++    log[key] = log.get(key, 0) + 1
++    if log[key] > ATTEMPT_LIMIT:
++        raise SystemExit(f"{key!r} failed twice in the same form — change the "
++                         f"approach, do not retry it")
++    return action()
++```
++
++A tool call that fails twice in the same form is abandoned: split it, write by
++another route, drop the shell construct. A scan asserts its own cardinality
++before any row is read as data — a silent library failure that collapses a grid
++to one repeated point emits a table of plausible, real, meaningless numbers. A
++probe binds its input to a fresh name (`probe = df.copy()`) and never assigns
++over the frame it reads, because a measurement that writes its own input cannot
++disagree with itself. When more than a quarter of the iterations have gone to
++the harness and the pipeline has not run end-to-end once, stop fixing the
++tooling and run the pipeline.
++
++Read references/tooling-friction.md when a tool call has just failed in the form
++it failed before, or when a sweep's results are about to be read as data.
++Skip when no call has failed twice and every scan prints its own cardinality.
+ 
+ ## Rise Time
+ 
+@@ -183,8 +229,8 @@
+ cannot be reported as a property of the data.
+ 
+ Read references/unattainable-targets.md when a metric misses its target
+-after a control change fails to move it, or when two targets may be jointly
+-infeasible under the stated physical limits.
++after a control change fails to move it, when a candidate search has plateaued,
++or when two targets may be jointly infeasible under the stated physical limits.
+ Skip when every target is already met, or when a divergence is plainly a
+ wiring fault on a source-matching column.
+ 
+@@ -218,14 +264,15 @@
+   convenience.
+ - **An unbounded search**: a gain sweep with no written pass criterion and no
+   budget can never return "good enough", so it consumes the whole run and
+-  ships nothing. Fix the criterion and the budget before the first iteration,
+-  and convert the last of the budget into a report rather than into more
+-  searching.
++  ships nothing. A search that has stopped moving is not a search to continue —
++  it is the finding, and the report is the exit.
+ - **A diagnostic that indicts the assumption it was written to test**: a
+   feasibility or consistency check built on the same channel whose
+   classification is in question will describe the classification error as a
+   property of the data. Read its verdict as a design finding and go back one
+   step.
+-- **The artifact that exists somewhere else**: a scratch file, a printed number,
+-  or a REPL attribute reads as progress but leaves the graded path empty. Close
+-  each phase on a file at the task-named path only.
++- **A check with no scheduled trigger**: an artifact sweep, a stale-config test
++  or a schema assertion placed at the end of its chapter is read by an executor
++  who has already spent the budget. Give it an iteration index and run it
++  unconditionally there — a check that has never run is indistinguishable from
++  a pipeline that shipped nothing.
+--- before/simulation-metrics/references/commit-to-attested-contract.md
++++ after/simulation-metrics/references/commit-to-attested-contract.md
+@@ -6,9 +6,10 @@
+ 
+ ## The failure this prevents
+ 
+-Each phase is implemented correctly and the run still ships nothing. Three
+-distinct mechanisms have produced this outcome, and the third is the most
+-insidious because every earlier check passes:
++Each phase is implemented correctly and the run still ships nothing. Four
++distinct mechanisms have produced this outcome, which is why the entry is about
++the absence of a *scheduled* stopping structure rather than about any one
++mechanism:
+ 
+ 1. No end-to-end run at all — the tuner is re-run, its output is inspected
+    inline, a structure is improved, and the loop repeats until the budget
+@@ -19,17 +20,26 @@
+ 3. **The artifact exists, on the wrong path** — the output is written to a
+    scratch directory for inspection and never promoted to the working
+    directory, so an end-to-end run occurred, a file exists, and the graded path
+-   is empty. From the grader's perspective this is identical to writing nothing.
+-
+-The missing element across all three is a stopping structure: order, an exact
+-destination per artifact, and a rule that converts the remaining budget into a
+-report instead of into more searching.
+-
+-## Step 1 — Declare the pipeline with the task-named output paths
++   is empty.
++4. **One phase short, and the sweep that would have said so never ran.** The
++   final listing was missing exactly the artifacts of the last two phases. The
++   existence/schema check was written, correct, and never executed once in sixty
++   iterations, because it sat at the end of this chapter as a closing ritual —
++   with no iteration index, no slot in the budget, and nothing that said it runs
++   *before* any further tuning.
++
++The missing element across all four is a stopping structure: order, an exact
++destination per artifact, and a check that has a scheduled trigger rather than a
++natural place at the bottom of a page. The executor reads a chapter top-to-bottom
++after the budget is spent; a block at the end is read by someone who has already
++lost.
++
++## Step 1 — Declare the pipeline, including the sweep, with task-named paths
+ 
+ The paths in this list are the paths the task statement names, not where it is
+ convenient to write. A scratch path, a temporary directory, or a stdout print is
+-not a deliverable location.
++not a deliverable location. The sweep is a phase like any other: it has a script
++and it runs at a scheduled index.
+ 
+ ```python
+ TASK_OUTPUT_PATH = {
+@@ -39,18 +49,19 @@
+ }
+ 
+ PIPELINE = [
+-    ('tune',     'tuner.py',    TASK_OUTPUT_PATH['tune']),
+-    ('simulate', 'simulate.py', TASK_OUTPUT_PATH['simulate']),
+-    ('report',   'report.py',   TASK_OUTPUT_PATH['report']),
++    ('tune',          'tuner.py',     TASK_OUTPUT_PATH['tune']),
++    ('simulate',      'simulate.py',  TASK_OUTPUT_PATH['simulate']),
++    ('ARTIFACT_SWEEP', 'verify.py',   None),        # runs at SWEEP_AT indices
++    ('report',        'report.py',    TASK_OUTPUT_PATH['report']),
+ ]
+ 
+-def phase_status(phases, exists):
+-    """Every phase whose artifact is absent; empty means the pipeline shipped."""
+-    return [(name, out) for name, _script, out in phases if not exists(out)]
+-
+-missing = phase_status(PIPELINE, os.path.exists)
+-print(f"missing artifacts: {missing or 'none — pipeline complete'}")
+-```
++SWEEP_AT = (1,)      # iteration index after the first end-to-end pass
++```
++
++The sweep is not the closing ritual of this chapter; it is a phase with an index.
++A sweep that has never run is indistinguishable, from the outside, from a pipeline
++that shipped nothing — which is exactly the state of a run that reaches its
++iteration cap with two artifacts absent.
+ 
+ ## Step 2 — Run it end-to-end before the numbers are good
+ 
+@@ -79,10 +90,6 @@
+         return False
+     stamp = os.path.getmtime(config_path)
+     return all(os.path.getmtime(src) <= stamp for src in controller_sources)
+-
+-STRUCTURE = ['controller.py', 'vehicle.py']
+-if not config_is_current(TASK_OUTPUT_PATH['tune'], STRUCTURE):
+-    raise RuntimeError("stale tuning file: re-run the tuner before simulating")
+ ```
+ 
+ On this check failing, the corrective action is fixed: re-run the tuner once
+@@ -115,36 +122,84 @@
+     return iter_index >= max_iters * (1 - SHIP_RESERVE) and bool(unmet_targets)
+ ```
+ 
+-When `must_ship` returns True, the tuning phase ends unconditionally: run
++When `must_ship` returns True, the tuning phase ends unconditionally: sweep, run
+ simulate, then report. A met/not-met table containing honest achieved values and
+ a named cause is a complete deliverable; a run that dies at the iteration cap
+ with every target unmet and the report unwritten scores exactly as much as a run
+ that wrote nothing.
+ 
++## Step 5 — The scheduled sweep: existence *and* provenance
++
++Run this as its own script at every index in `SWEEP_AT` and again on every entry
++into the ship reserve — not after the report, not when convenient. Two rows of
++evidence, and the second is the one an existence check cannot give:
++
++```python
++PRODUCED_BY = {                     # artifact -> the phase that legitimately makes it
++    TASK_OUTPUT_PATH['tune']:     'tune',
++    TASK_OUTPUT_PATH['simulate']: 'simulate',
++    TASK_OUTPUT_PATH['report']:   'report',
++}
++UPSTREAM = {                        # artifact -> inputs that must exist beside it
++    TASK_OUTPUT_PATH['simulate']: [TASK_OUTPUT_PATH['tune']],
++    TASK_OUTPUT_PATH['report']:   [TASK_OUTPUT_PATH['simulate']],
++}
++
++def artifact_sweep(paths, exists, upstream):
++    """Existence plus provenance. A downstream file without its input FAILS."""
++    rows, failed = [], []
++    for name, out in paths.items():
++        present = exists(out)
++        absent_up = [u for u in upstream.get(out, []) if not exists(u)]
++        status = ('ok' if present and not absent_up
++                  else 'absent' if not present
++                  else 'ORPHANED')
++        rows.append((name, present, absent_up, status))
++        if status != 'ok':
++            failed.append(name)
++        print(f"SWEEP {name:12s} present={present!s:5s} "
++              f"upstream_missing={absent_up} -> {status}")
++    return rows, failed
++
++rows, failed = artifact_sweep(TASK_OUTPUT_PATH, os.path.exists, UPSTREAM)
++assert not failed, f"pipeline owes: {failed} — run the earliest missing phase"
++```
++
++`ORPHANED` is the verdict the existence check cannot express, and it is the
++worse signal of the two. A downstream artifact present while its declared
++upstream input is absent refutes the artifact outright: if the simulation's
++loader raises on a missing config, a results file on disk cannot have been
++produced from the config the task requires. Observed exactly that — a results
++CSV present beside a missing gains file — which certifies a phase that did not
++legitimately run. A missing file is honest; a file with no provenance is a
++completed phase in appearance only. Report it as failed, not as one ticked box.
++
+ ## Verification
+ 
+ ```python
+-missing = phase_status(PIPELINE, os.path.exists)
+-assert not missing, f"pipeline incomplete, still owes: {missing}"
++rows, failed = artifact_sweep(TASK_OUTPUT_PATH, os.path.exists, UPSTREAM)
++assert not failed, f"pipeline incomplete, still owes: {failed}"
+ 
+ for name, out in TASK_OUTPUT_PATH.items():
+-    assert os.path.exists(out), f"{name} artifact absent at {out}"
+     assert os.path.dirname(os.path.abspath(out)) == os.getcwd(), (
+         f"{name} wrote to {out}, outside the working directory — promote it "
+         f"to the task-named path, then re-run every later phase")
+ 
+-fresh = config_is_current(TASK_OUTPUT_PATH['tune'], STRUCTURE)
+-if not fresh:
+-    raise SystemExit("re-run the tuner, then re-run every later phase")
+-
+-rows = read_rows(TASK_OUTPUT_PATH['simulate'])
+-assert len(rows) == EXPECTED_ROWS, (
+-    f"row count {len(rows)} != {EXPECTED_ROWS}: fix the time grid before reporting")
+-print("pipeline complete: config current, all artifacts present at task paths")
+-```
+-
+-If an assertion fires, do not start a new tuning round. Run the earliest missing
+-phase and continue forward from it; if the artifact exists but outside the
+-working directory, copy or regenerate it at the task path and re-run the later
+-phases against that copy; if the row-count assertion fires, fix the simulation's
+-time grid and re-run simulate then report in that order.
++assert config_is_current(TASK_OUTPUT_PATH['tune'], STRUCTURE), (
++    "stale tuning file — re-run the tuner once, overwrite, then re-run every "
++    "later phase in order")
++
++rows_out = read_rows(TASK_OUTPUT_PATH['simulate'])
++assert len(rows_out) == EXPECTED_ROWS, (
++    f"row count {len(rows_out)} != {EXPECTED_ROWS}: fix the time grid before reporting")
++print("pipeline complete: config current, provenance intact, all artifacts at task paths")
++```
++
++If an assertion fires, do not start a new tuning round. An `absent` row means run
++the earliest missing phase and continue forward from it; an `ORPHANED` row means
++the upstream phase did not really run — regenerate the upstream artifact and
++re-run every phase after it, because the downstream file cannot be trusted;
++if the artifact exists but outside the working directory, copy or regenerate it
++at the task path and re-run the later phases against that copy; if the row-count
++assertion fires, fix the simulation's time grid and re-run simulate then report
++in that order.
+--- before/simulation-metrics/references/mechanism-assertions.md
++++ after/simulation-metrics/references/mechanism-assertions.md
+@@ -3,7 +3,8 @@
+ Trigger: the source file, its docstrings, or the contract prose state a *how* —
+ "the gap is integrated each step", "the integrator is gated by the actuator
+ band", "the command decays the error" — or a self-check produces a verdict that
+-is really about the deliverable's own modelling assumption.
++is really about the deliverable's own modelling assumption, or a residual will
++not fall while the loop's own output band is narrow.
+ 
+ ## The failure this prevents
+ 
+@@ -21,6 +22,14 @@
+ which is precisely the modelling error. On a contract where the channel is
+ recorded, `assert_integrated` on it is the bug stated as a test.
+ 
++There is a third form, about reachability rather than about rows. A run computed
++in its own diagnostics that a speed-level correction clamped to a band of
++`[−3, +6]` could not null a structural offset of about 10 m/s against a 47.5 m
++reference gap — a closed-form statement that the controller's achievable set
++excludes the target — and then responded by adjusting clamps and emergency
++constants. Neither delivered-row assertion can express "this loop's output range
++cannot span the error it must null", so nothing halted.
++
+ **The rule: derive the assertion from the contract sentence, not from the
+ mechanism the code was written to implement.**
+ 
+@@ -33,7 +42,8 @@
+ ```python
+ CLAIM_PATTERNS = ('integrat', 'accumulat', 'each step', 'per step',
+                   'gated by', 'saturat', 'derived from', 'reset',
+-                  'measured', 'recorded', 'input', 'state')
++                  'measured', 'recorded', 'input', 'state', 'target',
++                  'clamp', 'limit', 'range')
+ 
+ def mechanism_claims(contract, sources):
+     claims = [(line, 'contract') for line in contract.sentences()
+@@ -52,7 +62,7 @@
+ 
+ ## Step 2 — Pick the assertion form from the contract's word
+ 
+-Two assertion forms, and they are not interchangeable. Choosing the wrong one
++Three assertion forms, and they are not interchangeable. Choosing the wrong one
+ produces a green suite over the exact error under investigation.
+ 
+ ```python
+@@ -77,31 +87,42 @@
+             bad.append((cur['time'], cur[state_key], expected))
+     return bad
+ 
++def assert_authority(standing_error, band, name, direction=+1):
++    """"reaches the target" ⇒ the output band can span the error it must null."""
++    low, high = band
++    reach = (high - 0.0) if direction > 0 else (0.0 - low)
++    if abs(standing_error) > reach:
++        return [(name, abs(standing_error), reach, band)]
++    return []
++
+ FORM_BY_CLASS = {'MEASURED': assert_measured,
+-                 'INTEGRATED': assert_integrated}
+-
+-def assert_channel(rows, source, col, contract_class, dt):
+-    fn = FORM_BY_CLASS[contract_class]
+-    bad = (fn(rows, source, col) if contract_class == 'MEASURED'
+-           else fn(rows, col, dt))
+-    if bad:
+-        t, got, exp = bad[0]
+-        raise SystemExit(
+-            f"{col} [{contract_class}] violated its contract assertion at "
+-            f"t={t}: delivered {got:.3f}, expected {exp:.3f}")
++                 'INTEGRATED': assert_integrated,
++                 'REACHABLE': assert_authority}
+ ```
+ 
+ Decision line, worth memorising: **if the contract calls the channel recorded,
+ `assert_integrated` on it is the bug, not the test; if the contract calls it
+-produced, `assert_measured` on it certifies a copy.** Run the assertion that
+-matches the class, never the one that matches the code.
++produced, `assert_measured` on it certifies a copy; and if the loop must null a
++standing error, neither of them tests whether it can.** Run the assertion that
++matches the claim, never the one that matches the code.
++
++`assert_authority` runs **before the first candidate**, because a sweep inside a
++band that cannot reach the target explores a space the answer is not in. When it
++fires, the exit is architectural, not a wider band: route the outer loop through
++an acceleration-level cascade instead of a speed-level one, feed the lead rate
++directly while the gap is short, or add a lead-acceleration feedforward term.
++Widening the band until the offset fits makes the check green with the design
++unchanged — the vacuous-threshold failure described in
++`vehicle-dynamics/references/acceleration-limits.md`, relocated from an
++emergency threshold to a control clamp.
+ 
+ Corrective action when an assertion fires: (1) find the assignment that produced
+ the channel; (2) compare it to the contract sentence; (3) if they disagree, the
+ contract governs — reclassify, rewrite the assignment, re-run; (4) if they agree,
+-the defect is elsewhere and the assertion was mis-derived. Never proceed to
+-tuning with a firing channel assertion: every metric downstream measures a
+-different system than the one described.
++the defect is elsewhere and the assertion was mis-derived. For
++`assert_authority`, the corrective action is a topology change, and it comes
++before any gain sweep. Never proceed to tuning with a firing channel assertion:
++every metric downstream measures a different system than the one described.
+ 
+ ## Step 3 — Classify each diagnostic by what its input channel is
+ 
+@@ -133,7 +154,11 @@
+ 
+ Reproducing the `design-finding` verdict after reclassification means the
+ assumption was sound and the model is wrong elsewhere — go to the divergence
+-branch, not to the reporting path.
++branch, not to the reporting path. A diagnostic that computes an inequality the
++design fails — an offset larger than the band, a peak demand above the
++actuator's limit, an attained minimum below a data-imposed floor — is a
++`design-finding` even when it reads only model quantities, because its subject
++is the design.
+ 
+ ## Verification
+ 
+@@ -150,6 +175,13 @@
+     f"a MEASURED channel asserted with the integration identity (or its "
+     f"reverse) certifies the error under investigation")
+ 
++auth = assert_authority(standing_error, outer_band, 'outer-loop')
++assert not auth, (
++    f"{auth[0][0]}: standing error {auth[0][1]:.2f} exceeds the band's reach "
++    f"{auth[0][2]:.2f} (band {auth[0][3]}) — a topology finding, not a gain "
++    f"finding: change the cascade before the first candidate, and do NOT widen "
++    f"the band to fit")
++
+ assert not any(diagnostic_scope(c, owned) == 'design-finding' for c in checks), (
+     "a check reading a command-owned channel is still being reported as data")
+ print(f"{len(mechanism_claims(contract, sources))} claims asserted; "
+@@ -159,5 +191,7 @@
+ If the first assertion fires, write the missing assertion before any further
+ write to the deliverable. If the second fires, swap the assertion form to the
+ contract's class and re-run — a green result from the wrong form is worse than a
+-red one from the right form. If the third fires, return to Step 4 and halt; do
+-not write the report with that verdict in it.
++red one from the right form. If the authority assertion fires, halt the sweep
++entirely: pick one architectural exit, implement it, re-run, and only then
++consider a bounded search. If the fourth fires, return to Step 4 and halt; do not
++write the report with that verdict in it.
+--- before/simulation-metrics/references/tooling-friction.md
++++ after/simulation-metrics/references/tooling-friction.md
+@@ -0,0 +1,144 @@
++# Keeping Tooling Friction from Consuming the Budget
++
++Trigger: a tool call has just failed in the same form it failed before, or a
++search/scan is about to produce a table of results you intend to read.
++
++## The failure this prevents
++
++The budget was lost to the harness, not to the modelling. Repeated failures from
++a document/editor interface refusing several commands per call, heredoc
++truncation, a file-create that refuses to overwrite, a standard-library function
++that was silently unavailable (`itertools.product` missing made the grid scan
++repeat a single point, unnoticed, for two full scan runs), and a probe that
++assigned over its own input frame. Every one is sub-iteration-scale. Together
++they consumed the run, and the correct scan finally ran with the budget gone.
++
++Three sub-mechanisms share one shape: **an attempt that cannot fail visibly.**
++
++1. The retried call that never converges — same form, same failure, one
++   iteration each.
++2. The scan that silently degenerated and was read as data — the table looked
++   like a sweep, the numbers were real, the experiment had not happened.
++3. The probe that assigned over its own input — the measurement wrote to the
++   object it was measuring, so it cannot disagree with itself.
++
++## Step 1 — The two-shot rule for a failing call
++
++A call that fails twice is abandoned. The third attempt must be a **different
++approach**, not the same form with more care: split the multi-command call into
++one command per call, write the file by another route (a fresh path, then a
++rename), or drop the shell construct (heredoc, pipe chain) for a direct write.
++Record the abandonment so the same form is not reissued later in the run.
++
++```python
++ATTEMPT_LIMIT = 2
++
++def attempt(key, action, log):
++    """Same form, same key. Past the limit, the action MUST be a new approach."""
++    log[key] = log.get(key, 0) + 1
++    if log[key] > ATTEMPT_LIMIT:
++        raise SystemExit(
++            f"{key!r} failed {log[key] - 1} times in the same form — abandon it. "
++            f"Change the approach: one command per call, write via a different "
++            f"path, or replace the shell construct with a direct write.")
++    return action()
++```
++
++The discrimination to make explicitly: a failure that is *learnable from one
++occurrence* (an interface that accepts one command per call; a create that
++refuses to overwrite) is a constraint to encode in the next call, not a
++condition to retry. Retrying it is a decision to spend an iteration on nothing.
++
++## Step 2 — The scan proves it was performed before its numbers are read
++
++A sweep emits a table whether or not it swept. The only quantity that can tell
++the difference is the scan's own cardinality, and it must be asserted **before**
++any row is read as a result.
++
++```python
++def assert_swept(candidates, results, expected_n):
++    """Cardinality self-check: run this before printing or reading the table."""
++    n_cand, n_distinct, n_res = len(candidates), len(set(candidates)), len(results)
++    assert n_cand == expected_n, (
++        f"grid produced {n_cand} candidates, expected {expected_n} — the grid "
++        f"construction collapsed; check the product/cross function exists "
++        f"(a silently missing itertools.product yields one repeated point)")
++    assert n_distinct == expected_n, (
++        f"{n_cand} candidates but only {n_distinct} distinct — the sweep is "
++        f"repeating points; a table of {n_res} rows here is not {n_res} data points")
++    assert n_res == n_cand, (
++        f"{n_res} results for {n_cand} candidates — rows were dropped or "
++        f"appended; do not read this table")
++    print(f"swept {n_cand} distinct candidates")
++```
++
++Print the line on every run, clean or not: a missing `swept N distinct
++candidates` line is then itself detectable, whereas a plausible table is not.
++Build the grid without a helper whose absence can be silent, or assert the
++helper's presence first — `assert hasattr(itertools, 'product')` costs one line
++and would have saved two scans.
++
++## Step 3 — Probes are pure
++
++A probe binds its input to a fresh name and never assigns over the frame it
++reads. A measurement that writes its own input cannot disagree with itself —
++the same shape as inspecting an internal attribute instead of joining to the
++source, one level up in the tooling.
++
++```python
++def probe(df, label):
++    """Read-only by construction: bind a copy, never reassign the argument."""
++    src = df.copy()
++    out = {'label': label, 'rows': len(src),
++           'nulls': int(src.isna().sum().sum())}
++    print(f"[probe {label}] {out}")
++    return out            # the caller's frame is untouched
++
++before = len(df)
++probe(df, 'pre-normalisation')
++assert len(df) == before, "a probe re-assigned its own input frame"
++```
++
++If a probe's second half reads the first half's output, the finding is the
++probe, not the subject. Fix the probe and re-run before drawing any conclusion
++from it.
++
++## Step 4 — Branch: keep diagnosing, or go ship
++
++```python
++def next_move(iter_index, max_iters, pipeline_ran_end_to_end, friction_iters):
++    """Tooling work is bounded by the ship reserve, not by curiosity."""
++    if friction_iters > 0.25 * iter_index and not pipeline_ran_end_to_end:
++        return 'run the pipeline end-to-end now, before touching the tooling'
++    if iter_index >= max_iters * 0.5 and not pipeline_ran_end_to_end:
++        return 'stop improving the tooling: run the pipeline, then fix what it reports'
++    if iter_index >= max_iters * 0.8:
++        return 'enter the ship reserve: sweep artifacts, then report'
++    return 'continue'
++```
++
++The first branch is the one that answers this failure: more than a quarter of
++the iterations spent on the harness, with the pipeline never run, means the
++harness is the deliverable's obstacle. The pipeline's own error messages are
++cheaper to act on than another round of probe repair.
++
++## Verification
++
++```python
++assert log.get('failing_form') is None or log['failing_form'] <= ATTEMPT_LIMIT, (
++    "a call form is still being retried past the limiter — switch approach "
++    "before spending another iteration")
++assert scanned_ok, (
++    "the last sweep failed its cardinality self-check — the table on disk is "
++    "not the experiment; rebuild the grid and re-sweep")
++assert all(p['readonly'] for p in probes), (
++    "a probe mutated its input frame — rebind to a copy and re-run the probe")
++print(f"{friction_iters} iterations on tooling of {iter_index} total; "
++      f"pipeline_end_to_end={pipeline_ran_end_to_end}")
++```
++
++If the attempt assertion fires, list the call forms already abandoned and pick an
++approach not on the list. If the cardinality assertion fires, rebuild the grid
++and re-sweep before reading, quoting or reporting a single row — a re-swept table
++costs one iteration, a false table costs the run. If the probe assertion fires,
++restore the frame from its source file and re-run the probe against a copy.
+--- before/simulation-metrics/references/unattainable-targets.md
++++ after/simulation-metrics/references/unattainable-targets.md
+@@ -1,8 +1,9 @@
+ # Unattainable Targets: Feasibility Test and the Not-Met Report
+ 
+ Trigger: a target metric has not moved after the controller structure was
+-changed and its gains were swept, the run budget is entering its final portion
+-with a target still unmet, and the deliverable still has to be written.
++changed and its gains were swept, a candidate search has stopped moving, the run
++budget is entering its final portion with a target still unmet, and the
++deliverable still has to be written.
+ 
+ ## The failure this prevents
+ 
+@@ -17,29 +18,50 @@
+ deliverable's own response, and it will find the data "unreachable" — which is
+ the classification error wearing the costume of a data finding.
+ 
+-## Step 0 — Two ways into the report path, and both are mandatory exits
+-
+-The report is not only for a completed feasibility proof. It fires on either of:
+-
+-```python
+-import os
+-
++The observed form is the first one, in its plainest shape: forty candidate gain
++sets, each reporting the same overshoot (6.5–8.6% against a < 5% target), the
++same distance error (18–21 m against < 2 m), and the same minimum distance,
++pinned to the digit. The numbers were printed forty times and never read as a
++blocker. A search whose objective is flat across a wide region has not found a
++promising region to refine — it has established that the objective is invariant
++to those parameters.
++
++## Step 0 — Three ways into the report path, and all are mandatory exits
++
++The report is not only for a completed feasibility proof. It fires on any of:
++
++```python
+ SHIP_RESERVE_START = 0.8
+-
+-def enter_report_path(iter_index, max_iters, unmet, verdict=None):
+-    """The report is entered on a finding OR on budget — never only on proof."""
++PLATEAU_N = 5               # candidates over which the criterion must move
++IMPROVEMENT_FLOOR = 1e-3    # relative movement that counts as an improvement
++
++def plateau(cost_history, n=PLATEAU_N, floor=IMPROVEMENT_FLOOR):
++    """True when the last n candidates left the pass criterion unchanged."""
++    if len(cost_history) < n + 1:
++        return False
++    recent = cost_history[-(n + 1):]
++    best = min(recent)
++    return (recent[0] - best) < floor * max(abs(recent[0]), 1e-9)
++
++def enter_report_path(iter_index, max_iters, unmet, cost_history=None,
++                      verdict=None):
++    """The report is entered on a finding, a plateau, OR on budget."""
+     if verdict == 'unattainable on this input':
+         return True, 'feasibility finding'
++    if cost_history is not None and plateau(cost_history):
++        return True, 'search plateau'
+     in_reserve = iter_index >= max_iters * SHIP_RESERVE_START
+     if in_reserve and unmet:
+         return True, 'budget reserve entered with unmet targets'
+     return False, ''
+ ```
+ 
++A plateau of five candidates is the threshold; the observed run reached forty,
++so thirty-five of its samples bought nothing and consumed the remaining budget.
+ Waiting for a rigorous infeasibility proof before writing anything is how a run
+-reaches the iteration cap with every target unmet and no report. Achieved
+-values measured, honestly reported, with an argued cause, are a complete
+-deliverable even when the proof is partial.
++reaches the iteration cap with every target unmet and no report. Achieved values
++measured, honestly reported, with an argued cause, are a complete deliverable
++even when the proof is partial.
+ 
+ ## Step 1 — The precondition: run the feasibility test on an INPUT-class channel only
+ 
+@@ -58,12 +80,46 @@
+ ```
+ 
+ If the scope is `blocked`, do not report the test as evidence about the data.
+-Note the ordering: a report entered on budget does not wait for this
+-precondition — it reports the achieved numbers and names the suspected cause as
+-unconfirmed. The precondition gates the *claim that the data makes the target
+-impossible*, not the act of shipping.
+-
+-## Step 2 — Separate "the model is wrong" from "the target is impossible"
++Note the ordering: a report entered on budget or on a plateau does not wait for
++this precondition — it reports the achieved numbers and names the suspected
++cause as unconfirmed. The precondition gates the *claim that the data makes the
++target impossible*, not the act of shipping.
++
++## Step 2 — Read the plateau's two signatures before concluding
++
++A plateau is a prompt to measure, not yet a verdict. Two readings separate an
++architecture constant from a data floor, and each takes one comparison.
++
++```python
++def floor_is_from_data(attained_min, input_series, tol=1e-9):
++    """A minimum that equals a minimum in the input data to the digit is inherited."""
++    hits = [t for t, v in input_series if abs(v - attained_min) <= tol]
++    return bool(hits), hits          # hits[0] is the event that produces it
++
++def authority_margin(required_correction, band, direction):
++    """A steady-state offset larger than the output band is an architecture constant."""
++    low, high = band
++    reach = (high - 0.0) if direction > 0 else (0.0 - low)
++    return required_correction - reach      # > 0 means unreachable by any gain
++```
++
++- **An attained minimum identical to a minimum present in the input data.**
++  It does not move under gain changes because the gains cannot move it: it is
++  inherited from the recorded trajectory (typically one hard event where the
++  separation collapses), not produced by the controller. Report it as a
++  `floor_conflicts` cause naming that event, and stop asking the tuner to beat
++  it.
++- **A steady-state error with a non-zero floor under a *clamped speed-level*
++  correction.** Compare the structural offset against the clamp band in one
++  subtraction: an offset larger than the band's reach is unreachable by any gain
++  inside that band, and the finding is `authority-limited`, not `tuning` (see
++  `mechanism-assertions.md`'s `assert_authority` and
++  `pid-controller/references/anti-windup-scope.md`).
++
++Both readings are findings about the design; neither is a reason to widen the
++band, and neither is a reason to keep sampling.
++
++## Step 3 — Separate "the model is wrong" from "the target is impossible"
+ 
+ The two explanations for a missed target look identical in the score. Distinguish
+ them by testing whether any admissible input would change the outcome, not by
+@@ -87,18 +143,21 @@
+ ```
+ 
+ Each clause compares a quantity the data demands against a hard limit in the
+-contract. If either clause fires, no gain tuple satisfies the target.
+-
+-## Step 3 — Branch, and let the branch decide the next action
+-
+-```python
+-enter, reason = enter_report_path(iter_index, max_iters, unmet)
++contract. If either clause fires, no gain tuple satisfies the target. A minimum
++distance already below the policy floor in the *input* is a direct
++`floor_conflicts`: that test would have fired on the very first scan, and it is
++gated behind a trigger rather than run once at the start.
++
++## Step 4 — Branch, and let the branch decide the next action
++
++```python
++enter, reason = enter_report_path(iter_index, max_iters, unmet, cost_history)
+ if feasibility_scope(check_inputs, owned_channels) == 'blocked':
+     next_action = 'reclassify channels, re-run pipeline, then re-test'
+ elif enter and infeasible:
+     verdict, next_action = 'unattainable on this input', 'write the not-met report'
+ elif enter:
+-    verdict, next_action = 'not attained on this run', 'write the not-met report'
++    verdict, next_action = reason, 'write the not-met report'
+ else:
+     verdict, next_action = 'attainable but not attained', 'fix wiring or bounded search'
+ print(f"{verdict} -> {next_action}: {evidence}")
+@@ -108,7 +167,7 @@
+ on the current configuration and write the report. Re-entering the tuner after
+ this print is the exact behaviour this chapter exists to stop.
+ 
+-## Step 4 — Report shape for unmet targets
++## Step 5 — Report shape for unmet targets
+ 
+ Every target appears in one table, with the achieved value over the full range
+ and the specific data feature that prevents it. A limitation without a number
+@@ -155,6 +214,8 @@
+     "calling it confirmed")
+ assert os.path.exists(REPORT_PATH), (
+     "report file absent at its deliverable path — the phase is not closed")
++assert not (plateau(cost_history) and not entered_report), (
++    "the search is still plateaued and the report was not written — write it now")
+ 
+ print(f"reported {len(table)} targets, {len(unmet)} unattainable on this input")
+ ```
+@@ -165,4 +226,7 @@
+ If the scope assertion fires, downgrade the causes to unconfirmed rather than
+ stopping — shipping the honest numbers beats proving the cause. If the file
+ assertion fires, write the report at the task-named path before doing anything
+-else; a report in a scratch directory is not a deliverable.
++else; a report in a scratch directory is not a deliverable. If the plateau
++assertion fires, no further candidate is admissible: write the table with the
++best achieved values so far and the diagnosis of whichever signature Step 2
++found.
+--- before/vehicle-dynamics/SKILL.md
++++ after/vehicle-dynamics/SKILL.md
+@@ -63,7 +63,10 @@
+ ```
+ 
+ Compute target and tracking error from the same channel instance, so the
+-comparison never crosses two sources that were classified differently.
++comparison never crosses two sources that were classified differently. When the
++target the loop must reach and the band its output can command are read from two
++different derivations, compare them numerically once — a target outside the
++reachable correction is an architecture problem, not a tuning one.
+ 
+ ## Time-to-Collision (TTC)
+ 
+@@ -76,8 +79,8 @@
+     return gap / relative_speed
+ ```
+ 
+-TTC built from two channels is only meaningful when both describe the *same*
+-drive: a recorded lead series composed with a commanded ego series produces a
++TTC built from two channels is only meaningful when both describe the *same
++drive*: a recorded lead series composed with a commanded ego series produces a
+ relative speed with no physical referent.
+ 
+ ## Acceleration Limits
+@@ -104,6 +107,12 @@
+ mode, and a limit held outside its emergency condition is a wrong-signed or
+ wrong-channel outer error, not a gain problem. Cross-link to `pid-controller`'s
+ anti-windup diagnosis for the saturated-error verdict.
++
++Every band a check is stated against is frozen against observed behaviour,
++including clamps outside this section whose output a check consumes. A firing
++check changes the design, never the band — widening an emergency threshold or a
++speed-correction clamp to admit the observed offset makes the check green and
++leaves the design unchanged.
+ 
+ Read references/acceleration-limits.md when a mode can demand the extreme
+ command, or when braking or acceleration is held near a limit for more than a
+@@ -142,6 +151,7 @@
+ - **Proof by comment**: a docstring or comment asserting the mechanism the code
+   does not perform. State the mechanism as an executable assertion in the same
+   edit as the prose.
+-- **Symptom patches inside a wrong model**: seeding, sign, gating and
+-  "bumpless" transfer terms all shape a loop whose channel is misclassified;
+-  each patch makes the output smoother and none makes it right.
++- **Symptom patches inside a wrong model**: seeding, sign, gating, "bumpless"
++  transfer terms, and widened clamps all shape a loop whose channel is
++  misclassified or whose cascade cannot reach its target; each patch makes the
++  output smoother and none makes it right.
+--- before/vehicle-dynamics/references/acceleration-limits.md
++++ after/vehicle-dynamics/references/acceleration-limits.md
+@@ -17,6 +17,12 @@
+ The read-back that was supposed to catch this had no thresholds. A sign check
+ passed — braking did open the gap, which is the "right" sign — while the
+ magnitude was absurd and unbounded. A check without a band is not a check.
++
++A third form of the same hazard is adjacent rather than identical: a run whose
++error had plateaued responded by adjusting "clamps and emergency-braking
++constants" — moving the very bands the checks are stated against. The clamp was
++the outer loop's own speed-correction band rather than this chapter's emergency
++threshold, which is why the rule below is stated generally.
+ 
+ ## Step 1 — Ramp into the limit, and then bound the hold
+ 
+@@ -110,6 +116,31 @@
+ smooths a wrong sign rather than correcting it — it was added and then removed
+ again in a run that had exactly this failure.
+ 
++## Step 4 — No threshold or clamp a check is stated against may be widened
++
++This is one rule, not a list of exceptions. **Every band in this chapter —
++`max_decel`/`max_accel`, the emergency ratio, the ttc minimum, the hold limit —
++and every clamp that feeds one, including an outer loop's own output band, is
++frozen against observed behaviour.** When a check fires, the design changes; the
++band does not. A widened emergency threshold that admits the observed braking
++and a widened speed-correction clamp that admits the structural offset are the
++same move, and both produce a green check over an unchanged design.
++
++```python
++BAND_LIMITS = {'max_decel': -8.0, 'ttc_emergency': 3.0, 'ratio_max': 1.5}
++
++def band_change_allowed(name, old, new, evidence_verdict):
++    """Only an independent source can move a band — never an assertion failure."""
++    if evidence_verdict == 'limit violated assertion':
++        return False, f"{name}: a firing check is not evidence for widening it"
++    return True, f"{name}: moved on independent evidence, log it in the report"
++```
++
++If the only argument for moving a band is that a check keeps firing, the
++argument is for changing the design. Log any legitimate band change with the
++independent evidence that justified it, in the same record as the achieved
++metrics.
++
+ ## Verification
+ 
+ ```python
+@@ -119,11 +150,20 @@
+ 
+ flags = read_back(rows)
+ assert not flags, "unsanctioned limit command remains; return to classification"
+-print(f"ramp ok; no unsanctioned limit holds in {len(rows)} rows")
++
++unauthorised = [n for n, (o, w) in band_diff.items()
++                if not band_change_allowed(n, o, w, band_change_reason[n])[0]]
++assert not unauthorised, (
++    f"bands widened under assertion pressure: {unauthorised} — revert them and "
++    f"change the design instead")
++print(f"ramp ok; no unsanctioned limit holds; {len(rows)} rows; bands unchanged")
+ ```
+ 
+-If the ramp assertion fires, the assignment site bypasses
+-`clamp_acceleration` — route the mode's raw command through it and re-run. If
+-the sanction assertion fires, do not sweep gains and do not lengthen the
+-emergency hold band to silence it: an emergency threshold widened to admit the
+-observed behaviour makes the check vacuous.
++If the ramp assertion fires, the assignment site bypasses `clamp_acceleration` —
++route the mode's raw command through it and re-run. If the sanction assertion
++fires, do not sweep gains and do not lengthen the emergency hold band to silence
++it: an emergency threshold widened to admit the observed behaviour makes the
++check vacuous. If the band assertion fires, revert the clamp to its prior value,
++re-run, and treat the firing check as a design finding — the same rule applies
++to an outer loop's speed band, whose narrow reach is diagnosed in
++`pid-controller/references/anti-windup-scope.md` as `authority-limited`.
+--- before/yaml-config/SKILL.md
++++ after/yaml-config/SKILL.md
+@@ -91,6 +91,15 @@
+ missing tuning file that silently resolves to defaults means the downstream
+ phase runs on values nobody chose, and the output still looks valid.
+ 
++The artifact consequence is sharper than a wrong number. A permissive load that
++lets a later phase run without the config it was supposed to consume produces a
++file whose provenance cannot be established — and a downstream artifact present
++while its upstream config is absent is *worse* than an absent artifact, because
++it certifies a phase that did not legitimately run. A missing file is honest and
++the sweep catches it; an unattributable one passes an existence check and reads
++as a completed phase. Refuse the load when the path was named by the task, and
++let the phase boundary crash.
++
+ ## Common Pitfalls
+ 
+ - **Carrying a generated config forward by inertia**: a tuning file written
+@@ -100,3 +109,7 @@
+ - **Hand-patching a generated value to fit**: editing the YAML to match the
+   current structure hides the fact that the producing phase disagrees with it;
+   the next regeneration discards the edit and the disagreement returns.
++- **Defaulting away a required config**: a fallback that lets a consuming phase
++  run without its generated input produces an artifact with no provenance,
++  which reads as a completed phase. Fail at the boundary instead, so the
++  artifact sweep sees an honest absence.

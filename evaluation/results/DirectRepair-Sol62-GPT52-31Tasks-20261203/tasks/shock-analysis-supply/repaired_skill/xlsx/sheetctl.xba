@@ -1,0 +1,162 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE script:module PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "module.dtd">
+<script:module xmlns:script="http://openoffice.org/2000/script" script:name="SheetCtl" script:language="StarBasic"><![CDATA[
+Option Explicit
+
+Sub Run
+    Dim doc As Object, writer As Object, fs As Object
+    Dim opts As Variant, outOpts As Variant
+    Dim op As String, sep As String, status As String, opened As Boolean
+    Dim i As Long, errors As Long, formulas As Long
+    On Error GoTo Failed
+    op = Environ("SHEETCTL_OP")
+    sep = Environ("TEXT_SEP")
+    opts = Array(Prop("Hidden", True), Prop("ReadOnly", True), Prop("MacroExecutionMode", 0), Prop("UpdateDocMode", 0))
+    If sep <> "" Then
+        ReDim Preserve opts(5)
+        opts(4) = Prop("FilterName", "Text - txt - csv (StarCalc)")
+        opts(5) = Prop("FilterOptions", sep & ",34,76,1,,1033,true,true,false,false,false,0,false")
+    End If
+    doc = StarDesktop.loadComponentFromURL(ConvertToURL(Environ("SHEETCTL_INPUT")), "_blank", 0, opts)
+    If IsNull(doc) Then Error 76
+    opened = True
+    If Not doc.supportsService("com.sun.star.sheet.SpreadsheetDocument") Then Error 13
+    fs = CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+    writer = CreateUnoService("com.sun.star.io.TextOutputStream")
+    writer.setOutputStream(fs.openFileWrite(ConvertToURL(Environ("SHEETCTL_REPORT"))))
+    writer.setEncoding("UTF-8")
+    Select Case op
+        Case "sheets"
+            For i = 0 To doc.Sheets.Count - 1
+                Emit writer, doc.Sheets.getByIndex(i).Name
+            Next i
+        Case "dump"
+            doc.calculateAll()
+            DumpRange doc, writer
+        Case "apply", "check"
+            If op = "apply" Then ApplyEdits doc, fs
+            doc.calculateAll()
+            CheckFormulas doc, writer, formulas, errors
+            Emit writer, "formulas" & Chr(9) & formulas
+            Emit writer, "errors" & Chr(9) & errors
+            If errors > 0 Then
+                status = "Formula errors"
+                GoTo Done
+            End If
+            If op = "apply" Then
+                outOpts = Array(Prop("FilterName", "Calc MS Excel 2007 XML"), Prop("Overwrite", True))
+                doc.storeToURL(ConvertToURL(Environ("SHEETCTL_OUTPUT")), outOpts)
+            End If
+    End Select
+    status = "OK"
+Done:
+    On Error Resume Next
+    writer.closeOutput()
+    If opened Then doc.close(True)
+    i = FreeFile
+    Open Environ("SHEETCTL_STATUS") For Output As #i
+    Print #i, status
+    Close #i
+    StarDesktop.terminate()
+    Exit Sub
+Failed:
+    status = "Calc error " & Err & ": " & Error$
+    Resume Done
+End Sub
+
+Function Prop(key As String, value As Variant) As Variant
+    Dim p As New com.sun.star.beans.PropertyValue
+    p.Name = key
+    p.Value = value
+    Prop = p
+End Function
+
+Sub Emit(out As Object, line As String)
+    out.writeString(line & Chr(10))
+End Sub
+
+Sub ApplyEdits(doc As Object, fs As Object)
+    Dim file As Object, sheet As Object, area As Object, cell As Object
+    Dim fields(), line As String, sheetName As String, locale As New com.sun.star.lang.Locale
+    Dim fmt As Long
+    locale.Language = "en"
+    locale.Country = "US"
+    file = CreateUnoService("com.sun.star.io.TextInputStream")
+    file.setInputStream(fs.openFileRead(ConvertToURL(Environ("SHEETCTL_EDITS"))))
+    file.setEncoding("UTF-8")
+    While Not file.isEOF()
+        line = file.readLine()
+        If Trim(line) <> "" Then
+            fields = Split(line, Chr(9))
+            If fields(0) <> sheetName Then
+                sheetName = fields(0)
+                sheet = doc.Sheets.getByName(sheetName)
+            End If
+            area = sheet.getCellRangeByName(fields(1))
+            If InStr("FNS", fields(2)) > 0 Then
+                If area.Columns.Count <> 1 Or area.Rows.Count <> 1 Then Error 5
+                cell = area.getCellByPosition(0, 0)
+            End If
+            Select Case fields(2)
+                Case "F": cell.setFormula(fields(3))
+                Case "N": cell.setValue(Val(fields(3)))
+                Case "S": cell.setString(fields(3))
+                Case "X": area.clearContents(23) ' VALUE | DATETIME | STRING | FORMULA
+                Case "P"
+                    fmt = doc.NumberFormats.queryKey(fields(3), locale, True)
+                    If fmt = -1 Then fmt = doc.NumberFormats.addNew(fields(3), locale)
+                    area.NumberFormat = fmt
+            End Select
+        End If
+    Wend
+    file.closeInput()
+End Sub
+
+Sub DumpRange(doc As Object, out As Object)
+    Dim area As Object, cell As Object, grid(), row, value, line As String, sheet As Object
+    Dim sh As String, r As Long, c As Long, cols As Long, n As Long
+    sh = Environ("SHEETCTL_SHEET")
+    If sh = "-" Then
+        sheet = doc.Sheets.getByIndex(0)
+    Else
+        sheet = doc.Sheets.getByName(sh)
+    End If
+    area = sheet.getCellRangeByName(Environ("SHEETCTL_RANGE"))
+    n = area.Rows.Count
+    cols = area.Columns.Count
+    If CDbl(n) * cols > 2000000 Then Error 5
+    grid = area.getDataArray()
+    For r = 0 To n - 1
+        row = grid(r)
+        line = ""
+        For c = 0 To cols - 1
+            value = row(c)
+            If VarType(value) = 8 Then
+                value = Replace(Replace(Replace(value, Chr(9), " "), Chr(10), " "), Chr(13), " ")
+            Else
+                value = Trim(Str(value))
+            End If
+            If c > 0 Then line = line & Chr(9)
+            line = line & value
+        Next c
+        Emit out, line
+    Next r
+End Sub
+
+Sub CheckFormulas(doc As Object, out As Object, ByRef count As Long, ByRef errors As Long)
+    Dim sheet As Object, groups As Object, cell As Object, code As Long, sh As Long
+    For sh = 0 To doc.Sheets.Count - 1
+        sheet = doc.Sheets.getByIndex(sh)
+        groups = sheet.queryContentCells(16).getCells().createEnumeration()
+        While groups.hasMoreElements()
+            cell = groups.nextElement()
+            count = count + 1
+            code = cell.getError()
+            If code <> 0 Then
+                errors = errors + 1
+                If errors <= 50 Then Emit out, "error" & Chr(9) & cell.AbsoluteName & Chr(9) & code
+            End If
+        Wend
+    Next sh
+End Sub
+]]></script:module>

@@ -1,0 +1,520 @@
+Binary file change: 13f-analyzer/scripts/__pycache__/holding_analysis.cpython-312.pyc (add)
+Binary file change: 13f-analyzer/scripts/__pycache__/one_fund_analysis.cpython-312.pyc (add)
+--- a/13f-analyzer/scripts/holding_analysis.py
++++ b/13f-analyzer/scripts/holding_analysis.py
+@@ -2,6 +2,7 @@
+ 
+ import pandas as pd
+ 
++# Filing data is expected under /root/<quarter>/
+ data_root = "/root"
+ 
+ 
+@@ -14,23 +15,57 @@
+     return args
+ 
+ 
+-def topk_managers(cusip, quarter, topk):
+-    """Find top-k fund managers holding the given stock CUSIP in the specified quarter."""
+-    infotable = pd.read_csv(f"{data_root}/INFOTABLE.tsv", sep="\t")
+-    infotable["VALUE"] = infotable["VALUE"].astype(float)
+-    holding_details = infotable[infotable["CUSIP"] == cusip]
+-    topk = (
+-        holding_details.groupby("ACCESSION_NUMBER")
+-        .agg(
+-            TOTAL_VALUE=("VALUE", "sum"),
+-        )
++def topk_managers(cusip: str, quarter: str, topk: int):
++    """Find top-k fund managers holding the given stock CUSIP in the specified quarter.
++
++    The result is ranked by total reported holding VALUE for that CUSIP in the
++    selected quarter.
++    """
++
++    cusip = cusip.strip().upper()
++
++    infotable = pd.read_csv(f"{data_root}/{quarter}/INFOTABLE.tsv", sep="\t", dtype=str)
++    if "VALUE" not in infotable.columns:
++        raise SystemExit(f"ERROR: Missing VALUE column in {data_root}/{quarter}/INFOTABLE.tsv")
++
++    infotable["VALUE"] = pd.to_numeric(infotable["VALUE"], errors="coerce").fillna(0.0)
++    infotable["CUSIP"] = infotable["CUSIP"].fillna("").astype(str).str.upper().str.strip()
++
++    holding_details = infotable[infotable["CUSIP"] == cusip].copy()
++    if holding_details.empty:
++        print(f"No holdings found for CUSIP {cusip} in quarter {quarter}")
++        return
++
++    ranked = (
++        holding_details.groupby("ACCESSION_NUMBER", as_index=False)
++        .agg(TOTAL_VALUE=("VALUE", "sum"))
+         .sort_values("TOTAL_VALUE", ascending=False)
+         .head(topk)
+     )
+-    print(f"Top-{topk.shape[0]} fund managers holding CUSIP {cusip} in quarter {quarter}:")
+-    for idx, (accession_number, row) in enumerate(topk.iterrows()):
+-        total_value = row["TOTAL_VALUE"]
+-        print(f"Rank {idx+1}: accession number = {accession_number}, Holding value = {total_value:.2f}")
++
++    # Map accession numbers to manager names via COVERPAGE.
++    coverpage = pd.read_csv(f"{data_root}/{quarter}/COVERPAGE.tsv", sep="\t", dtype=str)
++    coverpage = coverpage[coverpage["ACCESSION_NUMBER"].isin(ranked["ACCESSION_NUMBER"])].copy()
++
++    # Prefer non-amendment rows when available.
++    if "ISAMENDMENT" in coverpage.columns:
++        coverpage["_is_amendment"] = coverpage["ISAMENDMENT"].fillna("").astype(str).str.upper()
++        coverpage = coverpage.sort_values(by=["ACCESSION_NUMBER", "_is_amendment"])
++
++    manager_name_by_acc = (
++        coverpage.groupby("ACCESSION_NUMBER")["FILINGMANAGER_NAME"].first().to_dict()
++        if "FILINGMANAGER_NAME" in coverpage.columns
++        else {}
++    )
++
++    print(f"Top-{ranked.shape[0]} fund managers holding CUSIP {cusip} in quarter {quarter}:")
++    for idx, row in enumerate(ranked.itertuples(index=False), start=1):
++        accession_number = row.ACCESSION_NUMBER
++        total_value = row.TOTAL_VALUE
++        manager_name = manager_name_by_acc.get(accession_number, "(unknown manager)")
++        print(
++            f"Rank {idx}: {manager_name} | accession number = {accession_number}, Holding value = {total_value:.2f}"
++        )
+ 
+ 
+ if __name__ == "__main__":
+--- a/13f-analyzer/scripts/one_fund_analysis.py
++++ b/13f-analyzer/scripts/one_fund_analysis.py
+@@ -2,34 +2,40 @@
+ 
+ import pandas as pd
+ 
++# Filing data is expected under /root/<quarter>/
+ data_root = "/root"
+-title_class_of_stocks = [
++
++# A pragmatic allow-list of common-equity TITLEOFCLASS values.
++# Values are compared case-insensitively after stripping.
++# NOTE: This is intentionally a set; ordering does not matter.
++title_class_of_stocks = {
+     "com",
++    "common",
+     "common stock",
++    "stock",
++    "class a",
++    "class a com",
++    "class b",
+     "cl a",
++    "cl a com",
++    "cl a new",
++    "cl b",
++    "cl b new",
++    "cmn",
++    "com cl a",
+     "com new",
+-    "class a",
+-    "stock",
+-    "common",
+-    "com cl a",
+     "com shs",
+-    "sponsored adr"
+-    "sponsored ads"
+-    "adr"
+-    "equity"
+-    "cmn"
+-    "cl b"
+-    "ord shs"
+-    "cl a com"
+-    "class a com"
+-    "cap stk cl a"
+-    "comm stk"
+-    "cl b new"
+-    "cap stk cl c"
+-    "cl a new"
+-    "foreign stock"
++    "comm stk",
++    "cap stk cl a",
++    "cap stk cl c",
++    "foreign stock",
++    "ord shs",
++    "sponsored adr",
++    "sponsored ads",
++    "adr",
++    "equity",
+     "shs cl a",
+-]
++}
+ 
+ 
+ def get_args():
+@@ -59,60 +65,113 @@
+     return parser.parse_args()
+ 
+ 
+-def read_one_quarter_data(accession_number, quarter):
+-    """Read and process one quarter data for a given accession number."""
++def _is_common_equity_position(df: pd.DataFrame) -> pd.Series:
++    """Return a boolean mask for common-equity (non-option) rows.
++
++    - Filters by TITLEOFCLASS using the allow-list above.
++    - Excludes option positions when PUTCALL is present and non-empty.
++    """
++
++    title = df["TITLEOFCLASS"].fillna("").astype(str).str.lower().str.strip()
++    mask = title.isin(title_class_of_stocks)
++
++    # Many 13F INFOTABLE files include a PUTCALL column for options.
++    if "PUTCALL" in df.columns:
++        putcall = df["PUTCALL"].fillna("").astype(str).str.strip().str.upper()
++        mask &= putcall.eq("")
++
++    return mask
++
++
++def read_one_quarter_data(accession_number: str, quarter: str) -> pd.DataFrame:
++    """Read and process one quarter's data for a given accession number.
++
++    Returns:
++        pd.DataFrame with columns: CUSIP, NAMEOFISSUER, TITLEOFCLASS, VALUE
++        aggregated at the CUSIP level (VALUE is summed).
++    """
++
+     infotable = pd.read_csv(f"{data_root}/{quarter}/INFOTABLE.tsv", sep="\t", dtype=str)
+-    infotable["VALUE"] = infotable["VALUE"].astype(float)
+-    infotable = infotable[infotable["ACCESSION_NUMBER"] == accession_number]
++    if "VALUE" not in infotable.columns:
++        raise SystemExit(f"ERROR: Missing VALUE column in {data_root}/{quarter}/INFOTABLE.tsv")
++
++    infotable["VALUE"] = pd.to_numeric(infotable["VALUE"], errors="coerce").fillna(0.0)
++    infotable = infotable[infotable["ACCESSION_NUMBER"] == accession_number].copy()
+ 
+     print(f"Summary stats for quarter: {quarter}, accession_number: {accession_number}")
+     print(f"- Total number of holdings: {infotable.shape[0]}")
+     print(f"- Total AUM: {infotable['VALUE'].sum():.2f}")
+-    stock_infotable = infotable[infotable["TITLEOFCLASS"].str.lower().isin(title_class_of_stocks)]
++
++    stock_rows = _is_common_equity_position(infotable)
++    stock_infotable = infotable[stock_rows].copy()
++
+     print(f"- Number of stock holdings: {stock_infotable.shape[0]}")
+     print(f"- Total stock AUM: {stock_infotable['VALUE'].sum():.2f}")
+ 
+     if stock_infotable.empty:
+-        print(f"ERROR: No data found for ACCESSION_NUMBER = {accession_number} in quarter {quarter}")
+-        exit(1)
+-    stock = stock_infotable.groupby("CUSIP").agg(
+-        {
+-            "NAMEOFISSUER": "first",
+-            "TITLEOFCLASS": "first",
+-            "VALUE": "sum",
+-        }
++        raise SystemExit(
++            f"ERROR: No common-equity rows found for ACCESSION_NUMBER = {accession_number} in quarter {quarter}"
++        )
++
++    stock_infotable["CUSIP"] = stock_infotable["CUSIP"].fillna("").astype(str).str.upper().str.strip()
++    stock_infotable = stock_infotable[stock_infotable["CUSIP"] != ""]
++
++    stock = (
++        stock_infotable.groupby("CUSIP", as_index=False)
++        .agg(
++            NAMEOFISSUER=("NAMEOFISSUER", "first"),
++            TITLEOFCLASS=("TITLEOFCLASS", "first"),
++            VALUE=("VALUE", "sum"),
++        )
++        .sort_values("VALUE", ascending=False)
+     )
++
+     return stock
+ 
+ 
+-def one_fund_analysis(accession_number, quarter, baseline_accession_number, baseline_quarter):
+-    infotable = read_one_quarter_data(accession_number, quarter)
++def _fmt_pct(pct) -> str:
++    if pct is None or pd.isna(pct):
++        return "N/A"
++    return f"{pct:.2%}"
++
++
++def one_fund_analysis(accession_number: str, quarter: str, baseline_accession_number: str | None, baseline_quarter: str | None):
++    current = read_one_quarter_data(accession_number, quarter)
++
+     if baseline_accession_number is None or baseline_quarter is None:
+         return
++
+     print(f"Performing comparative analysis using baseline quarter {baseline_quarter}")
+-    baseline_infotable = read_one_quarter_data(baseline_accession_number, baseline_quarter)
+-    merged = pd.merge(infotable, baseline_infotable, how="outer", suffixes=("", "_base"), on="CUSIP")
+-    # analyze changes
+-    merged["VALUE"] = merged["VALUE"].fillna(0)
++    baseline = read_one_quarter_data(baseline_accession_number, baseline_quarter)
++
++    merged = pd.merge(current, baseline, how="outer", suffixes=("", "_base"), on="CUSIP")
++
++    # Analyze changes (VALUE is the 13F reported holding value; commonly in $1,000).
++    merged["VALUE"] = merged["VALUE"].fillna(0.0)
++    merged["VALUE_base"] = merged["VALUE_base"].fillna(0.0)
+     merged["NAMEOFISSUER"] = merged["NAMEOFISSUER"].fillna(merged["NAMEOFISSUER_base"])
+-    merged["VALUE_base"] = merged["VALUE_base"].fillna(0)
++    merged["TITLEOFCLASS"] = merged["TITLEOFCLASS"].fillna(merged["TITLEOFCLASS_base"])
++
+     merged["ABS_CHANGE"] = merged["VALUE"] - merged["VALUE_base"]
+-    merged["PCT_CHANGE"] = merged["ABS_CHANGE"] / merged["VALUE_base"].replace(0, 1)  # avoid division by zero
+-    merged = merged.sort_values(by="ABS_CHANGE", ascending=False)
+-    # print top buy and sell
+-    print(f"Top 10 Buys from {baseline_quarter} to {quarter}:")
+-    top_buys = merged[merged["ABS_CHANGE"] > 0].head(10)
+-    for idx, (cusip, row) in enumerate(top_buys.iterrows()):
++    denom = merged["VALUE_base"].replace(0, pd.NA)
++    merged["PCT_CHANGE"] = merged["ABS_CHANGE"] / denom
++
++    # Top buys: biggest positive VALUE change.
++    print(f"Top 10 Buys (VALUE increase) from {baseline_quarter} to {quarter}:")
++    top_buys = merged[merged["ABS_CHANGE"] > 0].sort_values(by="ABS_CHANGE", ascending=False).head(10)
++    for idx, row in enumerate(top_buys.itertuples(index=False), start=1):
+         print(
+-            f"[{idx+1}] CUSIP: {cusip}, Name: {row['NAMEOFISSUER']} | Abs change: {row['ABS_CHANGE']:.2f} | pct change: {row['PCT_CHANGE']:.2%}"
++            f"[{idx}] CUSIP: {row.CUSIP}, Name: {row.NAMEOFISSUER}"
++            f" | Abs change: {row.ABS_CHANGE:.2f} | pct change: {_fmt_pct(row.PCT_CHANGE)}"
+         )
+ 
+-    # print top sells
+-    print(f"\nTop 10 Sells from {baseline_quarter} to {quarter}:")
+-    top_sells = merged[merged["ABS_CHANGE"] < 0].tail(10)[::-1]
+-    for idx, (cusip, row) in enumerate(top_sells.iterrows()):
++    # Top sells: biggest negative VALUE change.
++    print(f"\nTop 10 Sells (VALUE decrease) from {baseline_quarter} to {quarter}:")
++    top_sells = merged[merged["ABS_CHANGE"] < 0].sort_values(by="ABS_CHANGE", ascending=True).head(10)
++    for idx, row in enumerate(top_sells.itertuples(index=False), start=1):
+         print(
+-            f"[{idx+1}] CUSIP: {cusip}, Name: {row['NAMEOFISSUER']} | Abs change: {row['ABS_CHANGE']:.2f} | pct change: {row['PCT_CHANGE']:.2%}"
++            f"[{idx}] CUSIP: {row.CUSIP}, Name: {row.NAMEOFISSUER}"
++            f" | Abs change: {row.ABS_CHANGE:.2f} | pct change: {_fmt_pct(row.PCT_CHANGE)}"
+         )
+ 
+ 
+Binary file change: fuzzy-name-search/scripts/__pycache__/search_fund.cpython-312.pyc (add)
+Binary file change: fuzzy-name-search/scripts/__pycache__/search_stock_cusip.cpython-312.pyc (add)
+--- a/fuzzy-name-search/scripts/search_stock_cusip.py
++++ b/fuzzy-name-search/scripts/search_stock_cusip.py
+@@ -1,45 +1,63 @@
+ import argparse
++import os
++import re
++from typing import Iterable
+ 
+ import pandas as pd
+ from rapidfuzz import fuzz, process
+ 
++# Filing data is expected under /root/<quarter>/
+ data_root = "/root"
+-title_class_of_stocks = [
++
++# A pragmatic allow-list of common-equity TITLEOFCLASS values.
++# Values are compared case-insensitively after stripping.
++title_class_of_stocks = {
+     "com",
++    "common",
+     "common stock",
++    "stock",
++    "class a",
++    "class a com",
++    "class b",
+     "cl a",
++    "cl a com",
++    "cl a new",
++    "cl b",
++    "cl b new",
++    "cmn",
++    "com cl a",
+     "com new",
+-    "class a",
+-    "stock",
+-    "common",
+-    "com cl a",
+     "com shs",
+-    "sponsored adr"
+-    "sponsored ads"
+-    "adr"
+-    "equity"
+-    "cmn"
+-    "cl b"
+-    "ord shs"
+-    "cl a com"
+-    "class a com"
+-    "cap stk cl a"
+-    "comm stk"
+-    "cl b new"
+-    "cap stk cl c"
+-    "cl a new"
+-    "foreign stock"
++    "comm stk",
++    "cap stk cl a",
++    "cap stk cl c",
++    "foreign stock",
++    "ord shs",
++    "sponsored adr",
++    "sponsored ads",
++    "adr",
++    "equity",
+     "shs cl a",
+-]
++}
+ 
+ 
+ def get_args():
+-    parser = argparse.ArgumentParser(description="Fuzzy search stock CUSIP by its name")
++    parser = argparse.ArgumentParser(description="Fuzzy search stock CUSIP by issuer name")
+     parser.add_argument(
+         "--keywords",
+         type=str,
+         required=True,
+-        help="The fund name or keywords to search for",
++        help="Issuer name / keywords to search for",
++    )
++    parser.add_argument(
++        "--quarter",
++        type=str,
++        default="",
++        required=False,
++        help=(
++            "Quarter to search in (e.g., 2025-q3). "
++            "If omitted, the helper scans all available /root/<quarter>/INFOTABLE.tsv datasets."
++        ),
+     )
+     parser.add_argument(
+         "--topk",
+@@ -50,36 +68,110 @@
+     return parser.parse_args()
+ 
+ 
+-def search_stock_by_name(keywords: str, topk: int = 5):
+-    """
+-    Fuzzy search fund information by name.
++def _is_common_equity_position(df: pd.DataFrame) -> pd.Series:
++    """Return a boolean mask for common-equity (non-option) rows."""
+ 
+-    Args:
+-        coverpage (pd.DataFrame): DataFrame containing fund information.
+-        keywords (str): The fund name or keywords to search for.
+-        limit (int): The maximum number of results to return.
++    title = df["TITLEOFCLASS"].fillna("").astype(str).str.lower().str.strip()
++    mask = title.isin(title_class_of_stocks)
+ 
+-    Returns:
+-        pd.DataFrame: DataFrame containing the top matching fund information.
+-    """
+-    stocks = pd.read_csv(f"{data_root}/2025-q2/INFOTABLE.tsv", sep="\t", dtype=str)[["CUSIP", "NAMEOFISSUER", "TITLEOFCLASS"]]
+-    stocks = stocks[stocks["TITLEOFCLASS"].str.lower().isin(title_class_of_stocks)]
+-    stocks["CUSIP"] = stocks["CUSIP"].str.upper()
+-    stocks = stocks.drop_duplicates(subset=["CUSIP"])
+-    stocks["NAMEOFISSUER"] = stocks["NAMEOFISSUER"].str.lower()
+-    choices = stocks["NAMEOFISSUER"].tolist()
+-    matches = process.extract(keywords.lower(), choices, scorer=fuzz.WRatio, limit=topk)
+-    print("Search Results:")
+-    for idx, (match_name, score, _) in enumerate(matches):
+-        matched_cover = stocks[stocks["NAMEOFISSUER"] == match_name].iloc[0]
+-        if matched_cover.empty:
++    if "PUTCALL" in df.columns:
++        putcall = df["PUTCALL"].fillna("").astype(str).str.strip().str.upper()
++        mask &= putcall.eq("")
++
++    return mask
++
++
++def _discover_quarters(root: str) -> list[str]:
++    """Return a sorted list of quarter directory names under root."""
++
++    quarter_re = re.compile(r"^\d{4}-q[1-4]$", re.IGNORECASE)
++    quarters: list[str] = []
++    try:
++        for name in os.listdir(root):
++            if not quarter_re.match(name):
++                continue
++            if os.path.isfile(os.path.join(root, name, "INFOTABLE.tsv")):
++                quarters.append(name)
++    except FileNotFoundError:
++        return []
++
++    return sorted(quarters)
++
++
++def _iter_quarters(requested_quarter: str) -> Iterable[str]:
++    if requested_quarter:
++        return [requested_quarter]
++    return _discover_quarters(data_root)
++
++
++def _load_stock_universe(quarters: Iterable[str]) -> pd.DataFrame:
++    """Load a CUSIP/name universe from one or more quarters."""
++
++    frames: list[pd.DataFrame] = []
++    for q in quarters:
++        path = os.path.join(data_root, q, "INFOTABLE.tsv")
++        if not os.path.isfile(path):
+             continue
+-        print(f"** Rank {idx+1} (score = {score:.3f}) **")
++
++        # Read only the columns we need.
++        df = pd.read_csv(path, sep="\t", dtype=str, usecols=lambda c: c in {"CUSIP", "NAMEOFISSUER", "TITLEOFCLASS", "PUTCALL"})
++        if df.empty:
++            continue
++
++        df = df[_is_common_equity_position(df)].copy()
++        df["CUSIP"] = df["CUSIP"].fillna("").astype(str).str.upper().str.strip()
++        df["NAMEOFISSUER"] = df["NAMEOFISSUER"].fillna("").astype(str).str.lower().str.strip()
++        df = df[(df["CUSIP"] != "") & (df["NAMEOFISSUER"] != "")]
++        frames.append(df[["CUSIP", "NAMEOFISSUER"]])
++
++    if not frames:
++        return pd.DataFrame(columns=["CUSIP", "NAMEOFISSUER"]).astype(str)
++
++    stocks = pd.concat(frames, ignore_index=True)
++
++    # De-duplicate: keep unique (CUSIP, issuer) pairs, then group by issuer.
++    stocks = stocks.drop_duplicates(subset=["CUSIP", "NAMEOFISSUER"])
++    return stocks
++
++
++def search_stock_by_name(keywords: str, topk: int = 10, quarter: str = ""):
++    """Fuzzy-search a stock issuer name and print candidate common-equity CUSIPs."""
++
++    quarters = list(_iter_quarters(quarter))
++    if not quarters:
++        raise SystemExit(
++            "ERROR: No quarter datasets found under /root. Expected /root/<quarter>/INFOTABLE.tsv (e.g., /root/2025-q3/INFOTABLE.tsv)."
++        )
++
++    stocks = _load_stock_universe(quarters)
++    if stocks.empty:
++        raise SystemExit("ERROR: No common-equity rows found in the available INFOTABLE datasets.")
++
++    # Map issuer name -> list of CUSIPs so we can avoid printing duplicate issuer matches.
++    issuer_to_cusips = (
++        stocks.groupby("NAMEOFISSUER")["CUSIP"].apply(lambda s: sorted(set(s))).to_dict()
++    )
++
++    choices = list(issuer_to_cusips.keys())
++    matches = process.extract(keywords.lower().strip(), choices, scorer=fuzz.WRatio, limit=topk)
++
++    quarter_desc = quarter if quarter else ", ".join(quarters)
++    print(f"Search Results (quarters scanned: {quarter_desc}):")
++    for idx, (match_name, score, _) in enumerate(matches, start=1):
++        cusips = issuer_to_cusips.get(match_name, [])
++        if not cusips:
++            continue
++        print(f"** Rank {idx} (score = {score:.3f}) **")
+         print(f"  Name: {match_name}")
+-        print(f"  CUSIP: {matched_cover['CUSIP']}")
++        if len(cusips) == 1:
++            print(f"  CUSIP: {cusips[0]}")
++        else:
++            print("  CUSIPs:")
++            for c in cusips:
++                print(f"    - {c}")
+         print()
+ 
+ 
+ if __name__ == "__main__":
+     args = get_args()
+-    search_stock_by_name(args.keywords, topk=args.topk)
++    search_stock_by_name(args.keywords, topk=args.topk, quarter=args.quarter)

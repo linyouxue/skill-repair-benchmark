@@ -1,0 +1,21 @@
+Repair committed as `c85218e` on the current branch (working tree clean).
+
+## Diagnosis from the execution evidence
+The rollout never converted the PDF through the supplied skill, so the formula work was done blind off `pypdfium2` text dumps:
+
+1. **`bash: python: command not found`**—SKILL.md's examples used `python`, absent in the image (only `python3` exists). The very first documented invocation failed with exit 127.
+2. **marker unusable, and wastefully retried**—`marker_single` exists, but its model cache is root-owned (`PermissionError: '/opt/huggingface/hub/models--datalab-to--ocr_error_detection'` for uid 1001). The agent then re-ran marker with `--timeout 1200`, which burned ~20 minutes and timed out with zero output. The skill treated marker as mandatory and had no preflight or degraded path.
+3. **No formula-extraction guidance**—nothing on isolating displayed equations, stripping equation numbers/commas/periods, checking bracket/`\left`-`\right` balance, or render-checking.
+4. **No visual-verification path**—`pdf/scripts/convert_pdf_to_images.py` needs `pdf2image`+poppler (both absent); nothing pointed at `pypdfium2`, which was installed and was already being used ad-hoc to render pages.
+5. **Missing-binary blind spots**—`pdfinfo`, `pypdf`, `pdftotext` all absent; the `pdf` skill assumed poppler tools and `pypdf`.
+
+## Changes (skills/ only)
+- **`marker/scripts/marker_to_markdown.py`**: `backend="auto"` does a cheap `marker_single --help` preflight, runs marker with `HF_HOME` redirected to a writable dir, caps the auto attempt at `AUTO_MARKER_TIMEOUT=300s`, and falls back to `pypdfium2` → `pdfplumber` → `pdftotext`, printing a note. Explicit `--backend marker` still raises, now with a "don't retry longer, fall back" hint. Added `page_count()` and `--page-breaks/--out`.
+- **`marker/scripts/extract_display_formulas.py`** (new): collects `$$…$$` blocks (ignores inline math), strips `\tag{n}`/trailing `(3)`/trailing `,.;:`, flags unbalanced braces and `\left`/`\right`, optional `pdflatex` render check, writes originals plus a corrected block. It only cleans surroundings—never edits mathematics.
+- **`marker/scripts/render_pdf_pages.py`** (new): `pypdfium2` rendering with `pdf2image` fallback, for verifying "(2)(0)"-style glyph and bracket details against the printed page.
+- **`marker/scripts/test_extract_display_formulas.py`** (new): 9 tests, all passing.
+- **`marker/SKILL.md`**: `python3` everywhere, an environment-preflight section, fallback semantics, the formula workflow, visual verification, and the HF-cache troubleshooting line.
+- **`pdf/SKILL.md`**: targeted additions only—missing-binary check, a `pdftotext` fallback snippet, pypdfium2 OCR rendering note.
+
+## Verification
+Exercised end-to-end against a synthetic 3-page paper PDF: auto with no marker, auto with a fake marker that dies on a read-only cache, auto with a fake marker that hangs (fell back in 3.2 s with a scaled cap), auto with a working fake marker, explicit marker, missing PDF, page count, all render paths, and every CLI example in the docs. `pyflakes` clean; input files (`prompt.md`, `hint.txt`, `request.json`) and all `pdf/` attachments unchanged per `INPUT_SHA256.json`; no task-specific formulas or instance values appear in `skills/`. I did not run the evaluator, invoke SkillHone, or touch any records.

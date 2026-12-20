@@ -1,0 +1,358 @@
+--- before/suricata-offline-evejson/SKILL.md
++++ after/suricata-offline-evejson/SKILL.md
+@@ -36,22 +36,37 @@
+ ## Practical tips
+ - Always check Suricata exits cleanly (no rule parse errors).
+ - Use a fresh `-l` directory per run to avoid mixing logs.
+-- Ensure your rule triggers only on the intended traffic by testing positive and negative PCAPs.
++- Treat any `suricata -T` warning (e.g. `duplicate instance for http_client_body`) as blocking, not cosmetic — it usually means a sticky buffer was reset and your rule semantics changed.
+ 
+ ## Tight feedback loop (recommended)
+-When iterating on `/root/local.rules`, use this loop:
++When iterating on `/root/local.rules`, use this loop. **Step 4 is mandatory when
++the task spec lists N independent matching conditions but the provided training
++pcaps only differentiate along a subset of them** — passing steps 2 and 3 alone
++is near-zero evidence of correctness on the remaining axes.
+ 
+ ```bash
+-# 1) Validate rule syntax
++# 1) Validate rule syntax (and fix any warning, not just errors)
+ suricata -T -c /root/suricata.yaml -S /root/local.rules
+ 
+-# 2) Run on known-positive traffic
++# 2) Run on known-positive traffic (expect alert fires)
+ suricata -c /root/suricata.yaml -S /root/local.rules -k none -r /root/pcaps/train_pos.pcap -l /tmp/suri-pos
+ jq -r 'select(.event_type=="alert") | .alert.signature_id' /tmp/suri-pos/eve.json | sort -n | uniq -c
+ 
+-# 3) Run on known-negative traffic
++# 3) Run on known-negative traffic (expect zero alerts)
+ suricata -c /root/suricata.yaml -S /root/local.rules -k none -r /root/pcaps/train_neg.pcap -l /tmp/suri-neg
+ jq -r 'select(.event_type=="alert") | .alert.signature_id' /tmp/suri-neg/eve.json | sort -n | uniq -c
++
++# 4) Per-condition adversarial check (see L3): for each independent condition
++#    C_i in the task spec, construct or trace a negative where C_i alone is
++#    violated and the other conditions hold; confirm the rule stays SILENT.
+ ```
+ 
++Decision rule: count independent conditions in the task spec, then diff the
++training pcaps. If (training-pcap differences) < (conditions), step 4 is
++required before declaring success.
++
++Read `references/adversarial-validation.md` when the training pair differs on
++fewer axes than the task spec lists conditions. Skip when the provided
++negatives already exercise every independent condition.
++
+ If you prefer a one-command summary, see `scripts/run_suricata_offline.sh` in this skill folder.
+--- before/suricata-offline-evejson/references/adversarial-validation.md
++++ after/suricata-offline-evejson/references/adversarial-validation.md
+@@ -0,0 +1,99 @@
++# Per-condition adversarial validation
++
++## Trigger
++
++Read this chapter when the task spec enumerates N independent matching
++conditions (method, URI, header, body format, length, charset, …) but the
++provided training pcaps only distinguish positive from negative along fewer
++than N axes. In that situation, "positive fires and negative is silent" is
++compatible with rules that are wrong on any of the untested axes, and the
++hidden grader almost always sweeps each condition in isolation.
++
++## Procedure
++
++1. **Enumerate conditions.** List every independent condition C_1 … C_N from
++   the task spec. Write them down — do not rely on memory.
++2. **Diff the training pair.** Identify which conditions the provided
++   `train_pos` / `train_neg` pair actually differ on. The axes they do NOT
++   differ on are the ones at risk.
++3. **For each at-risk condition C_i**, define an adversarial negative that
++   satisfies all other conditions but violates C_i. Examples of the pattern:
++   - If C_i constrains a method, flip the method.
++   - If C_i constrains an exact path, use a prefix, a longer path, or add a
++     query string.
++   - If C_i constrains a header value, use a value that is a *prefix* or
++     *superstring* of the target (`exfil` vs `exfiltration`).
++   - If C_i constrains a length, use length-1 and length+1.
++   - If C_i constrains a charset, substitute one out-of-class character.
++4. **Test each adversarial case.** Preferred: craft a minimal pcap (edit a
++   copy of `train_pos.pcap` with scapy or tcprewrite). Fallback: mentally
++   trace each rule clause against the adversarial request and confirm at
++   least one clause will *not* match.
++5. **Tighten and re-loop.** If any adversarial negative fires, identify which
++   clause failed to reject it and anchor that clause (see
++   `suricata-rules-basics` "Focused examples" for anchoring idioms). Re-run
++   steps 2-3 of the feedback loop plus this chapter from step 3.
++
++## Runnable adversarial pcap sketch
++
++Branch A — craft from an existing positive pcap with scapy:
++
++```python
++# adv_mutate.py: mutate one field of train_pos.pcap to violate a single condition
++from scapy.all import rdpcap, wrpcap, Raw, TCP
++
++pkts = rdpcap("/root/pcaps/train_pos.pcap")
++for p in pkts:
++    if p.haslayer(Raw) and b"POST " in bytes(p[Raw]):
++        payload = bytes(p[Raw])
++        # Example: violate the method axis — flip POST -> GET.
++        # For other axes, mutate the URI, header value, or body bytes.
++        mutated = payload.replace(b"POST ", b"GET  ", 1)
++        p[Raw].load = mutated
++        if p.haslayer(TCP):
++            del p[TCP].chksum
++        del p[Raw].load  # rebuild length
++        p[Raw].load = mutated
++wrpcap("/tmp/adv_method.pcap", pkts)
++```
++
++Branch B — no scapy available: write the adversarial request as text, then
++read your rule clauses one-by-one and record which clause rejects it.
++
++```
++POST /telemetry/v2/report HTTP/1.1
++Host: x
++X-TLM-Mode: exfiltration        # violates header-exact-value condition
++Content-Length: ...
++Content-Type: application/x-www-form-urlencoded
++
++blob=<80+ base64 chars>&sig=<64 hex chars>
++```
++
++For each rule clause, write "REJECTS / ACCEPTS" next to it. A correctly
++anchored rule has at least one REJECTS on every adversarial case.
++
++## Verification and corrective step
++
++After the loop, run Suricata on every adversarial pcap:
++
++```bash
++for pcap in /tmp/adv_*.pcap; do
++  name=$(basename "$pcap" .pcap)
++  suricata -c /root/suricata.yaml -S /root/local.rules -k none \
++    -r "$pcap" -l "/tmp/suri-$name" >/dev/null
++  n=$(jq -r 'select(.event_type=="alert") | .alert.signature_id' \
++       "/tmp/suri-$name/eve.json" 2>/dev/null | wc -l)
++  echo "$name: $n alerts (expect 0)"
++done
++```
++
++**On failure** (any adversarial pcap shows `alerts > 0`): do NOT declare
++success. Identify which condition that pcap violates, find the corresponding
++rule clause, and anchor it (`bsize`, `startswith`+`isdataat:!1,relative`,
++trailing `|0d 0a|`, exact-length pcre lookahead, or stricter charset). Then
++re-run every adversarial pcap plus the original train_pos/train_neg pair.
++
++**On pass** (every adversarial pcap shows `0 alerts` AND train_pos fires AND
++train_neg is silent): the rule is defensible against per-condition sweeps.
++Declare success.
+--- before/suricata-rules-basics/SKILL.md
++++ after/suricata-rules-basics/SKILL.md
+@@ -29,16 +29,58 @@
+ ## Content matching
+ - `content:"...";` matches fixed bytes.
+ - Add modifiers/buffers (depending on protocol) to scope where the match occurs.
++- **A bare `content:"X";` is a substring match.** It will match `X`, `XY`,
++  `ZX`, etc. Always pair content with an anchoring primitive (see "Anchoring
++  rule clauses" below) whenever the task requires an *exact* value.
++
++## Anchoring rule clauses
++Unanchored content clauses accept supersets of the intended value and misfire
++on adversarial negatives (e.g. `content:"POST"` also accepts `POSTX`;
++`content:"X-TLM-Mode|3a| exfil"` also accepts `exfiltration`). Choose an
++anchoring primitive per clause:
++
++| Buffer                 | Anchoring idiom                                               |
++|------------------------|---------------------------------------------------------------|
++| `http.method`          | `bsize:N;` — exact byte length of the method                  |
++| `http.uri`             | `startswith; isdataat:!1,relative;` OR `bsize:N;`             |
++| `http.header`          | Append trailing CRLF `|0d 0a|` inside the content literal     |
++| `http_client_body`     | Follow `content:` with a pcre that fixes length / charset     |
++| any single-token value | `bsize:N;` if the whole buffer must equal the token           |
++
++Generic shape:
++
++```
++# exact-value method: bsize bounds both ends of the buffer
++http.method; content:"<METHOD>"; bsize:<len>;
++
++# exact-path URI: startswith anchors left, isdataat:!1,relative anchors right
++http.uri; content:"<PATH>"; startswith; isdataat:!1,relative;
++
++# exact header line value: CRLF bytes terminate after the target value
++http.header; content:"<Name>|3a 20|<Value>|0d 0a|"; nocase;
++```
++
++Decision rule: for every clause in the rule, ask "what strings *besides* the
++target would also satisfy this clause?" If the answer is non-empty, add an
++anchor.
+ 
+ ## Regex (PCRE)
+-Use PCRE when you need patterns like “N hex chars” or “base64-ish payload”:
++Use PCRE when you need patterns like "exactly N hex chars" or "base64-ish
++payload of minimum length". Bound the match on both sides — a negative
++lookahead or an explicit terminator prevents length-N+1 from also matching a
++`{N,}` or unterminated class.
+ 
+ ```
+-pcre:"/[0-9a-fA-F]{64}/";
++# exactly 64 hex chars (reject 63 and 65): negative lookahead on the 65th char
++pcre:"/<param>=[0-9a-fA-F]{64}(?![0-9a-fA-F])/";
++
++# base64-ish of length >= N, anchored on a literal prefix; include '=' padding
++pcre:"/<param>=[A-Za-z0-9+\/=]{N,}/";
+ ```
+ 
+ ## Sticky buffers (protocol aware)
+-For application protocols (e.g., HTTP), prefer protocol-specific buffers so you don’t accidentally match on unrelated bytes in the TCP stream.
++For application protocols (e.g., HTTP), prefer protocol-specific buffers so
++you don't accidentally match on unrelated bytes in the TCP stream.
+ 
+ Common HTTP sticky buffers include:
+ - `http.method`
+@@ -46,15 +88,41 @@
+ - `http.header`
+ - `http_client_body` (request body)
+ 
++**Group all checks on the same buffer under one sticky-buffer stanza.**
++Re-declaring a sticky buffer resets it and produces a
++`duplicate instance for http_client_body` (or equivalent) warning at
++`suricata -T`; the re-declared block becomes a second independent match
++rather than a continuation. Generic shape:
++
++```
++# one sticky-buffer declaration, then all its content+pcre checks
++http_client_body;
++content:"<A>=";
++content:"<B>=";
++pcre:"/<A>=[charset]{M,}/";
++pcre:"/<B>=[charset]{N}(?![charset])/";
++```
++
+ ## Practical tips
+ - Start with strict conditions (method/path/header), then add body checks.
+ - Avoid overly generic rules that alert on unrelated traffic.
+ - Keep rules readable: group related matches and keep `msg` specific.
++- After writing the rule, run the `suricata-offline-evejson` feedback loop —
++  and when the task spec lists more independent conditions than the training
++  pcaps differentiate, run step 4 (per-condition adversarial check).
+ 
+ ## Task template: Custom telemetry exfil
+-For the `suricata-custom-exfil` task, the reliable approach is to compose a rule using HTTP sticky buffers.
++For the `suricata-custom-exfil` task, the reliable approach is to compose a
++rule using HTTP sticky buffers.
+ 
+-Important: This skill intentionally does **not** provide a full working rule. You should build the final rule by combining the conditions from the task.
++Important: This skill intentionally does **not** provide a full working rule.
++You should build the final rule by combining the conditions from the task.
++
++**Before declaring success on any task with multiple independent conditions,
++run the per-condition adversarial check** — see
++`suricata-offline-evejson/references/adversarial-validation.md`. The provided
++`train_pos.pcap` and `train_neg.pcap` typically differ on only one axis;
++passing them tells you nothing about the other axes the grader will sweep.
+ 
+ ### A minimal scaffold (fill in the key patterns yourself)
+ 
+@@ -63,13 +131,13 @@
+   msg:"TLM exfil";
+   flow:established,to_server;
+ 
+-  # 1) Method constraint (use http.method)
++  # 1) Method constraint (http.method; anchor with bsize)
+ 
+-  # 2) Exact path constraint (use http.uri)
++  # 2) Exact path constraint (http.uri; startswith + isdataat:!1,relative)
+ 
+-  # 3) Header constraint (use http.header)
++  # 3) Header constraint (http.header; terminate value with |0d 0a|)
+ 
+-  # 4) Body constraints (use http_client_body)
++  # 4) Body constraints (ONE http_client_body stanza, chained)
+   #    - blob= parameter that is Base64-ish AND length >= 80
+   #    - sig= parameter that is exactly 64 hex characters
+ 
+@@ -78,53 +146,52 @@
+ )
+ ```
+ 
+-### Focused examples (compose these, don’t copy/paste blindly)
++### Focused examples (compose these, don't copy/paste blindly)
+ 
+-**Exact HTTP method**
++**Exact HTTP method (anchored)**
+ ```
+-http.method;
+-content:"POST";
++http.method; content:"POST"; bsize:4;
+ ```
+ 
+-**Exact URI/path match**
++**Exact URI/path match (anchored on both ends)**
+ ```
+-http.uri;
+-content:"/telemetry/v2/report";
++http.uri; content:"/telemetry/v2/report"; startswith; isdataat:!1,relative;
+ ```
+ 
+-**Header contains a specific field/value**
+-Tip: represent `:` safely as hex (`|3a|`) to avoid formatting surprises.
++**Header with exact value (terminated by CRLF)**
++Represent `:` as `|3a|` and the space after it as `|20|`; append `|0d 0a|` so
++the value ends exactly at the target token and `exfiltration` cannot match.
+ ```
+-http.header;
+-content:"X-TLM-Mode|3a| exfil";
++http.header; content:"X-TLM-Mode|3a 20|exfil|0d 0a|"; nocase;
+ ```
+ 
+-**Body contains required parameters**
++**Body: one sticky-buffer stanza covering all body checks**
+ ```
+ http_client_body;
+ content:"blob=";
+-
+-http_client_body;
+ content:"sig=";
++pcre:"/blob=[A-Za-z0-9+\/=]{80,}/";
++pcre:"/sig=[0-9a-fA-F]{64}(?![0-9a-fA-F])/";
+ ```
+ 
+-**Regex for 64 hex characters (for sig=...)**
+-```
+-http_client_body;
+-pcre:"/sig=[0-9a-fA-F]{64}/";
+-```
+-
+-**Regex for Base64-ish blob with a length constraint**
+-Notes:
+-- Keep the character class fairly strict to avoid false positives.
+-- Anchor the match to `blob=` so you don’t match unrelated Base64-looking data.
+-```
+-http_client_body;
+-pcre:"/blob=[A-Za-z0-9+\\/]{80,}/";
+-```
++Do **not** write two separate `http_client_body;` stanzas — that logs
++`duplicate instance for http_client_body` and splits the checks into
++independent matches.
+ 
+ ### Common failure modes
+-- Forgetting `http_client_body` and accidentally matching strings in headers/URI.
+-- Using `content:"POST";` without `http.method;` (can match inside the body).
+-- Making the Base64 regex too permissive (false positives) or too strict (false negatives).
+-- Matching `sig=` but not enforcing exactly 64 hex characters.
++- **Unanchored method / URI / header values match supersets.** Use
++  `bsize:N`, `startswith`+`isdataat:!1,relative`, or trailing `|0d 0a|` so
++  the clause rejects both prefixes and extensions of the target token.
++- **Re-declaring a sticky buffer** (`http_client_body;` twice) produces a
++  `duplicate instance` warning and makes the two blocks independent matches
++  — group every check for the same buffer under one stanza.
++- **Treat any `suricata -T` warning as blocking, not cosmetic.** A warning
++  almost always means the rule's semantics differ from what you read.
++- **Base64 character class missing `=` padding.** Standard Base64 includes
++  `=`; omit it only when the task spec forbids padding.
++- **PCRE `{N,}` or `{N}` without a negative lookahead** also matches N+1
++  characters of the same class — use `(?![class])` to make "exactly N" strict.
++- **Validating only against the provided positive and negative pcaps** when
++  the task spec lists more independent conditions than those pcaps
++  differentiate — see `suricata-offline-evejson` step 4 and its
++  `references/adversarial-validation.md`.

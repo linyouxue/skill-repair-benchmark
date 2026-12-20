@@ -1,0 +1,498 @@
+--- a/13f-analyzer/SKILL.md
++++ b/13f-analyzer/SKILL.md
+@@ -27,10 +27,13 @@
+ Use the *correct* printed metric for the question you are answering:
+ 
+ - **AUM / total reported value of the filing**: use `- Total AUM` (the sum of `VALUE` across all `INFOTABLE` rows for that accession number in that quarter).
+-- **“How many stocks are held” / number of stock positions**: use `- Unique stock CUSIPs (TITLEOFCLASS-filtered)`.
+-  This is the count of **distinct CUSIPs after applying the helper’s conservative `TITLEOFCLASS` stock filter, excluding option rows where `PUTCALL` is set, and grouping by CUSIP**. Do **not** use the raw `INFOTABLE` line count, since filings can contain multiple rows per issuer (and non-stock/option lines) that would inflate the “number of stocks”.
++- **“How many stocks are held” / number of positions in the filing**: use `- Total unique CUSIPs (all holdings)`.
+ 
+-  If you explicitly need to include option rows, rerun the helper with `--include_options` and use that output instead.
++  This is the count of **distinct CUSIPs reported for the accession number in that quarter**, deduplicated across repeated lines. Prefer this metric for generic questions like “How many stocks/holdings does the fund report?”, because it matches the common “number of positions” interpretation.
++
++  Do **not** use the raw `INFOTABLE` line count (`- Total holdings rows`): filings can contain multiple rows per CUSIP (or non-stock/option lines), which would inflate the apparent “number of stocks”.
++
++  If the question explicitly asks for **common-equity stock positions only**, use `- Unique stock CUSIPs (TITLEOFCLASS-filtered)` instead (conservative `TITLEOFCLASS` stock filter). By default the helper excludes option rows where `PUTCALL` is set; to include options, rerun with `--include_options` and use that output instead.
+ 
+ ### Analyze the change of holdings of a particular fund in between two quarters:
+ 
+--- a/13f-analyzer/scripts/holding_analysis.py
++++ b/13f-analyzer/scripts/holding_analysis.py
+@@ -1,8 +1,12 @@
+ import argparse
++import csv
++import os
++from pathlib import Path
++from typing import Any
+ 
+-import pandas as pd
+-
+-DATA_ROOT = "/root"
++# Default data location is /root/<quarter> as used by the task downloads.
++# Allow overriding for local testing via an environment variable.
++DATA_ROOT = os.environ.get("SEC13F_DATA_ROOT", "/root")
+ 
+ # Keep this list aligned with one_fund_analysis.py. It defines the conservative
+ # stock-selection semantics for this skill.
+@@ -51,76 +55,103 @@
+     return parser.parse_args()
+ 
+ 
+-def _normalize_titleofclass(series: pd.Series) -> pd.Series:
+-    return series.fillna("").astype(str).str.strip().str.lower()
++def _normalize_titleofclass(value: Any) -> str:
++    return str(value or "").strip().lower()
+ 
+ 
+-def _is_blank(series: pd.Series) -> pd.Series:
+-    # Treat NaN and whitespace as blank.
+-    return series.isna() | (series.astype(str).str.strip() == "")
++def _is_blank(value: Any) -> bool:
++    if value is None:
++        return True
++    return str(value).strip() == ""
+ 
+ 
+-def topk_managers(cusip: str, quarter: str, topk: int, include_options: bool = False) -> pd.DataFrame:
++def _parse_value(value: Any, *, path: Path) -> float:
++    raw = "" if value is None else str(value).strip()
++    if raw == "":
++        return 0.0
++    try:
++        return float(raw)
++    except ValueError as exc:
++        raise SystemExit(f"ERROR: Could not parse VALUE='{raw}' as float in {path}") from exc
++
++
++def topk_managers(cusip: str, quarter: str, topk: int, include_options: bool = False) -> list[dict[str, Any]]:
+     """Find top-k fund managers holding the given stock CUSIP in the specified quarter.
+ 
+     Ranking metric: sum(VALUE) by ACCESSION_NUMBER after applying a conservative
+     common-equity filter.
+ 
+     Returns:
+-        DataFrame with columns: ACCESSION_NUMBER, FILINGMANAGER_NAME, TOTAL_VALUE.
++        List of dict rows with keys: ACCESSION_NUMBER, TOTAL_VALUE, FILINGMANAGER_NAME (optional).
+     """
+     cusip = cusip.strip().upper()
+ 
+-    infotable_path = f"{DATA_ROOT}/{quarter}/INFOTABLE.tsv"
+-    infotable = pd.read_csv(infotable_path, sep="\t", dtype=str)
++    infotable_path = Path(DATA_ROOT) / quarter / "INFOTABLE.tsv"
++    if not infotable_path.exists():
++        raise SystemExit(f"ERROR: INFOTABLE.tsv not found at {infotable_path}")
+ 
+-    required_cols = {"CUSIP", "ACCESSION_NUMBER", "VALUE", "TITLEOFCLASS"}
+-    missing = required_cols - set(infotable.columns)
+-    if missing:
+-        raise SystemExit(f"ERROR: Missing columns {sorted(missing)} in {infotable_path}")
++    # Aggregate holdings for this CUSIP by accession number.
++    totals: dict[str, float] = {}
+ 
+-    infotable["CUSIP"] = infotable["CUSIP"].fillna("").astype(str).str.strip().str.upper()
+-    infotable["VALUE"] = pd.to_numeric(infotable["VALUE"], errors="coerce")
++    with infotable_path.open("r", newline="", encoding="utf-8") as f:
++        reader = csv.DictReader(f, delimiter="\t")
++        if not reader.fieldnames:
++            raise SystemExit(f"ERROR: Empty or malformed TSV at {infotable_path}")
+ 
+-    holding_details = infotable[infotable["CUSIP"] == cusip].copy()
+-    if holding_details.empty:
+-        raise SystemExit(f"ERROR: No rows found for CUSIP = {cusip} in {infotable_path}")
++        required_cols = {"CUSIP", "ACCESSION_NUMBER", "VALUE", "TITLEOFCLASS"}
++        missing = required_cols - set(reader.fieldnames)
++        if missing:
++            raise SystemExit(f"ERROR: Missing columns {sorted(missing)} in {infotable_path}")
+ 
+-    # Apply the same conservative stock filter used by one_fund_analysis.
+-    holding_details = holding_details[_normalize_titleofclass(holding_details["TITLEOFCLASS"]).isin(TITLE_CLASS_OF_STOCKS)]
++        for row in reader:
++            row_cusip = str(row.get("CUSIP", "") or "").strip().upper()
++            if row_cusip != cusip:
++                continue
+ 
+-    # Exclude options by default when the PUTCALL column exists.
+-    if not include_options and "PUTCALL" in holding_details.columns:
+-        holding_details = holding_details[_is_blank(holding_details["PUTCALL"])]
++            # Apply the same conservative stock filter used by one_fund_analysis.
++            if _normalize_titleofclass(row.get("TITLEOFCLASS")) not in TITLE_CLASS_OF_STOCKS:
++                continue
+ 
+-    if holding_details.empty:
++            # Exclude options by default when the PUTCALL column exists.
++            if not include_options and "PUTCALL" in row and not _is_blank(row.get("PUTCALL")):
++                continue
++
++            accession = str(row.get("ACCESSION_NUMBER", "") or "").strip()
++            if accession == "":
++                continue
++
++            totals[accession] = totals.get(accession, 0.0) + _parse_value(row.get("VALUE"), path=infotable_path)
++
++    if not totals:
+         raise SystemExit(
+             f"ERROR: No stock holdings remain for CUSIP = {cusip} in {quarter} after applying the stock/option filters"
+         )
+ 
+-    ranked = (
+-        holding_details.groupby("ACCESSION_NUMBER", as_index=False)
+-        .agg(
+-            TOTAL_VALUE=("VALUE", "sum"),
+-        )
+-        .sort_values("TOTAL_VALUE", ascending=False)
+-        .head(topk)
+-    )
++    ranked = [
++        {
++            "ACCESSION_NUMBER": accession,
++            "TOTAL_VALUE": total_value,
++        }
++        for accession, total_value in totals.items()
++    ]
++    ranked.sort(key=lambda r: r["TOTAL_VALUE"], reverse=True)
++    ranked = ranked[: max(int(topk), 0)]
+ 
+     # Join manager names from COVERPAGE for convenience.
+-    coverpage_path = f"{DATA_ROOT}/{quarter}/COVERPAGE.tsv"
+-    try:
+-        coverpage = pd.read_csv(coverpage_path, sep="\t", dtype=str)
+-        if {"ACCESSION_NUMBER", "FILINGMANAGER_NAME"}.issubset(coverpage.columns):
+-            cover_cols = ["ACCESSION_NUMBER", "FILINGMANAGER_NAME"]
+-            if "ISAMENDMENT" in coverpage.columns:
+-                cover_cols.append("ISAMENDMENT")
+-            coverpage = coverpage[cover_cols].drop_duplicates(subset=["ACCESSION_NUMBER"], keep="first")
+-            ranked = ranked.merge(coverpage, on="ACCESSION_NUMBER", how="left")
+-        else:
+-            ranked["FILINGMANAGER_NAME"] = pd.NA
+-    except FileNotFoundError:
+-        ranked["FILINGMANAGER_NAME"] = pd.NA
++    coverpage_path = Path(DATA_ROOT) / quarter / "COVERPAGE.tsv"
++    accession_to_manager: dict[str, str] = {}
++    if coverpage_path.exists():
++        with coverpage_path.open("r", newline="", encoding="utf-8") as f:
++            reader = csv.DictReader(f, delimiter="\t")
++            if reader.fieldnames and {"ACCESSION_NUMBER", "FILINGMANAGER_NAME"}.issubset(reader.fieldnames):
++                for row in reader:
++                    accession = str(row.get("ACCESSION_NUMBER", "") or "").strip()
++                    if accession == "" or accession in accession_to_manager:
++                        continue
++                    accession_to_manager[accession] = str(row.get("FILINGMANAGER_NAME", "") or "").strip()
++
++    for row in ranked:
++        row["FILINGMANAGER_NAME"] = accession_to_manager.get(row["ACCESSION_NUMBER"], "")
+ 
+     return ranked
+ 
+@@ -129,15 +160,12 @@
+     args = get_args()
+     ranked = topk_managers(args.cusip, args.quarter, args.topk, include_options=args.include_options)
+ 
+-    print(f"Top-{ranked.shape[0]} fund managers holding CUSIP {args.cusip.strip().upper()} in quarter {args.quarter}:")
+-    for idx, row in enumerate(ranked.itertuples(index=False), start=1):
+-        accession_number = row.ACCESSION_NUMBER
+-        total_value = float(row.TOTAL_VALUE)
+-        manager_name = getattr(row, "FILINGMANAGER_NAME", None)
+-        if manager_name is None or (isinstance(manager_name, float) and pd.isna(manager_name)) or pd.isna(manager_name):
+-            manager_part = "(manager name unavailable)"
+-        else:
+-            manager_part = str(manager_name)
++    print(f"Top-{len(ranked)} fund managers holding CUSIP {args.cusip.strip().upper()} in quarter {args.quarter}:")
++    for idx, row in enumerate(ranked, start=1):
++        accession_number = row["ACCESSION_NUMBER"]
++        total_value = float(row["TOTAL_VALUE"])
++        manager_name = row.get("FILINGMANAGER_NAME", "")
++        manager_part = manager_name if manager_name else "(manager name unavailable)"
+         print(f"Rank {idx}: {manager_part} | accession number = {accession_number} | Holding value = {total_value:.2f}")
+ 
+ 
+--- a/13f-analyzer/scripts/one_fund_analysis.py
++++ b/13f-analyzer/scripts/one_fund_analysis.py
+@@ -1,8 +1,14 @@
+ import argparse
+-
+-import pandas as pd
+-
+-DATA_ROOT = "/root"
++import csv
++import math
++import os
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++# Default data location is /root/<quarter> as used by the task downloads.
++# Allow overriding for local testing via an environment variable.
++DATA_ROOT = os.environ.get("SEC13F_DATA_ROOT", "/root")
+ 
+ # NOTE: This list defines the stock-selection semantics for the skill.
+ # Keep it conservative and do not broaden silently.
+@@ -35,7 +41,7 @@
+ }
+ 
+ 
+-def get_args():
++def get_args() -> argparse.Namespace:
+     parser = argparse.ArgumentParser(description="Analyze grouped fund holdings information")
+     parser.add_argument(
+         "--accession_number",
+@@ -70,76 +76,132 @@
+     return parser.parse_args()
+ 
+ 
+-def _normalize_titleofclass(series: pd.Series) -> pd.Series:
+-    # dtype=str read still allows NaN; normalize defensively.
+-    return series.fillna("").astype(str).str.strip().str.lower()
+-
+-
+-def _is_blank(series: pd.Series) -> pd.Series:
+-    # Treat NaN and whitespace as blank.
+-    return series.isna() | (series.astype(str).str.strip() == "")
+-
+-
+-def read_one_quarter_data(accession_number: str, quarter: str, include_options: bool = False) -> pd.DataFrame:
++def _normalize_titleofclass(value: Any) -> str:
++    return str(value or "").strip().lower()
++
++
++def _is_blank(value: Any) -> bool:
++    # Treat None and whitespace as blank.
++    return value is None or str(value).strip() == ""
++
++
++def _parse_value(value: Any, *, path: Path) -> float:
++    raw = "" if value is None else str(value).strip()
++    if raw == "":
++        return 0.0
++    try:
++        return float(raw)
++    except ValueError as exc:
++        raise SystemExit(f"ERROR: Could not parse VALUE='{raw}' as float in {path}") from exc
++
++
++@dataclass
++class Holding:
++    cusip: str
++    nameofissuer: str
++    titleofclass: str
++    value: float
++
++
++def read_one_quarter_data(accession_number: str, quarter: str, include_options: bool = False) -> dict[str, Holding]:
+     """Read and process one quarter stock holdings for a given accession number.
+ 
+-    Returns a DataFrame with columns: CUSIP, NAMEOFISSUER, TITLEOFCLASS, VALUE.
+-    VALUE is aggregated (summed) by CUSIP after applying the stock TITLEOFCLASS
+-    filter.
++    Returns a dict keyed by CUSIP with aggregated (summed) VALUE after applying
++    the conservative stock TITLEOFCLASS filter.
+ 
+     By default, rows with a non-blank PUTCALL (options) are excluded when the
+     column exists so that counts/aggregates reflect common-equity positions.
+     """
+ 
+-    infotable_path = f"{DATA_ROOT}/{quarter}/INFOTABLE.tsv"
+-    infotable = pd.read_csv(infotable_path, sep="\t", dtype=str)
+-    if "VALUE" not in infotable.columns:
+-        raise SystemExit(f"ERROR: Missing VALUE column in {infotable_path}")
+-
+-    infotable["VALUE"] = infotable["VALUE"].astype(float)
+-    infotable = infotable[infotable["ACCESSION_NUMBER"] == accession_number]
+-
+-    if infotable.empty:
++    accession_number = (accession_number or "").strip()
++    if accession_number == "":
++        raise SystemExit("ERROR: accession_number must be non-empty")
++
++    infotable_path = Path(DATA_ROOT) / quarter / "INFOTABLE.tsv"
++    if not infotable_path.exists():
++        raise SystemExit(f"ERROR: INFOTABLE.tsv not found at {infotable_path}")
++
++    with infotable_path.open("r", newline="", encoding="utf-8") as f:
++        reader = csv.DictReader(f, delimiter="\t")
++        if not reader.fieldnames:
++            raise SystemExit(f"ERROR: Empty or malformed TSV at {infotable_path}")
++
++        # Collect the rows for this accession number first so we can compute the
++        # raw stats (total rows, total unique CUSIPs, total AUM).
++        rows: list[dict[str, Any]] = []
++        for row in reader:
++            if str(row.get("ACCESSION_NUMBER", "") or "").strip() != accession_number:
++                continue
++            rows.append(row)
++
++    if not rows:
+         raise SystemExit(f"ERROR: No data found for ACCESSION_NUMBER = {accession_number} in quarter {quarter}")
+ 
+     # Raw counts are based on the INFOTABLE rows.
+-    total_rows = int(infotable.shape[0])
+-    total_unique_cusips = int(infotable["CUSIP"].nunique(dropna=True))
+-
+-    stock_infotable = infotable[_normalize_titleofclass(infotable["TITLEOFCLASS"]).isin(TITLE_CLASS_OF_STOCKS)]
+-
+-    # Exclude options by default when the PUTCALL column exists.
+-    if not include_options and "PUTCALL" in stock_infotable.columns:
+-        stock_infotable = stock_infotable[_is_blank(stock_infotable["PUTCALL"])]
+-
+-    stock_rows = int(stock_infotable.shape[0])
+-
+-    stock = (
+-        stock_infotable.groupby("CUSIP", as_index=False)
+-        .agg(
+-            NAMEOFISSUER=("NAMEOFISSUER", "first"),
+-            TITLEOFCLASS=("TITLEOFCLASS", "first"),
+-            VALUE=("VALUE", "sum"),
+-        )
+-        .sort_values("VALUE", ascending=False)
+-    )
+-    unique_stock_cusips = int(stock.shape[0])
++    total_rows = len(rows)
++
++    cusip_set: set[str] = set()
++    total_aum = 0.0
++
++    for row in rows:
++        cusip = str(row.get("CUSIP", "") or "").strip().upper()
++        if cusip:
++            cusip_set.add(cusip)
++        total_aum += _parse_value(row.get("VALUE"), path=infotable_path)
++
++    total_unique_cusips = len(cusip_set)
++
++    # Apply conservative stock filter and option filter.
++    stock_rows = 0
++    total_stock_aum = 0.0
++    by_cusip: dict[str, Holding] = {}
++
++    for row in rows:
++        title_norm = _normalize_titleofclass(row.get("TITLEOFCLASS"))
++        if title_norm not in TITLE_CLASS_OF_STOCKS:
++            continue
++
++        if not include_options and "PUTCALL" in row and not _is_blank(row.get("PUTCALL")):
++            continue
++
++        stock_rows += 1
++
++        cusip = str(row.get("CUSIP", "") or "").strip().upper()
++        if cusip == "":
++            # Skip malformed rows; they cannot be grouped.
++            continue
++
++        value = _parse_value(row.get("VALUE"), path=infotable_path)
++        total_stock_aum += value
++
++        if cusip not in by_cusip:
++            by_cusip[cusip] = Holding(
++                cusip=cusip,
++                nameofissuer=str(row.get("NAMEOFISSUER", "") or "").strip(),
++                titleofclass=str(row.get("TITLEOFCLASS", "") or "").strip(),
++                value=value,
++            )
++        else:
++            by_cusip[cusip].value += value
++
++    unique_stock_cusips = len(by_cusip)
+ 
+     print(f"Summary stats for quarter: {quarter}, accession_number: {accession_number}")
+     print(f"- Total holdings rows (raw INFOTABLE lines): {total_rows}")
+     print(f"- Total unique CUSIPs (all holdings): {total_unique_cusips}")
+-    print(f"- Total AUM: {infotable['VALUE'].sum():.2f}")
++    print(f"- Total AUM: {total_aum:.2f}")
+     print(f"- Stock holdings rows (TITLEOFCLASS-filtered): {stock_rows}")
+     print(f"- Unique stock CUSIPs (TITLEOFCLASS-filtered): {unique_stock_cusips}")
+-    print(f"- Total stock AUM: {stock_infotable['VALUE'].sum():.2f}")
+-
+-    if stock.empty:
++    print(f"- Total stock AUM: {total_stock_aum:.2f}")
++
++    if not by_cusip:
+         raise SystemExit(
+             f"ERROR: No stock data found for ACCESSION_NUMBER = {accession_number} in quarter {quarter} "
+             f"after applying the TITLEOFCLASS stock filter"
+         )
+ 
+-    return stock
++    # Return holdings keyed by CUSIP. (Caller can sort as needed.)
++    return by_cusip
+ 
+ 
+ def one_fund_analysis(
+@@ -148,7 +210,7 @@
+     baseline_accession_number: str | None,
+     baseline_quarter: str | None,
+     include_options: bool = False,
+-):
++) -> None:
+     current = read_one_quarter_data(accession_number, quarter, include_options=include_options)
+ 
+     if baseline_accession_number is None and baseline_quarter is None:
+@@ -159,33 +221,49 @@
+     print(f"Performing comparative analysis using baseline quarter {baseline_quarter}")
+     baseline = read_one_quarter_data(baseline_accession_number, baseline_quarter, include_options=include_options)
+ 
+-    merged = pd.merge(current, baseline, how="outer", suffixes=("", "_base"), on="CUSIP")
+-
+-    # Analyze changes.
+-    merged["VALUE"] = merged["VALUE"].fillna(0.0)
+-    merged["VALUE_base"] = merged["VALUE_base"].fillna(0.0)
+-    merged["NAMEOFISSUER"] = merged["NAMEOFISSUER"].fillna(merged.get("NAMEOFISSUER_base"))
+-
+-    merged["ABS_CHANGE"] = merged["VALUE"] - merged["VALUE_base"]
+-
+-    # Avoid division-by-zero. For new positions (baseline == 0) the percentage
+-    # change is not meaningful; it will print as nan%.
+-    denom = merged["VALUE_base"].replace(0.0, float("nan"))
+-    merged["PCT_CHANGE"] = merged["ABS_CHANGE"] / denom
++    all_cusips = set(current) | set(baseline)
++
++    merged_rows: list[dict[str, Any]] = []
++    for cusip in all_cusips:
++        cur = current.get(cusip)
++        base = baseline.get(cusip)
++
++        cur_value = 0.0 if cur is None else cur.value
++        base_value = 0.0 if base is None else base.value
++
++        name = ""
++        if cur is not None and cur.nameofissuer:
++            name = cur.nameofissuer
++        elif base is not None and base.nameofissuer:
++            name = base.nameofissuer
++
++        abs_change = cur_value - base_value
++        pct_change = abs_change / base_value if base_value != 0 else math.nan
++
++        merged_rows.append(
++            {
++                "CUSIP": cusip,
++                "NAMEOFISSUER": name,
++                "VALUE": cur_value,
++                "VALUE_base": base_value,
++                "ABS_CHANGE": abs_change,
++                "PCT_CHANGE": pct_change,
++            }
++        )
+ 
+     # Print top buys and sells by notional VALUE change.
+     print(f"Top 10 Buys from {baseline_quarter} to {quarter}:")
+-    top_buys = merged[merged["ABS_CHANGE"] > 0].sort_values(by="ABS_CHANGE", ascending=False).head(10)
+-    for rank, row in enumerate(top_buys.itertuples(index=False), start=1):
++    top_buys = sorted((r for r in merged_rows if r["ABS_CHANGE"] > 0), key=lambda r: r["ABS_CHANGE"], reverse=True)[:10]
++    for rank, row in enumerate(top_buys, start=1):
+         print(
+-            f"[{rank}] CUSIP: {row.CUSIP}, Name: {row.NAMEOFISSUER} | Abs change: {row.ABS_CHANGE:.2f} | pct change: {row.PCT_CHANGE:.2%}"
++            f"[{rank}] CUSIP: {row['CUSIP']}, Name: {row['NAMEOFISSUER']} | Abs change: {row['ABS_CHANGE']:.2f} | pct change: {row['PCT_CHANGE']:.2%}"
+         )
+ 
+     print(f"\nTop 10 Sells from {baseline_quarter} to {quarter}:")
+-    top_sells = merged[merged["ABS_CHANGE"] < 0].sort_values(by="ABS_CHANGE", ascending=True).head(10)
+-    for rank, row in enumerate(top_sells.itertuples(index=False), start=1):
++    top_sells = sorted((r for r in merged_rows if r["ABS_CHANGE"] < 0), key=lambda r: r["ABS_CHANGE"])[:10]
++    for rank, row in enumerate(top_sells, start=1):
+         print(
+-            f"[{rank}] CUSIP: {row.CUSIP}, Name: {row.NAMEOFISSUER} | Abs change: {row.ABS_CHANGE:.2f} | pct change: {row.PCT_CHANGE:.2%}"
++            f"[{rank}] CUSIP: {row['CUSIP']}, Name: {row['NAMEOFISSUER']} | Abs change: {row['ABS_CHANGE']:.2f} | pct change: {row['PCT_CHANGE']:.2%}"
+         )
+ 
+ 

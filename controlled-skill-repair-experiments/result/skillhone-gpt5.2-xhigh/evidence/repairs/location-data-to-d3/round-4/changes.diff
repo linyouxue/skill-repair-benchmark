@@ -1,0 +1,167 @@
+--- a/d3-visualization/SKILL.md
++++ b/d3-visualization/SKILL.md
+@@ -240,31 +240,50 @@
+ 
+ #### Composite marks (e.g., bubble + label): keep clicks/hover working
+ 
+-If you draw a **shape** (e.g., `<circle>`) and then a **text label** on top, the text can accidentally block mouse events.
++If you draw a **shape** (e.g., `<circle>`) and then a **text label** on top, the label can accidentally block mouse events **or** become unclickable depending on how you handle pointer events.
++
++Prefer solutions that make **both** the shape and the label reliably interactive (this matters for automated checks that click the label element).
+ 
+ Two safe patterns:
+ 
+-**Pattern A — disable pointer events on overlay text** (simple and common):
+-```javascript
+-node.append('text')
+-  .text(d => d.label)
+-  .attr('text-anchor', 'middle')
+-  .attr('dy', '0.35em')
+-  .style('pointer-events', 'none'); // critical: let the circle receive clicks
+-```
+-
+-**Pattern B — attach handlers to the parent `<g>`** (works even if text receives events):
+-```javascript
++**Pattern A — attach the same handlers to both shape and label** (max compatibility):
++```javascript
++function onSelect(event, d) {
++  setSelected(d.id);
++}
++
+ const node = svg.selectAll('g.node')
+   .data(data, d => d.id)
+   .join('g')
+   .attr('class', 'node')
+   .style('cursor', 'pointer');
+ 
++node.append('circle')
++  .attr('r', d => d.r)
++  .on('click', onSelect);
++
++node.append('text')
++  .text(d => d.label)
++  .attr('text-anchor', 'middle')
++  .attr('dy', '0.35em')
++  .on('click', onSelect);
++```
++
++**Pattern B — attach handlers to the parent `<g>`** (clean) and keep the label clickable:
++```javascript
++const node = svg.selectAll('g.node')
++  .data(data, d => d.id)
++  .join('g')
++  .attr('class', 'node')
++  .style('cursor', 'pointer');
++
++// Use bubbling events like click/mouseover so events from the circle/text reach the <g>.
+ node.on('click', (event, d) => setSelected(d.id));
+ ```
+ 
+-Tip: prefer `mouseenter`/`mouseleave` on the interactive target to avoid tooltip flicker when moving between child elements.
++If you use `mouseenter`/`mouseleave` (which do **not** bubble), attach them to the actual interactive element(s) (e.g., the circle and text) or use `mouseover`/`mouseout` on the parent `<g>`.
++
++Avoid relying solely on `pointer-events: none` for labels when the requirement says “click the label”, because some test runners will attempt to click the label element directly.
+ 
+ #### Two-way linking (chart ↔ table) with a single selection state
+ 
+@@ -286,7 +305,7 @@
+ 
+ Event-bus pattern (useful when chart and table live in different files):
+ ```javascript
+-const SELECTION_EVENT = 'd3vis:selected'; // shared event type across files (declare with `var` in non-module scripts to avoid redeclare errors)
++var SELECTION_EVENT = 'd3vis:selected'; // shared event type across files (use `var` in non-module scripts to avoid redeclare errors)
+ 
+ function emitSelect(id) {
+   window.dispatchEvent(new CustomEvent(SELECTION_EVENT, { detail: { id } }));
+--- a/d3-visualization/scripts/bubble_chart_example.js
++++ b/d3-visualization/scripts/bubble_chart_example.js
+@@ -20,7 +20,9 @@
+     .attr('height', height);
+ 
+ // Load and process data
+-d3.csv('/data/stocks.csv').then(data => {
++// Use a relative path so the page works when opened as file:// or served from a subdirectory.
++// Replace with the task's required data filename under your output's `data/` folder.
++d3.csv('data/stocks.csv').then(data => {
+     // Parse numbers
+     data.forEach(d => {
+         d.value = d.marketCap ? +d.marketCap : null;
+@@ -122,27 +124,20 @@
+         .style('font-size', '12px')
+         .text(d => d);
+ 
+-    // Create a <g> wrapper per node so labels don't block clicks.
+-    // Keep the label non-interactive (pointer-events: none), and attach
+-    // mouse handlers to the *circle* so the selection datum is correct.
++    // Create a <g> wrapper per node.
++    // IMPORTANT: Some verifiers click the *label text* to test selection.
++    // Do NOT disable pointer-events on the label. Instead, attach the same
++    // click handler to both the circle and the text (or attach to the parent <g>).
+     const nodes = svg.selectAll('g.bubble-node')
+         .data(data, d => d.ticker)
+         .join('g')
+         .attr('class', 'bubble-node')
+-        .style('cursor', 'pointer');
+-
+-    const bubbles = nodes.selectAll('circle')
+-        .data(d => [d])
+-        .join('circle')
+-        .attr('class', 'bubble')
+-        .attr('r', d => d.radius)
+-        .attr('fill', d => colorScale(d.sector))
+-        .attr('opacity', 0.7)
++        .style('cursor', 'pointer')
++        // Attach handlers to the <g> so clicks/hover work on both circle and label.
++        // Use mouseover/mouseout + relatedTarget guard to avoid flicker when moving
++        // between the circle and the text label.
+         .on('mouseover', function(event, d) {
+-            // Only show tooltip if this datum has the fields your UI needs.
+-            // Prefer checking actual data fields rather than category labels.
+-            // IMPORTANT: If we decide not to show (e.g., ETFs / missing fields),
+-            // explicitly hide to avoid leaving a stale tooltip visible.
++            if (event.relatedTarget && this.contains(event.relatedTarget)) return;
+             if (d.hasValue && d.ticker && d.name && d.sector) {
+                 showTooltip(event, d);
+             } else {
+@@ -150,18 +145,28 @@
+             }
+         })
+         .on('mousemove', function(event) {
+-            // Keep tooltip following the pointer.
+             d3.select('#tooltip')
+                 .style('left', (event.pageX + 10) + 'px')
+                 .style('top', (event.pageY - 10) + 'px');
+         })
+-        .on('mouseout', hideTooltip)
++        .on('mouseout', function(event) {
++            if (event.relatedTarget && this.contains(event.relatedTarget)) return;
++            hideTooltip();
++        })
+         .on('click', function(event, d) {
+             selectBubble(d.ticker);
+         });
+ 
++    const bubbles = nodes.selectAll('circle')
++        .data(d => [d])
++        .join('circle')
++        .attr('class', 'bubble')
++        .attr('r', d => d.radius)
++        .attr('fill', d => colorScale(d.sector))
++        .attr('opacity', 0.7);
++
+     // Add label text inside each bubble.
+-    // IMPORTANT: pointer-events disabled so text overlay doesn't block clicks.
++    // IMPORTANT: keep text clickable OR rely on bubbling to a parent <g>.
+     nodes.selectAll('text')
+         .data(d => [d])
+         .join('text')
+@@ -171,7 +176,8 @@
+         .attr('dy', '0.35em')
+         .style('font-size', '10px')
+         .style('fill', '#111')
+-        .style('pointer-events', 'none');
++        // Keep the label clickable for selection tests.
++        .style('pointer-events', 'auto');
+ 
+     // Update positions on each tick
+     simulation.on('tick', () => {

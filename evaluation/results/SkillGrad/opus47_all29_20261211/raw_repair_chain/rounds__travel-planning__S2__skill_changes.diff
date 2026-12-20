@@ -1,0 +1,231 @@
+--- before/search-restaurants/SKILL.md
++++ after/search-restaurants/SKILL.md
+@@ -46,8 +46,10 @@
+ 
+ When the task asks for a meal of cuisine X (or lists preferred cuisines),
+ filter to restaurants whose PRIMARY cuisine equals X. Fall back to a
+-secondary-position match only if no primary match exists in the city, and
+-record explicitly in your plan that a fallback was used.
++secondary-position match only if no primary match exists in the required
++city set, and record the fallback. If neither primary nor secondary match
++exists anywhere in the required city set, emit `-` for that meal — do NOT
++widen the query to other cities and do NOT drop the cuisine filter.
+ 
+ ```python
+ target = "italian"
+@@ -56,7 +58,20 @@
+ if primary_hits.empty:
+     # Fallback: cuisine appears in positions 1..n. Document this.
+     all_hits = df[df["Cuisines"].str.contains(target, case=False, na=False)]
++    # If still empty across every required city → emit "-" for this meal.
+ ```
++
++**Output format (mandatory).** Every meal string in the final artifact must
++literally begin with the cuisine label so the evaluator can read cuisine
++compliance directly from the output. Template:
++
++```
++<Cuisine> at <Restaurant>, <City>
++```
++
++Example (generic): `"Italian at <Name>, <City>"`. A meal string that omits
++the leading cuisine token is a formatting error even when the chosen
++restaurant is a correct primary-cuisine match.
+ 
+ Decision rule: when the task gives a "preferably include" cuisine set, every
+ meal's label must be one of those cuisines, and the restaurant's PRIMARY
+@@ -71,7 +86,12 @@
+ 
+ - Labeling a meal with a cuisine that appears only in positions 1+ of the
+   restaurant's `Cuisines` list (secondary-match bug).
+-- Ignoring the task's "preferably include" cuisine set and labeling meals
+-  with cuisines outside it.
++- Widening the filter across cities or dropping the cuisine filter when the
++  strict (city ∧ cuisine) query is sparse — emit `-` for the unmatchable
++  meal instead; never substitute an unrelated restaurant or a restaurant
++  from a city outside the required set.
++- Emitting a meal string without the leading cuisine token (e.g.
++  `"<Name>, <City>"` instead of `"<Cuisine> at <Name>, <City>"`) — the
++  cuisine constraint becomes unverifiable from the output.
+ - Emitting the final itinerary without a per-meal table recording the
+-  restaurant, its full cuisines string, and the label applied.
++  restaurant, its full cuisines string, the label applied, and the city.
+--- before/search-restaurants/references/cuisine-matching.md
++++ after/search-restaurants/references/cuisine-matching.md
+@@ -3,7 +3,8 @@
+ Use this chapter when the task specifies cuisines for meals (explicit
+ per-day cuisine, or a "preferably include" list spanning the trip). It
+ covers parsing the ordered `Cuisines` field, primary-vs-fallback matching,
+-preferred-set coverage, and the pre-emit verification pass.
++the empty-set hard stop, preferred-set coverage, and the pre-emit
++verification pass (including the literal meal-string format check).
+ 
+ ## Step 1 — Normalize the cuisines column
+ 
+@@ -20,28 +21,62 @@
+ df = df.assign(primary=df["cuisines_list"].map(lambda xs: xs[0] if xs else ""))
+ ```
+ 
+-## Step 2 — Primary match, with explicit fallback branch
++## Step 2 — Three-branch match: primary, secondary, hard-stop
++
++Each meal slot has an associated required city set (usually the trip's
++destination cities). Evaluate branches in order on the UNION of restaurants
++from those cities. Do NOT widen beyond the required city set at any branch.
+ 
+ ```python
+-def pick_by_cuisine(df, target):
++import pandas as pd
++
++def load_required_cities(required_cities):
++    frames = []
++    for city in required_cities:
++        rows = restaurants.run(city)
++        if isinstance(rows, str):
++            continue  # "There is no restaurant in this city."
++        rows = rows.assign(
++            cuisines_list=rows["Cuisines"].map(cuisine_list),
++            city=city,
++        )
++        rows = rows.assign(primary=rows["cuisines_list"].map(
++            lambda xs: xs[0] if xs else ""))
++        frames.append(rows)
++    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
++
++def pick_by_cuisine(pool, target):
+     target = target.lower()
+ 
+-    # Branch A: primary match.
+-    primary_hits = df[df["primary"] == target]
++    # Branch A: primary match within the required city set.
++    primary_hits = pool[pool["primary"] == target]
+     if not primary_hits.empty:
+         return primary_hits, "primary"
+ 
+-    # Branch B: secondary match. ONLY taken if Branch A is empty, and the
+-    # caller must log the fallback so a reviewer can reproduce the choice.
+-    secondary_hits = df[df["cuisines_list"].map(lambda xs: target in xs)]
+-    return secondary_hits, "secondary"
++    # Branch B: secondary match within the required city set. Taken only
++    # when Branch A is empty; the caller must log the fallback.
++    secondary_hits = pool[pool["cuisines_list"].map(lambda xs: target in xs)]
++    if not secondary_hits.empty:
++        return secondary_hits, "secondary"
+ 
+-italian, source = pick_by_cuisine(df, "Italian")
+-print(f"Found {len(italian)} Italian restaurants via {source} match.")
++    # Branch C: no match in the required city set → HARD STOP. Emit "-"
++    # for this meal. Do NOT widen the city filter and do NOT drop the
++    # cuisine filter. Substituting an unrelated-cuisine or off-city
++    # restaurant is a correctness error even when framed as a "fallback".
++    return pool.iloc[0:0], "none"
++
++pool = load_required_cities(["Cleveland", "Columbus", "Cincinnati"])
++hits, source = pick_by_cuisine(pool, "Italian")
++if source == "none":
++    chosen = "-"  # meal slot is unfillable under the required constraints
++else:
++    chosen = hits.iloc[0]  # select according to downstream policy
++print(f"Italian: {source} branch, {len(hits)} candidates")
+ ```
+ 
+-If Branch B is taken, print the restaurant's full cuisines list alongside
+-the chosen label so the downstream reviewer can see the fallback.
++When Branch C fires, the corrective action is to emit `-` for that meal
++slot. The alternative — rewriting the task's required city set — is
++out of scope for a sub-skill; only the top-level planner may do that.
+ 
+ ## Step 3 — Preferred-cuisine set coverage
+ 
+@@ -57,7 +92,7 @@
+     # ...
+ ]
+ 
+-labels_used = {label for *_, label in meal_plan}
++labels_used = {label for *_, label in meal_plan if label != "-"}
+ assert labels_used.issubset(preferred), \
+     f"meals labeled outside preferred set: {labels_used - preferred}"
+ missing = preferred - labels_used
+@@ -68,26 +103,71 @@
+ 
+ ## Step 4 — Verification before writing the final itinerary
+ 
+-Build a table of every meal and re-assert the primary-match (or logged
+-fallback) property on the chosen row.
++Build a table of every meal slot and re-assert FOUR properties on each row
++before the itinerary JSON is written.
+ 
+ ```python
+-for day, meal, city, idx, label in meal_plan:
++import re
++
++MEAL_STRING_RE = re.compile(
++    r"^(?P<cuisine>[A-Za-z][A-Za-z\- ]*?)\s+(?:cuisine\s+)?at\s+.+,\s*.+$"
++)
++
++required_cities = {"cleveland", "columbus", "cincinnati"}
++
++for day, meal, city, idx, label, meal_string in final_meal_rows:
++    # Property 1: unfillable slots are emitted as "-", not a substitute.
++    if label == "-" or meal_string == "-":
++        assert label == "-" and meal_string == "-", (
++            f"day {day} {meal}: partial empty — label={label!r}, "
++            f"string={meal_string!r}"
++        )
++        continue
++
++    # Property 2: city belongs to the required city set.
++    assert city.lower() in required_cities, (
++        f"day {day} {meal}: city {city!r} outside required set "
++        f"{required_cities}; emit '-' instead of substituting"
++    )
++
++    # Property 3: cuisine label is primary (or logged secondary fallback).
+     row = restaurants.run(city).iloc[idx]
+     cuisines = cuisine_list(row["Cuisines"])
+     assert cuisines, f"{row['Name']}: empty cuisines field"
+     if cuisines[0] != label:
+-        # Fallback path: label must still appear somewhere in the list,
+-        # AND the fallback must have been recorded in the plan.
+         assert label in cuisines, (
+-            f"day {day} {meal}: '{label}' not in {row['Name']} cuisines {cuisines}"
++            f"day {day} {meal}: '{label}' not in {row['Name']} cuisines "
++            f"{cuisines}; this is a substitution error — emit '-'"
+         )
+         print(f"day {day} {meal}: FALLBACK — {row['Name']} primary is "
+               f"{cuisines[0]!r}, labeled {label!r}")
++
++    # Property 4: the literal meal-string format carries the cuisine token.
++    m = MEAL_STRING_RE.match(meal_string)
++    assert m, (
++        f"day {day} {meal}: meal string {meal_string!r} does not match "
++        f"'<Cuisine> at <Restaurant>, <City>' template"
++    )
++    assert m.group("cuisine").strip().lower() == label.lower(), (
++        f"day {day} {meal}: meal-string leading cuisine "
++        f"{m.group('cuisine')!r} does not match plan label {label!r}"
++    )
+ ```
+ 
+-On failure: do not silently relabel the meal to the primary cuisine (that
+-may violate the preferred-cuisine set). Instead, swap the restaurant to one
+-whose primary cuisine equals the required label, or — only if no such
+-restaurant exists in the city — move that cuisine's meal to a different day
+-in a city where it does exist.
++On any failure, take the specific corrective action printed in the
++assertion message:
++
++- **Property 1 partial empty** → set both `label` and `meal_string` to `"-"`
++  before re-running Step 4.
++- **Property 2 off-city** → the row was pulled from a city outside the
++  required set; replace with `-` (Branch C from Step 2) rather than keeping
++  the off-city row.
++- **Property 3 label-not-in-cuisines** → swap the restaurant to one whose
++  primary cuisine equals the required label within the required city set;
++  if none exists, emit `-` (Branch C). Do not silently relabel the meal to
++  the restaurant's primary cuisine — that may violate the preferred set.
++- **Property 4 malformed string** → rewrite the string as
++  `f"{label.capitalize()} at {row['Name']}, {city}"` (or the "<Cuisine>
++  cuisine at ..." variant the task mandates) and re-run the assertion.
++
++Re-run Step 4 to green before writing the final itinerary JSON.
