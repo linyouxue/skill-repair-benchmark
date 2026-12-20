@@ -1,0 +1,193 @@
+--- before/syz-extract-constants/SKILL.md
++++ candidate/syz-extract-constants/SKILL.md
+@@ -45,6 +45,26 @@
+ ```
+ 
+ If the symbol name differs even slightly, is omitted, or is malformed, parsers/verifiers may behave as if the constant is undefined (`None`).
++
++
++
++This is a common syzkaller failure mode: `make descriptions` can still succeed while verifier/tests fail because a required constant was omitted from `.txt.const` or spelled differently from the `.txt` reference. Treat the `.txt` and `.const` files as a strict identifier match.
++
++For example, if the syzlang file contains:
++
++```text
++ioctl$PPCLAIM(fd fd_ppdev, cmd const[PPCLAIM])
++ioctl$PPRELEASE(fd fd_ppdev, cmd const[PPRELEASE])
++```
++
++then the companion `dev_ppdev.txt.const` must contain the exact same identifiers:
++
++```text
++PPCLAIM = 28811
++PPRELEASE = 28812
++```
++
++A typo such as `PP_CLAIM`, `PPRelease`, or a missing entry will often only be caught by verifier/tests.
+ ### Calculating ioctl values
+ 
+ Linux ioctl numbers are encoded as:
+@@ -88,6 +108,23 @@
+ grep '^PPRELEASE[[:space:]]*=' sys/linux/dev_ppdev.txt.const
+ ```
+ 
++
++
++For broader coverage audits, compare all referenced identifiers against the `.const` file before running tests:
++
++```bash
++# Extract every const[...] identifier referenced by the syzlang file
++grep -o 'const\[[A-Za-z0-9_]*\]' sys/linux/dev_ppdev.txt \
++  | sed 's/const\[//; s/\]//' \
++  | sort -u
++
++# List all constant names defined in the .const file
++grep '^[A-Z0-9_][A-Z0-9_]*[[:space:]]*=' sys/linux/dev_ppdev.txt.const \
++  | cut -d= -f1 | tr -d ' ' | sort -u
++```
++
++Confirm every ioctl command constant and every required mode/flag constant referenced from the `.txt` appears in the `.const` output with identical spelling.
++
+ For ppdev manual constants, confirm at minimum:
+ 
+ ```text
+@@ -106,10 +143,19 @@
+ ## Common Errors
+ 
+ ### "is defined for none of the arches"
+-This means the constant is used in the `.txt` file but not defined in the `.const` file.
++This means the constant is used in the `.txt` file but not defined in the `.const` file for the active architectures.
+ - Add the missing constant to your `.const` file
+ - Ensure `arches` line lists the target architectures
++- Ensure the identifier spelling exactly matches the `const[...]` reference in the `.txt` file
++- Audit all `ioctl$... cmd const[...]` declarations for missing entries
++
++Example:
++
++```text
+ PPCLAIM is defined for none of the arches
++```
++
++This usually means `PPCLAIM` is missing from `dev_ppdev.txt.const`, misspelled, or not covered by the declared `arches` line.
+ 
+ - Ensure the `.const` filename exactly matches the `.txt` filename (for example `dev_ppdev.txt.const`)
+ - Ensure entries use valid parseable `NAME = value` formatting
+--- before/syzkaller-build-loop/SKILL.md
++++ candidate/syzkaller-build-loop/SKILL.md
+@@ -22,22 +22,42 @@
+ 
+ 
+ 
+-# 3a. Validate constant coverage before testing/building
+-# Check that every const[...] reference or ioctl constant used in your .txt
+-# exists in the matching .const file with the exact same identifier spelling.
+-# Some missing constants only surface during verifier/tests even when
+-# `make descriptions` succeeds.
++# 3a. Pre-verifier semantic validation (do this BEFORE relying on make/tests)
++# `make descriptions` can succeed even when ioctl signatures/const identifiers are wrong.
++# Validate ioctl$ definitions match the underlying _IO* macro form:
++#   - _IO(...)      => ioctl$NAME(fd fd_*, cmd const[NAME])   # exactly 2 args
++#   - _IOR(...)     => ioctl$NAME(fd fd_*, cmd const[NAME], arg ptr[out, T])
++#   - _IOW(...)     => ioctl$NAME(fd fd_*, cmd const[NAME], arg ptr[in,  T])
++#   - _IOWR(...)    => ioctl$NAME(fd fd_*, cmd const[NAME], arg ptr[inout, T])
++# Quick audit helpers:
++#   grep -n '^ioctl\$' sys/linux/your_file.txt
++#   # Look specifically for accidental dummy args on _IO commands:
++#   grep -n 'ioctl\$.*const\[[^]]\+\].*arg' sys/linux/your_file.txt
++
++
++
++# 3b. Validate constant coverage before testing/building
++# Gate on identifier completeness: every const[...] reference MUST exist in the
++# matching .const file with exact identifier spelling (case/prefix/suffix).
++# This includes ioctl command names (e.g., PPCLAIM) and verifier-facing flags.
+ # Example workflow:
+-#   grep -o 'const\[[^]]*\]\|[A-Z][A-Z0-9_]*' sys/linux/your_file.txt | sort -u
+-#   grep '^[A-Z]' sys/linux/your_file.txt.const | cut -d'=' -f1 | tr -d ' ' | sort -u
+-#   diff -u <(grep -o 'const\[[^]]*\]\|[A-Z][A-Z0-9_]*' sys/linux/your_file.txt | sed 's/const\[\([^]]*\)\]/\1/' | sort -u) <(grep '^[A-Z]' sys/linux/your_file.txt.const | cut -d'=' -f1 | tr -d ' ' | sort -u)
+-# 4. Build syzkaller
++#   refs=$(grep -o 'const\[[^]]*\]' sys/linux/your_file.txt | sed 's/const\[\([^]]*\)\]/\1/' | sort -u)
++#   defs=$(grep -E '^[A-Z][A-Z0-9_]*\s*=' sys/linux/your_file.txt.const | cut -d'=' -f1 | tr -d ' ' | sort -u)
++#   diff -u <(printf "%s\n" "$refs") <(printf "%s\n" "$defs")
++# 4. Final gate: compile descriptions AND full build
+ make all
++# Passing `make descriptions` alone is not sufficient; run the verifier/tests after this when available.
++
+ ```
+ 
+ ## Quick Rebuild (After Minor Edits)
+ 
+ If you only changed descriptions (not constants):
++
++
++
++Note: even for “minor edits”, re-check ioctl$ signature semantics when touching ioctls.
++A common regression is adding a dummy third argument to _IO ioctls; verifier expects 2-arg form.
+ 
+ ```bash
+ cd /opt/syzkaller
+@@ -47,7 +67,7 @@
+ If you add new constants, update the `.const` file first.
+ 
+ 
+-Re-run a constant coverage check after renaming ioctl identifiers, flags, or verifier-facing constants. Exact spelling mismatches between the `.txt` and `.const` files can pass compilation but fail later during tests.
++Re-run BOTH checks after edits: (1) ioctl$ signature semantics (_IO vs _IOR/_IOW/_IOWR with correct ptr[in/out] direction) and (2) constant coverage (every const[...] identifier present in .txt.const). Exact spelling mismatches or wrong ioctl arity can pass `make descriptions` yet fail in verifier/tests.
+ ## Common Errors
+ 
+ ### Unknown type
+--- before/syzlang-ioctl-basics/SKILL.md
++++ candidate/syzlang-ioctl-basics/SKILL.md
+@@ -35,6 +35,40 @@
+ 
+ ## Ioctl Patterns
+ 
++
++
++Linux ioctl helper macros map directly to syzlang signatures:
++
++- `_IO(type, nr)` = no data payload. Define ONLY two arguments:
++```
++ioctl$CMD(fd fd_type, cmd const[CMD])
++```
++Do not add placeholder arguments such as `arg const[0]`.
++
++- `_IOR(type, nr, data_type)` = kernel writes data to userspace:
++```
++ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[out, data_type])
++```
++
++- `_IOW(type, nr, data_type)` = userspace provides input data:
++```
++ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[in, data_type])
++```
++
++- `_IOWR(type, nr, data_type)` = bidirectional/in-place update:
++```
++ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[inout, data_type])
++```
++
++For example, ppdev uses `_IO()` for claim/release operations, so these ioctls must NOT have a third argument:
++```
++ioctl$PPCLAIM(fd fd_ppdev, cmd const[PPCLAIM])
++ioctl$PPRELEASE(fd fd_ppdev, cmd const[PPRELEASE])
++ioctl$PPYIELD(fd fd_ppdev, cmd const[PPYIELD])
++ioctl$PPEXCL(fd fd_ppdev, cmd const[PPEXCL])
++```
++
++Syzkaller description validators and task-specific verifiers commonly enforce these exact signatures.
+ For ioctls with output:
+ ```
+ ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[out, int32])
+@@ -45,6 +79,12 @@
+ ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[in, struct_type])
+ ```
+ 
++
++
++For ioctls with bidirectional structs (`_IOWR`):
++```
++ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[inout, struct_type])
++```
+ For simple value ioctls:
+ ```
+ ioctl$CMD(fd fd_type, cmd const[CMD], arg intptr[0:1])

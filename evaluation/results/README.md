@@ -134,3 +134,7 @@ method-skill   → after/
 ## 十题跨模型结果
 
 [Gemini / DeepSeek 十题合并结果](HumanAnnotated-CrossModel-10Tasks-20261008/README.md)：Gemini与OpenHands不适配；PDDL、Scala、Flink、Video按具体模型组合保留共同机制，四模型共同复现的是Scala。
+
+## SkillOpt 基础实验
+
+[原题修复与过程补档](SkillOpt/basic/README.md)包括 GPT‑5.2 的 31 题和 Opus 4.7 的 29 题。[控制变量实验](../../controlled-skill-repair-experiments/result/skillopt-gpt5.2-controlled22/README.md)单列 22 条条件的成绩、选版与运行证据。

@@ -49,3 +49,7 @@ task, not every intermediate or infrastructure-invalid attempt.
 
 `evidence_index.json` retains local `experiments/...` paths for provenance and
 now also supplies `repository_evidence` paths that open in this checkout.
+
+## Candidate snapshot correction (2026-12-15)
+
+Eleven rejected candidates previously had the reverted original bundle stored under `repaired_run/skills`. Those directories now contain the exact `inputs/skills` bytes from their recorded candidate rollout. Selected final bundles under `tasks/<task>/skills`, native scores and trajectories are unchanged. The old snapshots remain accessible at the original fixed commit. See the [correction plan](../SkillOpt/basic/process-supplement-20261215/opus/SNAPSHOT_CORRECTION_PLAN.json) for before/after hashes and same-run provenance. The evidence validator now checks the actual candidate bundle content and file hashes.

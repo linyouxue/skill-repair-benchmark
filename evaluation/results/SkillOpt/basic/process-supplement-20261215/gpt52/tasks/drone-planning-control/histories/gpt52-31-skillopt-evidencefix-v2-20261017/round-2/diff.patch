@@ -1,0 +1,284 @@
+--- before/attitude-controller-planner/SKILL.md
++++ candidate/attitude-controller-planner/SKILL.md
+@@ -16,26 +16,43 @@
+ 
+ ### Implementation Logic (frames + unambiguous mapping)
+ 
+-**Frame conventions (assumed throughout):**
++**Frame conventions (locked throughout):**
++- Coordinate system is **right-handed**.
+ - World/inertial frame **W**: x-forward, y-left, z-up.
+-- Body frame **B**: x-forward, y-left, z-up (thrust along +z_body).
++- Body frame **B**: x-forward, y-left, z-up, with thrust along **+z_body**.
+ - Gravity in world: `g_vec = [0, 0, -g]` with `g = 9.81`.
+ - Desired linear acceleration `a_des = [ax, ay, az]` is expressed in **world**.
+-- Yaw `ψ` is world heading (rotation about +z_world). Roll `φ` about +x_body, pitch `θ` about +y_body.
+ 
+-#### Full (robust) mapping via desired thrust direction
+-1. Form the desired total acceleration including gravity compensation:
++**Rotation / Euler convention (locked):**
++- Use **intrinsic ZYX** (yaw–pitch–roll):
++  - `R = Rz(ψ) @ Ry(θ) @ Rx(φ)` maps body vectors to world: `v_W = R @ v_B`.
++  - `ψ` is rotation about +z_world.
++  - `θ` is rotation about the intermediate +y axis.
++  - `φ` is rotation about the final +x axis.
++- All Euler extraction formulas below assume this ZYX convention.
++
++#### Full (robust) mapping via desired thrust direction (recommended)
++1. Form the desired *total* acceleration (i.e., thrust-direction demand) including gravity compensation:
+    - `a_total = a_des - g_vec = [ax, ay, az + g]`
+-2. Desired body z-axis in world:
+-   - `b3_des = a_total / ||a_total||`  (if `||a_total||` is very small, fall back to `[0,0,1]`)
+-3. Set desired yaw by defining a world-frame heading direction:
++   - If `||a_total|| < eps` (e.g. `1e-6`), set `a_total = [0, 0, g]`.
++2. Desired body z-axis expressed in world (thrust direction):
++   - `b3_des = a_total / ||a_total||`
++3. Set desired yaw by defining a world-frame heading direction (purely horizontal):
+    - `b1_yaw = [cos(ψ_des), sin(ψ_des), 0]`
+-4. Construct remaining axes:
+-   - `b2_des = normalize(cross(b3_des, b1_yaw))`
++4. Construct remaining orthonormal axes (robust to near-parallel cases):
++   - `c = cross(b3_des, b1_yaw)`
++   - If `||c|| < eps` (b3 nearly parallel to b1_yaw), pick an alternate heading, e.g. `b1_yaw = [0, 1, 0]` and recompute `c`.
++   - `b2_des = c / ||c||`
+    - `b1_des = cross(b2_des, b3_des)`
+-5. Convert the rotation matrix `R_des = [b1_des b2_des b3_des]` to Euler angles `(φ_des, θ_des, ψ_des)` using your project’s Euler convention.
++5. Form the desired rotation matrix (columns are body axes in world):
++   - `R_des = [b1_des  b2_des  b3_des]`
++6. Extract Euler angles under **intrinsic ZYX** (yaw–pitch–roll) with `R = Rz(ψ)Ry(θ)Rx(φ)`:
++   - `θ_des = asin(-R_des[2,0])`
++   - `φ_des = atan2(R_des[2,1], R_des[2,2])`
++   - `ψ_des = atan2(R_des[1,0], R_des[0,0])`
++   - (Optional) handle numerical safety by clamping the asin argument to `[-1,1]`.
+ 
+-This avoids small-angle sign mistakes and works for larger tilts.
++This construction is convention-safe, works for larger tilts, and prevents yaw-dependent lateral sign mistakes.
+ 
+ #### Small-angle horizontal approximation (only if tilts are small)
+ When `|φ|,|θ|` are small and `az` is near 0, you can approximate using the yaw-rotated horizontal acceleration:
+@@ -46,11 +63,31 @@
+   - `θ_des ≈  a_x' / g`
+   - `φ_des ≈ -a_y' / g`
+ 
++
++
++**Feasibility / tilt limiting (recommended):**
++- Before returning commands, clip to platform-appropriate bounds to avoid destabilizing outer-loop requests:
++  - `φ_des = clip(φ_des, -φ_max, +φ_max)`
++  - `θ_des = clip(θ_des, -θ_max, +θ_max)`
++- Typical `φ_max, θ_max` are 20–35° (0.35–0.61 rad), but choose per platform and acceleration limits.
+ #### Yaw and yaw-rate outputs
+ - Return `rot_des = [φ_des, θ_des, ψ_des]`.
+ - If a desired yaw rate `r_des` is provided, return `omega_des = [0, 0, r_des]`.
+ - If no yaw-rate is planned, set `r_des = 0` and let the attitude controller track `ψ_des` (with angle wrapping).
+ 
++
++
++#### Thrust magnitude consistency (z-up, thrust +z_body)
++Even if your mixer/controller is split into “thrust” and “moments”, the planner must be sign-consistent with the above frames.
++
++- With z-up world and thrust along +z_body, the commanded thrust magnitude (in Newtons) consistent with the same `a_total` is:
++  - `F_des = m * dot(a_total, b3_des)`
++  Since `b3_des` is the *unit* thrust direction, `dot(a_total, b3_des) = ||a_total||`, so equivalently `F_des = m * ||a_total||`.
++- If you instead project onto the *current* thrust axis for feedback linearization, use:
++  - `F = m * dot(a_total, b3_current)`
++  and ensure the sign matches your dynamics (positive F produces acceleration along +b3_current).
++
++Common bug: mixing a z-down convention or using `a_total = a_des + g_vec` will flip signs and cause poor lateral tracking when yaw ≠ 0.
+ ## Attitude Controller
+ 
+ ### Implementation Logic (yaw wrapping, body-rate D-term, saturation, anti-windup)
+--- before/flight-plan-parser/SKILL.md
++++ candidate/flight-plan-parser/SKILL.md
+@@ -8,6 +8,10 @@
+ ## Overview
+ 
+ Converts human-readable flight commands into structured waypoints compatible with the drone simulator's trajectory planner. Each command maps to one flight segment with a mode tag (`takeoff`, `hover`, `fly`, `land`).
++
++
++
++Mode names are strict API values: always use the exact lowercase strings `'takeoff'`, `'hover'`, `'fly'`, and `'land'`. Normalize input command text to lowercase before matching, but preserve and propagate these exact lowercase mode strings unchanged into downstream trajectory generation and `metrics_3d.json` output. Every parsed command must produce exactly one appended mode entry; never overwrite or collapse previously appended modes.
+ 
+ ## Output Format
+ 
+@@ -31,19 +35,22 @@
+ Use a stateful parser class that accumulates waypoints, times, and modes as it processes each command line:
+ 
+ - Maintain internal state: current position, current time, list of waypoints, list of arrival times, and list of mode strings.
+-- On the first command, auto-insert a starting waypoint at the current position and `t=0` if the list is empty.
+-- Each command handler extracts numeric values via regex, advances the time accumulator, updates the current position, appends the **end** waypoint, and appends the mode string.
++- On the first command, auto-insert exactly one starting waypoint at the current position with cumulative time `t=0` if the list is empty. Do not append a mode during this initialization step and never overwrite previously stored modes.
++- Each command handler extracts numeric values via regex, computes a positive segment duration, advances the cumulative time accumulator, updates the current position, appends exactly one **end** waypoint, and appends exactly one matching lowercase mode string.
++- `waypoint_times` must be cumulative arrival times in seconds and strictly increasing for every appended waypoint after the initial `t=0` waypoint.
+ - After all commands are processed, convert the lists to a `(4 × n)` numpy array (rows: x, y, z, yaw) and a `(n,)` time array.
+ - Expose a top-level `parse_flight_plan(text)` function that instantiates the class, feeds it each line, and returns `(waypoints, waypoint_times, modes)`.
+ 
+ ## Regex Strategy
+ 
+-Write one case-insensitive pattern per command type. Each pattern captures only the numeric fields:
++Normalize each input line with `.strip().lower()` before matching. Write one robust case-insensitive regex per command type and capture only numeric fields.
++
++Accepted numeric format for every coordinate, height, yaw, or duration: signed integers or floats such as `1`, `-2`, `+3.5`, `-0.25`. Regexes must tolerate variable whitespace around keywords, parentheses, and commas.
+ 
+ - **Takeoff / Hover / Land**: capture height and duration (2 groups).
+-- **Fly**: capture start coordinates `(x, y, z)` and end coordinates `(x', y', z')` plus duration (7 groups). The `from (...)` and `to (...)` parts must handle optional whitespace around commas.
++- **Fly**: capture start coordinates `(x, y, z)` and end coordinates `(x', y', z')` plus duration (7 groups). The `from (...)` and `to (...)` sections must allow optional whitespace around commas and numbers.
+ 
+-Use `re.IGNORECASE` so capitalisation does not matter.
++Use `re.IGNORECASE` so capitalization does not matter after normalization.
+ 
+ ## Key Design Rules
+ 
+@@ -63,3 +70,39 @@
+ # waypoint_times : [0, 3]
+ # modes : ['takeoff']
+ ```
++
++
++
++## Explicit Command Examples
++
++```python
++# Default yaw is always 0 unless explicitly supported elsewhere.
++
++# Takeoff
++parse_flight_plan("Take off to 1 m height in 3 seconds")
++# start waypoint auto-inserted at t=0: (0,0,0,0)
++# end waypoint appended at t=3:      (0,0,1,0)
++# waypoint_times == [0, 3]
++# modes == ['takeoff']
++
++# Hover
++parse_flight_plan("Hover at 1 m height for 5 seconds")
++# start waypoint auto-inserted at t=0: (0,0,0,0)
++# end waypoint appended at t=5:        (0,0,1,0)
++# waypoint_times == [0, 5]
++# modes == ['hover']
++
++# Fly
++parse_flight_plan("Fly from (0, 0, 1) to (2, -1, 1.5) in 4 seconds")
++# start waypoint auto-inserted at t=0: (0,0,0,0)
++# end waypoint appended at t=4:        (2,-1,1.5,0)
++# waypoint_times == [0, 4]
++# modes == ['fly']
++
++# Land
++parse_flight_plan("Land from 1.5 m height in 2 seconds")
++# start waypoint auto-inserted at t=0: (0,0,0,0)
++# end waypoint appended at t=2:        (0,0,0,0)
++# waypoint_times == [0, 2]
++# modes == ['land']
++```
+--- before/position-controller-trajectory-planner/SKILL.md
++++ candidate/position-controller-trajectory-planner/SKILL.md
+@@ -23,6 +23,13 @@
+ | `'fly'` | Cubic spline from start position to end position |
+ | `'land'` | Cubic spline from current height to ground |
+ 
++
++Mode semantics must be enforced explicitly in the generated desired-state matrix:
++
++- `hover`: every timestep keeps constant `[x, y, z]` with zero linear velocity and zero linear acceleration
++- `takeoff` / `land`: use a vertical-only spline (`x` and `y` fixed for the full segment) with smooth `z`, zero terminal vertical velocity/acceleration, and zero lateral velocity/acceleration
++- `fly`: use a 3D spline between endpoints with continuous position/velocity/acceleration and smooth yaw interpolation between `yaw_start` and `yaw_end`
++
+ ### WaypointTrajectory — implementation logic
+ 
+ Build a callable object that steps through a cubic spline one sample at a time:
+@@ -49,6 +56,17 @@
+ - rows `9:12` → desired angular velocity `[p, q, r]`; use zeros unless a yaw-rate profile is commanded
+ - rows `12:15` → desired linear acceleration `[ax, ay, az]` from the spline second derivative after limit enforcement
+ 
++
++At every timestep `k`, the planned acceleration rows must satisfy the physical limits exactly:
++
++```python
++ax, ay, az = trajectory_state[12:15, k]
++assert np.sqrt(ax**2 + ay**2) <= accel_limit_horiz + 1e-9
++assert -accel_limit_down - 1e-9 <= az <= accel_limit_up + 1e-9
++```
++
++These checks apply to the final saved `planned_trajectory.npy`, not only to intermediate controller commands.
++
+ Mode boundary conditions should be deterministic:
+ 
+ - `hover`: constant position, zero velocity/acceleration/yaw-rate for the entire segment
+@@ -63,7 +81,7 @@
+ 3. If any sample violates `accel_limit_horiz`, `accel_limit_up`, or `accel_limit_down`, stretch that segment duration by a factor such as `1.1-1.3`
+ 4. Refit/re-evaluate the spline and repeat until all samples satisfy limits
+ 
+-Do not simply clip acceleration samples without retiming the segment, because clipping breaks derivative consistency and often increases tracking error.
++Do not simply clip acceleration samples without retiming the segment, because clipping breaks spline derivative consistency, introduces discontinuities between position/velocity/acceleration, and often causes the controller to exceed the `< 0.05 m` tracking-error requirement. Prefer duration scaling / time stretching until all sampled accelerations satisfy the limits naturally.
+ ## Position Controller
+ 
+ ### Implementation Logic
+@@ -108,6 +126,17 @@
+    ```
+ 6. If thrust or acceleration saturates, freeze/reduce the integrator to avoid windup. Reset the integrator on major mode transitions (`takeoff↔hover↔fly↔land`) or after prolonged saturation.
+ 7. Return `(thrust, acc_cmd)`.
++
++
++The outer-loop controller should be structured as feedforward plus feedback:
++
++```python
++acc_ff = desired_acc
++acc_fb = kp * pos_err + ki * integral_e + kd * vel_err
++acc_cmd = acc_ff + acc_fb
++```
++
++Apply acceleration saturation before thrust conversion so the commanded motion remains consistent with the planner limits. Anti-windup logic must remain active whenever thrust or acceleration saturates near `thrust_min` / `thrust_max`.
+ 
+ Use `make_position_integral()` to create a fresh `{"e": zeros(3)}` dict before the loop. Never use a mutable default for this state.
+ 
+--- before/stepinfo-3d/SKILL.md
++++ candidate/stepinfo-3d/SKILL.md
+@@ -9,8 +9,24 @@
+ 
+ 
+ **Verifier alignment / choosing 1D vs 3D:**
++
++**`metrics_3d.json` schema fidelity (verifier-critical):**
++- Always write `metrics_3d.json` with **exactly** these keys at top level: `mode`, `RiseTime`, `SettlingTime`, `Overshoot_pct`, `SteadyStateError`.
++- The `mode` field is **required** and must be a lowercase string in `{ "takeoff", "hover", "land", "fly" }` matching the command segment you are evaluating.
++- If `mode` is missing, misspelled, capitalized differently, or does not match the command type, the verifier may count the run as successful for thresholds but still report **missing modes** (e.g., only one mode appears to succeed).
++
++**Example (copy/paste; keep keys/names exactly):**
++```json
++{
++  "mode": "takeoff",
++  "RiseTime": 1.23,
++  "SettlingTime": 2.45,
++  "Overshoot_pct": 3.1,
++  "SteadyStateError": 0.01
++}
++```
+ - Use **1D `stepinfo` on `z`** only when the command is a pure vertical motion (target x,y unchanged and you evaluate altitude response).
+-- Use **`stepinfo_3d`** whenever the commanded final position differs in more than one axis *or* whenever the verifier expects `metrics_3d.json` based on Euclidean distance to the final 3D target.
++- Use **`stepinfo_3d`** whenever the commanded final position differs in more than one axis *or* whenever the verifier expects `metrics_3d.json` computed from the **Euclidean distance to the final 3D target**. (This is the common case for `fly` and any non-pure-vertical move.)
+ - Do **not** mix: computing 1D metrics for a diagonal move will generally disagree with the verifier’s 3D-distance-based thresholds and can mislead PID tuning.
+ 
+ | Scenario | Metric to use |
+@@ -22,6 +38,10 @@
+ 1D metrics break for diagonal flight because the axes are coupled — thrust that corrects x also affects y and z.
+ 
+ ## Metrics Defined
++
++**Signal used for all 3D metrics (unless explicitly pure-vertical 1D z-step):**
++- Compute distance as `dist[k] = ||p_actual[k] − p_target_final||₂`, where `p_target_final` is the **final commanded 3D target position** for the segment.
++- Use the same `dist` definition consistently for **RiseTime**, **SettlingTime**, **Overshoot_pct**, and **SteadyStateError** to match the verifier.
+ 
+ | Metric | Definition |
+ |---|---|
+@@ -86,6 +106,12 @@
+ 
+ Return a dict with keys `RiseTime`, `SettlingTime`, `Overshoot_pct`, `SteadyStateError`.
+ 
++
++## Writing `metrics_3d.json` (verifier-aligned)
++- Serialize the returned dict **plus** the required `mode` field into `metrics_3d.json`.
++- `mode` must be exactly one of: `takeoff`, `hover`, `land`, `fly`.
++- Do not rename keys (e.g., `Overshoot` vs `Overshoot_pct`) or change units; schema/key drift can cause commands to be marked unsuccessful or not counted toward the required-mode success check.
++
+ ## Usage in Simulation
+ 
+ ```python

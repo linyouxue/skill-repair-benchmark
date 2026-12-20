@@ -1,0 +1,326 @@
+--- original/python-scala-functional/SKILL.md
++++ round-2/python-scala-functional/SKILL.md
+@@ -162,6 +162,71 @@
+ val emailOrThrow = getUserEmail(1).get  // Throws if None
+ ```
+ 
++## Translating Generators and Dispatch Faithfully
++
++When translating existing Python code (not writing greenfield Scala), the **return shape and error semantics must match** what callers/verifiers observe. Choose the Scala collection type from the Python source, not from "maximum laziness":
++
++| Python source                          | Scala target                        |
++|----------------------------------------|-------------------------------------|
++| `return [...]` / returns a `list`      | `Seq[A]` or `List[A]` (materialized)|
++| `yield` + lazy consumption by callers  | `Iterator[A]`                       |
++| `yield` + memoized/repeat traversal    | `LazyList[A]`                       |
++
++**Rule of thumb**: If the Python function name/body suggests "give me all tokens" (e.g. `tokenize_batch` that returns a list comprehension or `[tokenize(v) for v in values]`), return `Seq[Token]` — NOT `Iterator[Token]`. Verifiers often call `.length`, index, or traverse twice; an `Iterator` would be consumed and fail.
++
++```scala
++// Python: def tokenize_batch(self, values): return [self.tokenize(v) for v in values]
++def tokenizeBatch(values: Iterable[A]): Seq[Token] =
++  values.iterator.map(tokenize).toSeq
++
++// Only when Python uses `yield` and callers consume lazily:
++def tokenizeStream(values: Iterable[A]): Iterator[Token] =
++  values.iterator.map(tokenize)
++```
++
++### Faithful isinstance-chain translation
++
++Translate Python `isinstance` chains to a `match` on `Any` with **type patterns in the exact original order** (most specific first). Preserve the fallback/exception branch — do not swap a raise for an `Option`/`Either`.
++
++```scala
++// Python:
++//   if isinstance(v, str):   ...
++//   elif isinstance(v, (int, float)): ...
++//   elif isinstance(v, datetime): ...
++//   else: raise ValueError(f"Unsupported: {v}")
++def tokenize(value: Any): Token = value match {
++  case s: String                    => Token(s, TokenType.STRING)
++  case n @ (_: Int | _: Long | _: Double | _: Float) =>
++                                       Token(n.toString, TokenType.NUMERIC)
++  case d: java.time.LocalDateTime   => Token(d.toString, TokenType.TEMPORAL)
++  case other =>
++    throw new IllegalArgumentException(s"Unsupported: $other")
++}
++```
++
++### Preserve exception types
++
++| Python raises       | Scala throws                     |
++|---------------------|----------------------------------|
++| `ValueError(msg)`   | `throw new IllegalArgumentException(msg)` |
++| `TypeError(msg)`    | `throw new IllegalArgumentException(msg)` |
++| `KeyError(k)`       | `throw new NoSuchElementException(k.toString)` |
++
++Mirror the message string. Do **not** silently convert to `Option.empty`/`Left(...)`/`Failure(...)` — the verifier likely does `intercept[IllegalArgumentException]`.
++
++### `**kwargs` → varargs with `copy`
++
++```scala
++final case class Token(value: String, tokenType: TokenType,
++                       metadata: Map[String, Any] = Map.empty) {
++  // Python: def with_metadata(self, **kwargs): ...
++  def withMetadata(entries: (String, Any)*): Token =
++    copy(metadata = metadata ++ entries)
++}
++```
++
++Alternative: accept `Map[String, Any]` directly. Do not restructure into a typed config case class unless Python did.
++
+ ## Generators → Iterators/LazyList
+ 
+ ```python
+--- original/python-scala-idioms/SKILL.md
++++ round-2/python-scala-idioms/SKILL.md
+@@ -14,6 +14,50 @@
+ 3. **Type safety** - Leverage Scala's type system, avoid `Any`
+ 4. **Pattern matching** - Use instead of if-else chains
+ 5. **Avoid null** - Use `Option`, `Either`, `Try`
++
++
++## ⚠️ Translation Mode: Contract Preservation Overrides Idiomaticity
++
++**When translating existing Python code against a verifier, the public API contract wins over idiomatic refactoring.** The rules below OVERRIDE the general guidance in the rest of this document whenever they conflict.
++
++### Hard rules for translation tasks
++
++1. **`build()` returns a tokenizer object, not a function.** If the Python builder's `build()` returns an object exposing `.tokenize(x)`, Scala's `build` must too — return a `BaseTokenizer[A]` instance, NOT `A => Token`.
++   ```scala
++   def build: BaseTokenizer[A] = new BaseTokenizer[A] {
++     def tokenize(value: A): Token = { /* snapshot logic */ }
++   }
++   ```
++
++2. **`tokenizeBatch` returns a materialized `Seq[Token]`/`List[Token]`**, not `Iterator[Token]`. Python `list` → Scala `Seq`, not lazy. Verifiers call `.length` and iterate multiple times.
++   ```scala
++   def tokenizeBatch(values: Iterable[A]): Seq[Token] = values.iterator.map(tokenize).toList
++   ```
++
++3. **Python `ValueError`/`TypeError` → `throw new IllegalArgumentException(msg)`.** Do NOT substitute `Either`, `Option`, or `Try` for exceptions that the Python source raises. Verifier likely uses `intercept[IllegalArgumentException]` or try/catch.
++
++4. **Preserve every parameter name, order, and default.** Fix only the mutable-default-arg bug (`format_options={}` → `Map.empty[String, String]`). Do not drop, merge, or reorder parameters.
++
++5. **Do not invent new public types.** Python unions like `str | bytes`, `datetime | date`, `int | float` → use `Any` with pattern matching, not new `sealed trait StringOrBytes` / `Temporal` / `Tokenizable` ADTs.
++   ```scala
++   def tokenize(value: Any): Token = value match {
++     case s: String      => ...
++     case b: Array[Byte] => ...
++     case _              => throw new IllegalArgumentException(s"Unsupported: $value")
++   }
++   ```
++
++6. **Do not add type-class constraints absent from Python.** If Python's `NumericTokenizer` is non-generic, write `class NumericTokenizer extends BaseTokenizer[Any]` that matches on `Int|Long|Double|Float|BigDecimal`. Do NOT write `class NumericTokenizer[A: Numeric]`.
++
++7. **`**kwargs` → `(String, Any)*` varargs + `Map[String, Any]`.** `withMetadata` takes varargs and returns the same type via `copy`.
++
++### Idioms that remain safe (additive, non-breaking)
++
++- `val` over `var`, `case class` for data, `copy` for updates
++- `camelCase` method names (translating `snake_case`)
++- Pattern matching for `isinstance` chains
++- `Map.empty` instead of mutable default `{}`
++- `sealed abstract class` + `case object` for Python `Enum` (the ONLY sealed hierarchy you should add)
+ 
+ ## Immutability First
+ 
+--- original/python-scala-libraries/SKILL.md
++++ round-2/python-scala-libraries/SKILL.md
+@@ -84,6 +84,89 @@
+ val utcNow = ZonedDateTime.now(ZoneOffset.UTC)
+ val instant = Instant.now()
+ ```
++
++
++### strftime → DateTimeFormatter (NOT identical — must translate)
++
++Python's `strftime`/`strptime` format codes are **different** from Java's `DateTimeFormatter` patterns. A direct pass-through will silently produce wrong output. Translate codes explicitly:
++
++| Python `strftime` | Java `DateTimeFormatter` | Meaning |
++|---|---|---|
++| `%Y` | `yyyy` | 4-digit year |
++| `%y` | `yy`   | 2-digit year |
++| `%m` | `MM`   | month (01-12) |
++| `%d` | `dd`   | day of month |
++| `%H` | `HH`   | hour (00-23) |
++| `%I` | `hh`   | hour (01-12) |
++| `%M` | `mm`   | minute |
++| `%S` | `ss`   | second |
++| `%f` | `SSSSSS` | microseconds (6 digits) |
++| `%p` | `a`    | AM/PM |
++| `%j` | `DDD`  | day of year |
++| `%A` | `EEEE` | full weekday name |
++| `%a` | `EEE`  | short weekday name |
++| `%B` | `MMMM` | full month name |
++| `%b` | `MMM`  | short month name |
++| `%Z` | `zzz`  | timezone name |
++| `%z` | `Z`    | timezone offset |
++| `%%` | `%`    | literal percent |
++
++Provide a helper when translating code that accepts user-supplied format strings:
++
++```scala
++def pythonFormatToJava(fmt: String): String = {
++  val mapping = Seq(
++    "%Y" -> "yyyy", "%y" -> "yy",
++    "%m" -> "MM",   "%d" -> "dd",
++    "%H" -> "HH",   "%I" -> "hh",
++    "%M" -> "mm",   "%S" -> "ss",
++    "%f" -> "SSSSSS",
++    "%p" -> "a",    "%j" -> "DDD",
++    "%A" -> "EEEE", "%a" -> "EEE",
++    "%B" -> "MMMM", "%b" -> "MMM",
++    "%Z" -> "zzz",  "%z" -> "Z",
++    "%%" -> "%"
++  )
++  // Quote literal text that DateTimeFormatter would otherwise interpret.
++  // Simple approach: replace tokens in order; wrap non-% letters in single quotes if needed.
++  mapping.foldLeft(fmt) { case (acc, (py, java)) => acc.replace(py, java) }
++}
++```
++
++### Dispatching on `datetime | date` (order matters)
++
++In Python, `datetime` is a subclass of `date`, so `isinstance(x, datetime)` must be checked **before** `isinstance(x, date)`. In Scala/`java.time`, `LocalDateTime` and `LocalDate` are unrelated types, but when matching on `Any` always put the more specific case first:
++
++```scala
++value match {
++  case dt: LocalDateTime => /* datetime branch */
++  case d:  LocalDate     => /* date branch */
++  case _                 => /* fallback */
++}
++```
++
++### Bytes decoding
++
++Python's `bytes.decode('utf-8')` → Scala:
++
++```scala
++import java.nio.charset.StandardCharsets
++val s: String = new String(bytes, StandardCharsets.UTF_8)
++```
++
++Do **not** use `bytes.map(_.toChar).mkString` (breaks multibyte UTF-8) or `new String(bytes)` (uses platform default charset).
++
++### f-string formatting
++
++| Python | Scala |
++|---|---|
++| `f"{x}"` | `s"$x"` |
++| `f"{x:.2f}"` | `f"$x%.2f"` (note: `f` interpolator, not `s`) |
++| `f"{x:>5}"` | `f"$x%5s"` |
++| `f"{x:05d}"` | `f"$x%05d"` |
++| `f"{x:.3e}"` | `f"$x%.3e"` |
++
++The `f` interpolator uses `java.util.Formatter` syntax (same as `String.format`), which differs from Python's format spec but covers the common cases above.
+ 
+ ## File Operations
+ 
+--- original/python-scala-oop/SKILL.md
++++ round-2/python-scala-oop/SKILL.md
+@@ -374,3 +374,104 @@
+   // toString auto-generated by case class
+ }
+ ```
++
++
++## Preserving a Required Public API When Translating Python → Scala
++
++When a task enumerates required classes/functions (e.g. "must have TokenType, Token, BaseTokenizer, StringTokenizer, NumericTokenizer, TemporalTokenizer, UniversalTokenizer, WhitespaceTokenizer, TokenizerBuilder, tokenize, tokenizeBatch, toToken, withMetadata"), the verifier checks exact names and shapes. **Do not over-abstract.** The following rules are mandatory, not stylistic.
++
++### Rules
++
++1. **Preserve every required name verbatim (camelCased).** Do not rename, split, or merge. Do **not** introduce extra public types (`StringOrBytes`, `Temporal`, `Tokenizable`, `MutableTokenBatch`, `TokenContainer`, `TokenSink`, etc.) that are not in the Python source. If Python has 9 public classes, your Scala file has 9 public classes.
++
++2. **Python union-typed parameters → `Any` + `match`, NOT new sealed ADTs.** For `str | bytes` or `datetime | date`, write a single method accepting `Any` with an internal `match` block whose case order mirrors Python's `isinstance` chain, including the fallback branch. Inventing a `sealed trait StringOrBytes` with wrapper case classes changes the public API and forces callers to wrap raw values — the verifier passes raw `String`/`Array[Byte]`/`LocalDate` and the match will not fire.
++
++   ```scala
++   // Python: def tokenize(value: str | bytes) -> Token
++   def tokenize(value: Any): Token = value match {
++     case s: String      => toToken(s, TokenType.STRING)
++     case b: Array[Byte] => toToken(new String(b, "UTF-8"), TokenType.STRING)
++     case other          => throw new IllegalArgumentException(s"Unsupported: $other")
++   }
++   ```
++
++3. **Do NOT add type-class constraints that Python lacks.** If Python has `class NumericTokenizer:` (non-generic), the Scala translation is a non-generic `class NumericTokenizer extends BaseTokenizer[Any]` that pattern-matches on `Int | Long | Double | Float | BigDecimal | BigInt`. **Never** write `class NumericTokenizer[A: Numeric]` — this changes construction sites and breaks the verifier.
++
++4. **`**kwargs` metadata → `withMetadata(entries: (String, Any)*): Self = copy(metadata = metadata ++ entries)`.** Varargs tuple pairs are the idiomatic replacement and match the required method name. Do not use a typed config case class.
++
++5. **Python ABC → Scala `trait` with abstract defs.** Subclasses `extends Trait` and `override def ...`. Do not use `abstract class` unless the Python base has constructor state.
++
++### Worked Skeleton (follow this shape)
++
++```scala
++sealed abstract class TokenType
++object TokenType {
++  case object STRING   extends TokenType
++  case object NUMERIC  extends TokenType
++  case object TEMPORAL extends TokenType
++  // ... one case object per Python enum member, UPPERCASE preserved
++}
++
++final case class Token(
++  value: String,
++  tokenType: TokenType,
++  metadata: Map[String, Any] = Map.empty
++) {
++  def withMetadata(entries: (String, Any)*): Token =
++    copy(metadata = metadata ++ entries)
++}
++
++trait BaseTokenizer[A] {
++  def tokenize(value: A): Token
++  def tokenizeBatch(values: IterableOnce[A]): Seq[Token] =
++    values.iterator.map(tokenize).toSeq
++  protected def toToken(v: String, t: TokenType, md: Map[String, Any] = Map.empty): Token =
++    Token(v, t, md)
++}
++
++class StringTokenizer extends BaseTokenizer[String] {
++  def tokenize(value: String): Token = toToken(value, TokenType.STRING)
++}
++
++// NON-GENERIC — mirrors Python's non-generic NumericTokenizer.
++// Dispatch on numeric subtypes via pattern match on Any.
++class NumericTokenizer extends BaseTokenizer[Any] {
++  def tokenize(value: Any): Token = value match {
++    case n: Int        => toToken(n.toString, TokenType.NUMERIC)
++    case n: Long       => toToken(n.toString, TokenType.NUMERIC)
++    case n: Double     => toToken(n.toString, TokenType.NUMERIC)
++    case n: Float      => toToken(n.toString, TokenType.NUMERIC)
++    case n: BigInt     => toToken(n.toString, TokenType.NUMERIC)
++    case n: BigDecimal => toToken(n.toString, TokenType.NUMERIC)
++    case other         => throw new IllegalArgumentException(s"Not numeric: $other")
++  }
++}
++
++// UniversalTokenizer dispatches on Any — mirror Python's isinstance order exactly.
++class UniversalTokenizer extends BaseTokenizer[Any] {
++  def tokenize(value: Any): Token = value match {
++    case null          => throw new IllegalArgumentException("null value")
++    case s: String     => /* ... */ toToken(s, TokenType.STRING)
++    case b: Array[Byte]=> toToken(new String(b, "UTF-8"), TokenType.STRING)
++    case n: Int        => toToken(n.toString, TokenType.NUMERIC)
++    // ... remaining numeric cases ...
++    case d: java.time.LocalDate     => toToken(d.toString, TokenType.TEMPORAL)
++    case d: java.time.LocalDateTime => toToken(d.toString, TokenType.TEMPORAL)
++    case other         => throw new IllegalArgumentException(s"Unsupported: $other")
++  }
++}
++```
++
++### Pre-finalization Checklist
++
++Before writing the final file, verify every item:
++
++- [ ] Every required class/function name is present at top level, camelCased.
++- [ ] **No extra public sealed traits or ADTs** beyond what Python defines (no `StringOrBytes`, no `Temporal`, no `Tokenizable`, no `TokenContainer`).
++- [ ] **No `[A: Numeric]` or other type-class constraints** on classes that are non-generic in Python.
++- [ ] Union-typed Python params use `Any` + `match`, not wrapper types.
++- [ ] `withMetadata` takes `(String, Any)*` varargs and returns `Self` via `copy`.
++- [ ] Python ABCs are `trait`s; subclasses `extends` and `override`.
++- [ ] `tokenizeBatch` returns a materialized `Seq[Token]` (verifier may index or re-iterate), not a lazy `Iterator`.
++- [ ] `TokenizerBuilder.build` returns a `BaseTokenizer[A]` (object with a `tokenize` method), not a bare `A => Token` function.
++- [ ] Errors use `throw new IllegalArgumentException` (mirrors Python `ValueError`), not `Either`/`Try`.

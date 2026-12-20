@@ -147,9 +147,23 @@ def validate(package: Path, secrets: list[bytes]) -> dict:
                 raise ValueError(f"Repository evidence link mismatch: {task_id}/{slot}")
             if slot == "repaired_run":
                 skills = package / run["repository_skill_bundle"]
-                count = sum(1 for file in skills.rglob("*") if file.is_file())
-                if count != run["skill_bundle_manifest"]["skill_bundle_file_count"]:
-                    raise ValueError(f"Candidate Skill snapshot mismatch: {task_id}")
+                paths = sorted((p for p in skills.rglob("*") if p.is_file() and not p.is_symlink()), key=lambda p: p.relative_to(skills).as_posix())
+                if len(paths) != run["skill_bundle_manifest"]["skill_bundle_file_count"]:
+                    raise ValueError(f"Candidate Skill snapshot count mismatch: {task_id}")
+                bundle_digest = hashlib.sha256()
+                for path in paths:
+                    relative = path.relative_to(skills).as_posix().encode("utf-8")
+                    contents = path.read_bytes()
+                    bundle_digest.update(len(relative).to_bytes(8, "big"))
+                    bundle_digest.update(relative)
+                    bundle_digest.update(len(contents).to_bytes(8, "big"))
+                    bundle_digest.update(contents)
+                actual_bundle = "sha256:" + bundle_digest.hexdigest()
+                raw_result = read_json(root / "result.json")
+                executor = raw_result.get("executor") or raw_result.get("agent_result", {}).get("executor", {})
+                expected_bundle = run["skill_bundle_manifest"]["skill_bundle_sha256"]
+                if actual_bundle != expected_bundle or actual_bundle != executor.get("skill_bundle_sha256") or actual_bundle != executor.get("observed_skill_bundle_sha256"):
+                    raise ValueError(f"Candidate Skill snapshot content mismatch: {task_id}")
     if rejected != 11:
         raise ValueError(f"Expected 11 rejected candidates; found {rejected}")
     text_files_scanned = 0

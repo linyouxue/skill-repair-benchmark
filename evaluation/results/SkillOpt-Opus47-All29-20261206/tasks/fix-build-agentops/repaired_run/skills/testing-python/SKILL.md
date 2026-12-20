@@ -5,6 +5,36 @@ description: Write and evaluate effective Python tests using pytest. Use when wr
 
 # Writing Effective Python Tests
 
+
+## Timestamp-equality failures are recorder bugs
+
+When a test fails with `assert a.timestamp != b.timestamp` showing **equal values** after any `sleep(...)`, the timestamp recorder is lossy. **Fix it in the production source (e.g. `helpers.py`), never in the test.**
+
+Mandatory checklist:
+
+1. `grep -rn "isoformat(timespec=" .` — if you see `'milliseconds'` or `'seconds'`, change to `'microseconds'`.
+2. `grep -rn "utcfromtimestamp" .` — `datetime.utcfromtimestamp(...)` is deprecated; replace with `datetime.now(timezone.utc)`. A `DeprecationWarning` in captured output is a strong tell.
+3. If strict ordering is required, back the helper with `time.perf_counter_ns()` or a monotonic counter so rapid successive calls are guaranteed distinct.
+
+Before/after patch of `helpers.py`:
+
+```python
+# Before — millisecond truncation + deprecated API; two calls within 150ms collide
+from datetime import datetime
+import time
+
+def get_ISO_time():
+    return datetime.utcfromtimestamp(time.time()).isoformat(timespec='milliseconds') + 'Z'
+
+# After — microsecond precision, timezone-aware, non-deprecated
+from datetime import datetime, timezone
+
+def get_ISO_time():
+    return datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+```
+
+**Build-repair / BugSwarm rule:** every failing test blocks the verifier. Never label a failure "pre-existing", "flaky", or "out of scope" without first diffing against the oracle passing commit (`git log`, `git diff <passing-sha> -- <path>`). If the oracle commit changes `helpers.py` or similar source, that is your fix — port it.
+
 ## Core Principles
 
 Every test should be **atomic**, **self-contained**, and test **single functionality**. A test that tests multiple things is harder to debug and maintain.
@@ -218,3 +248,6 @@ Before submitting tests:
 - [ ] Using in-memory transport (not HTTP) unless testing networking
 - [ ] Parameterization for variations of same behavior
 - [ ] Separate tests for different behaviors
+
+
+- [ ] Timestamp-equality failures traced to the recorder helper (precision/`utcfromtimestamp`), fixed in source — not dismissed as pre-existing

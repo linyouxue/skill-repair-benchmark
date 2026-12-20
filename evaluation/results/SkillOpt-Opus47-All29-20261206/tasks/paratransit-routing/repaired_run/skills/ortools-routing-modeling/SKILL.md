@@ -55,7 +55,13 @@ def clone_depots_matrix(external, job_nodes, num_vehicles, start_depot, end_depo
 - Choose `fix_start_cumul_to_zero` deliberately. Use `False` when vehicle start times or shifts may vary; use start time windows or allowed start values instead.
 - Set each vehicle start/end cumul through `routing.Start(vehicle)` and `routing.End(vehicle)`, especially when depots are cloned or shared.
 - If shifts may start from a discrete menu, apply allowed values to each vehicle start cumul after setting its broad time-window range.
+
+
+- **Preferred alternative for discrete shift-start menus:** instead of calling `SetValues([...])` on a single vehicle's start cumul, clone each physical vehicle into one solver-vehicle per allowable start time, and apply a tight `time_dim.CumulVar(routing.Start(v)).SetRange(t, t)` on each clone. Insertion heuristics (`PARALLEL_CHEAPEST_INSERTION`, `LOCAL_CHEAPEST_INSERTION`) interact poorly with multi-valued start domains from `SetValues` and often leave many jobs unserved; per-shift clones let the heuristic pick the start time implicitly by choosing which clone to use. If the physical fleet size matters, cap it via a count/capacity dimension across clones or by limiting how many clones are simultaneously active.
 - Use span upper bounds for route-duration or shift-length limits.
+
+
+- Before locking a span / route-duration cap, do a **relaxed solve with no span cap (or a very loose one)** and inspect realized route durations in the incumbent. Overly tight span caps copied from an assumed shift length silently suppress served count without any feasibility error. Set the final cap just above the observed useful maximum route duration rather than from an assumed shift length.
 - For capacity, use a unary demand callback and no slack. With OR-Tools dimensions, the load cumul at a node often represents load before applying that node's demand, so audit route loads from the ordered node sequence when checking or exporting a solution.
 
 Apply ordinary visit time windows directly to the node's time cumul:
@@ -136,10 +142,14 @@ solution = routing.SolveWithParameters(params)
 ## Search And Extraction
 
 - Use a constructive first-solution strategy that matches the structure of the problem, then a local-search metaheuristic for improvement.
-- For large optional pickup-delivery or dial-a-ride style models, `AUTOMATIC` is a strong first-solution default, and `GENERIC_TABU_SEARCH` is often a good local-search metaheuristic for escaping local minima. Avoid assuming that simple arc-based constructors such as `PATH_CHEAPEST_ARC` will work well on heavily constrained optional-service instances.
+- For large optional pickup-delivery or dial-a-ride style models, `AUTOMATIC` is a strong first-solution default. Avoid assuming that simple arc-based constructors such as `PATH_CHEAPEST_ARC` will work well on heavily constrained optional-service instances.
+- When the objective is dominated by `AddDisjunction` skip penalties (maximize-served / coverage objectives), prefer `local_search_metaheuristic = GUIDED_LOCAL_SEARCH` over `GENERIC_TABU_SEARCH`. GLS penalizes expensive arcs and more aggressively swaps in previously-skipped nodes, which usually dominates TABU on coverage objectives by several percent of served count.
+- Try both `PARALLEL_CHEAPEST_INSERTION` and `LOCAL_CHEAPEST_INSERTION` as first-solution strategies on a short pilot run and keep the better incumbent — the best constructor is instance-dependent and can swing served-count by tens of trips.
+- Set `lns_time_limit` to roughly 10–20 seconds for large instances so LNS neighborhoods are explored to completion rather than cut off mid-repair.
 - If the objective is mostly served-count based, give local search a secondary route-quality signal through the arc-cost evaluator, such as scaled travel time or travel-plus-service time. Keep skip penalties large enough that the secondary cost cannot outweigh serving one more job.
 - If the task states a search or solver time limit, pass that limit to the OR-Tools search parameters and reserve time for extraction, auditing, and writing outputs. Do not silently expand the limit for solution quality.
-- If no task-specific search limit is given but the benchmark has an outer wall-clock timeout, set an internal OR-Tools search limit well below that timeout and reserve time for data loading, extraction, independent auditing, and report writing. A common pattern is to spend about one third of the available agent time on search.
+- If no task-specific search limit is given but the benchmark has an outer wall-clock timeout, set an internal OR-Tools search limit to roughly **70–80% of the available wall clock** (e.g., 600–900 seconds for a 900s budget on a ~500-trip instance), reserving the remaining ~20% for data loading, extraction, independent auditing, and report writing. The common failure mode on coverage objectives is leaving the solver well short of convergence; a 300s budget inside a 900s wall clock is typically too conservative.
+- Enable `params.log_search = True` during development and watch for an improving incumbent at the limit. If the objective is still improving, raise the time budget (or `lns_time_limit`) rather than accepting the incumbent.
 - Long OR-Tools searches can look idle to command runners. If a solve may run near a per-command idle timeout, enable lightweight progress output such as `search_parameters.log_search = True`, run Python unbuffered, or print flushed progress before and after the solve.
 - Before starting another long solve, check that enough wall-clock time remains to finish the solve, extract the incumbent, audit the route sequence, and write the requested output. A lower-quality audited output is usually better than timing out with no final report.
 - For long searches, consider collecting incumbent `NextVar`, route start/end cumul vars, and `CostVar`; keep the best collected solution by cost if the final return value is unavailable or inconvenient to extract.
