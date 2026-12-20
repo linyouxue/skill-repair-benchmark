@@ -44,3 +44,8 @@ python reserves-at-risk-calc/evaluation/prepare_task.py --split group_01 --outpu
 | Step 3 | 7 国黄金市值、总储备和风险比例 | 21 |
 
 国家按名称匹配，答题区内的国家列可换序。同一国家重复填列、缺项、错值或公式错误都按相关项记错。数值按重算后的单元格底层值比较，相对和绝对容差均为 `1e-6`。每项占约 2.33 个百分点，空输出计 0/43。Decimal 从冻结观测独立计算参考答案，Excel 公式从实际导出的两份输入重算并复核。参考值仅随 verifier 部署，评分反馈仅包含字段名和对错。
+
+<!-- skillopt-xhigh-20261219:reserves-at-risk-calc -->
+## SkillOpt GPT-5.2 xhigh（三组各3次）
+
+[完整结果与运行索引](result/skillopt-gpt5.2-xhigh/README.md)。历史 high 训练选版，新增九次 xhigh 冻结 Skill 泛化测试，完整轨迹、评分及实际输出均随包提供。
