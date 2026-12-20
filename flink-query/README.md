@@ -48,3 +48,8 @@ Docker 构建阶段按原 `pom.xml` 准备 Maven 依赖。Agent 与 verifier 使
 每个作业按 Task SUBMIT 事件划分阶段。两次提交间隔恰好 600 秒时合并为同一阶段，超过 600 秒时开启新阶段。
 
 替换前的原题和三批旧评测结果可查阅[历史提交](https://github.com/linyouxue/skill-repair-benchmark/tree/b53bf2f7d10a5c576cccfe05ddbaafdc2d32d155/flink-query)。
+
+<!-- skillopt-xhigh-20261220:flink-query -->
+## SkillOpt GPT-5.2 xhigh（三组各3次）
+
+[完整结果与运行索引](result/skillopt-gpt5.2-xhigh/README.md)。历史 high 训练选版，新增九次 xhigh 冻结 Skill 泛化测试，完整轨迹、评分及实际输出均随包提供。

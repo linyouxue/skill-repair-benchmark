@@ -32,3 +32,8 @@ SkillHone 的 `scale` 第 3 次采用[本地离线 Maven 缓存补测](methods/s
 | 三组等权均值 | — | 80.17% | 单次有效运行 |
 
 `repair` 的 attempt、逐次运行证据、Skill、参考验收和审计说明见 [WML 结果交付](../../result/wml-gpt5.2/README.md)。本次成绩不属于现有三次重复测量的均值。
+
+<!-- skillopt-xhigh-20261220:flink-query -->
+## SkillOpt GPT-5.2 xhigh（三组各3次）
+
+[完整结果与运行索引](methods/skillopt-gpt5.2-xhigh/README.md)。历史 high 训练选版，新增九次 xhigh 冻结 Skill 泛化测试，完整轨迹、评分及实际输出均随包提供。
