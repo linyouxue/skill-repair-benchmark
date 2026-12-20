@@ -27,7 +27,7 @@ metadata:
 verifier:
   type: test-script
   timeout_sec: 300.0
-  service: main
+  service: verifier
   hardening:
     cleanup_conftests: true
 agent:
