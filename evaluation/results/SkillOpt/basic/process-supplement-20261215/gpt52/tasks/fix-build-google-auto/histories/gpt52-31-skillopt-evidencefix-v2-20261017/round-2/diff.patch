@@ -1,0 +1,441 @@
+--- before/maven-build-lifecycle/SKILL.md
++++ candidate/maven-build-lifecycle/SKILL.md
+@@ -123,6 +123,34 @@
+ mvn dependency:tree compiler:compile
+ ```
+ 
++
++### Mixing Plugin Goals with Lifecycle Phases
++
++When Maven executes a command such as:
++
++```bash
++mvn dependency:go-offline clean verify
++```
++
++plugin goals (`dependency:go-offline`) run immediately, while lifecycle phases (`clean`, `verify`) trigger all earlier phases in order.
++
++Practical implications:
++- `dependency:go-offline` can fail before compilation or tests start because it resolves plugins and dependencies first.
++- `clean` should typically appear before build phases so stale `target/` outputs do not affect compilation or tests.
++- `verify` is usually preferred in CI because it includes integration-test and verification steps configured by plugins such as Failsafe or Invoker.
++- `install` is only needed when later modules, integration tests, or external builds expect artifacts to exist in the local Maven repository.
++
++Recommended CI patterns:
++
++```bash
++# Separate dependency/network resolution from the actual build
++mvn -B -U dependency:go-offline
++mvn -B clean verify
++
++# Use install only when downstream consumers need local-repo artifacts
++mvn -B clean install
++```
++
+ ### Phase-to-Goal Bindings
+ 
+ ```xml
+@@ -323,6 +351,31 @@
+ 
+ ## Multi-Module Builds
+ 
++
++### Reactor Failure Troubleshooting
++
++In multi-module builds, Maven executes a reactor build graph. A failure in an early module often causes downstream modules to be skipped or banned because their dependencies were not produced.
++
++Key troubleshooting workflow:
++- Read the `Reactor Summary` section to identify the first failing module. Later failures are often cascading symptoms.
++- Use `-pl <module>` with `-am` to isolate and rebuild only the affected modules and their dependencies.
++- Use `-rf :module-name` after fixing an issue to resume from the failed module instead of rebuilding the entire reactor.
++- Prefer `verify` during diagnosis because it runs the full lifecycle configured for the project, including integration-test and verify hooks.
++- Switch to `install` when integration tests, invoker-plugin builds, or sibling modules require artifacts to exist in the local repository.
++
++Example troubleshooting commands:
++
++```bash
++# Rebuild only a failing module and required dependencies
++mvn verify -pl auto-common -am
++
++# Resume after fixing the failing module
++mvn verify -rf :auto-common
++
++# Install artifacts needed by integration/invoker tests
++mvn clean install
++```
++
+ ### Reactor Options
+ 
+ ```bash
+@@ -338,6 +391,10 @@
+ # Resume from specific module
+ mvn install -rf :module-name
+ 
++
++
++# Build only selected modules plus required dependencies
++mvn verify -pl module-a,module-b -am
+ # Build in parallel
+ mvn install -T 4
+ mvn install -T 1C  # 1 thread per CPU core
+@@ -486,6 +543,10 @@
+ 2. **Consistent Versions** - Lock plugin versions
+ 3. **Profile Isolation** - Keep profiles focused
+ 4. **Fail Fast** - Use `-ff` in CI for quick feedback
++
++
++5. **Read Reactor Summaries** - Fix the first failing module before investigating downstream skipped/banned modules
++6. **Resume Efficiently** - Use `-rf` and `-pl/-am` to avoid rebuilding the full reactor during debugging
+ 5. **Parallel Builds** - Use `-T` for multi-module projects
+ 6. **Skip Wisely** - Know the difference between skip options
+ 7. **Resource Filtering** - Enable only where needed
+--- before/maven-dependency-management/SKILL.md
++++ candidate/maven-dependency-management/SKILL.md
+@@ -275,6 +275,34 @@
+ 
+ ### Analyze Dependencies
+ 
++
++### Diagnose missing-class and NoClassDefFoundError as dependency-graph problems
++
++Errors such as:
++
++- `java.lang.NoClassDefFoundError: com/google/auto/common/MoreElements`
++- `ClassNotFoundException: javax.annotation.Generated`
++
++usually mean the class is **not on the relevant classpath** (compile/test/runtime) due to an unresolved dependency, a wrong scope, an exclusion, or a version conflict.
++
++Workflow:
++
++1. Identify which module fails and whether it is `compile`, `testCompile`, or `runtime`.
++2. Locate the class provider:
++   - `MoreElements` is in `com.google.auto:auto-common`.
++   - `javax.annotation.Generated` may require `javax.annotation:javax.annotation-api` on newer JDKs.
++3. Use the tree to confirm where the expected jar should come from and whether it is omitted or overridden:
++
++```bash
++mvn -pl :<module> -DskipTests dependency:tree -Dverbose -Dincludes=com.google.auto:auto-common
++mvn -pl :<module> -DskipTests dependency:tree -Dverbose -Dincludes=javax.annotation:javax.annotation-api
++```
++
++Fix patterns:
++
++- Add an **explicit** dependency in the module that uses the class (especially for annotation processors and tests).
++- Correct scopes (`test` vs `compile` vs `provided`).
++- Exclude the wrong transitive dependency and add the right one.
+ ```bash
+ # Find unused declared and used undeclared dependencies
+ mvn dependency:analyze
+@@ -324,6 +352,40 @@
+ </dependencyManagement>
+ ```
+ 
++
++### Align versions across modules with dependencyManagement (multi-module consistency)
++
++In multi-module builds, missing-class errors can happen when different modules pull different versions of the same library ("nearest wins"). Use the parent POM’s `<dependencyManagement>` to pin versions once.
++
++Example (align a shared library across modules):
++
++```xml
++<!-- parent/pom.xml -->
++<dependencyManagement>
++  <dependencies>
++    <dependency>
++      <groupId>com.google.auto</groupId>
++      <artifactId>auto-common</artifactId>
++      <version>0.5</version>
++    </dependency>
++    <dependency>
++      <groupId>com.google.guava</groupId>
++      <artifactId>guava</artifactId>
++      <version>18.0</version>
++    </dependency>
++  </dependencies>
++</dependencyManagement>
++
++<!-- module dependencies omit <version> -->
++<dependencies>
++  <dependency>
++    <groupId>com.google.auto</groupId>
++    <artifactId>auto-common</artifactId>
++  </dependency>
++</dependencies>
++```
++
++To validate alignment, run `mvn -DskipTests dependency:tree -Dverbose` and confirm Maven is not selecting different versions in different modules.
+ 
+ 
+ ### Pinning Versions for Older Java Toolchains
+@@ -577,6 +639,26 @@
+ 
+ For older Maven and Java 7 builds, force modern TLS behavior explicitly:
+ 
++
++#### Confirm what actually failed (and whether it is a transport vs POM issue)
++
++When you see errors like `Could not transfer artifact ...` or `Failed to read artifact descriptor`, first determine whether Maven failed to **download bytes** (transport/TLS/proxy) or failed **after** download (bad POM/metadata).
++
++Useful commands:
++
++```bash
++# Force update snapshots/metadata and show which repository/mirror is used
++mvn -U -X -DskipTests dependency:resolve
++
++# Show the dependency tree and where a problematic artifact is coming from
++mvn -DskipTests dependency:tree -Dverbose
++mvn -DskipTests dependency:tree -Dincludes=com.google.auto:auto-common
++
++# Verify mirrors/proxies/credentials that may rewrite URLs
++mvn help:effective-settings
++```
++
++If the log shows `Unrecognized SSL message, plaintext connection?`, it is often a proxy/mirror rewriting HTTPS to HTTP (or TLS interception). This usually cannot be fixed in the POM; prefer fixing **~/.m2/settings.xml** mirrors/proxies in CI.
+ ```bash
+ mvn \
+   -Dhttps.protocols=TLSv1.2 \
+@@ -623,3 +705,71 @@
+ - Troubleshooting classpath issues
+ - Upgrading dependency versions
+ - Excluding problematic transitive dependencies
++
++
++## Cross-JDK Compatibility Shims (JDK 7/8 vs 9+)
++
++Legacy builds often run on JDK 7/8, while newer dependency graphs assume artifacts that were removed from the JDK in 9+.
++
++Common patterns:
++
++### Add APIs removed from the JDK (javax/jakarta annotations)
++
++If compilation fails with `javax.annotation.Generated` missing, add the annotation API explicitly:
++
++```xml
++<dependency>
++  <groupId>javax.annotation</groupId>
++  <artifactId>javax.annotation-api</artifactId>
++  <version>1.3.2</version>
++  <scope>provided</scope>
++</dependency>
++```
++
++(Choose `provided` if the runtime/container supplies it; otherwise use `compile`.)
++
++### Exclude obsolete JDK-internal dependencies (tools.jar era)
++
++Some older tooling/tests pulled `com.sun:tools` (from `tools.jar`) which does not exist as a separate artifact on modern JDKs.
++
++```xml
++<dependency>
++  <groupId>com.example</groupId>
++  <artifactId>some-test-tool</artifactId>
++  <version>1.0</version>
++  <exclusions>
++    <exclusion>
++      <groupId>com.sun</groupId>
++      <artifactId>tools</artifactId>
++    </exclusion>
++  </exclusions>
++</dependency>
++```
++
++If you truly need JDK compiler APIs, depend on `javax.tools` (standard API) and keep code compatible with the target toolchain.
++
++### Use dependency:tree-driven exclusions to fix transitive mismatches
++
++When a transitive dependency drags an incompatible version, exclude it at the edge and add the intended version explicitly:
++
++```xml
++<dependency>
++  <groupId>com.google.auto.service</groupId>
++  <artifactId>auto-service</artifactId>
++  <version>1.0</version>
++  <exclusions>
++    <exclusion>
++      <groupId>com.google.auto</groupId>
++      <artifactId>auto-common</artifactId>
++    </exclusion>
++  </exclusions>
++</dependency>
++
++<dependency>
++  <groupId>com.google.auto</groupId>
++  <artifactId>auto-common</artifactId>
++  <version>0.5</version>
++</dependency>
++```
++
++Always confirm the resulting classpath with `mvn dependency:tree -Dverbose`.
+--- before/maven-plugin-configuration/SKILL.md
++++ candidate/maven-plugin-configuration/SKILL.md
+@@ -32,6 +32,29 @@
+ ```
+ 
+ This is especially important for builds using `maven-dependency-plugin`, `maven-enforcer-plugin`, or custom plugins during bootstrap phases such as `dependency:go-offline` or `dependency:resolve-plugins`.
++
++
++
++**Prefer `settings.xml` mirrors over editing every POM (CI/corporate networks).**
++
++- Use `<pluginRepositories>` when your project must hardcode plugin sources.
++- Prefer a **mirror** in `~/.m2/settings.xml` (or CI-provided settings) when you need to redirect *all* artifact fetches (dependencies **and** plugins) to Nexus/Artifactory.
++
++Example `settings.xml` mirror:
++
++```xml
++<settings>
++  <mirrors>
++    <mirror>
++      <id>corp-mirror</id>
++      <mirrorOf>*</mirrorOf>
++      <url>https://repo.mycompany.example/repository/maven-public/</url>
++    </mirror>
++  </mirrors>
++</settings>
++```
++
++Tip: if dependencies resolve but plugins fail, you likely have a mirror that only covers `<repositories>` traffic (or your build uses pluginGroups/pluginRepos not routed through the same proxy).
+ ### Plugin Structure
+ 
+ ```xml
+@@ -362,7 +385,7 @@
+ mvn -Denforcer.skip=true verify
+ ```
+ 
+-For older Java runtimes, prefer older enforcer plugin releases that still support Java 7 and older Maven cores.
++For older Java runtimes, prefer older enforcer plugin releases that still support Java 7 and older Maven cores (for example, 1.x), and pin it in `<pluginManagement>`.
+ ```xml
+ <plugin>
+     <groupId>org.apache.maven.plugins</groupId>
+@@ -770,3 +793,131 @@
+ - Optimizing build performance
+ - Generating source code
+ - Managing releases and versions
++
++
++
++### Focused troubleshooting: plugin vs dependency resolution, TLS, and plugin classpath
++
++#### 1) First distinguish *plugin* resolution from *dependency* resolution
++
++- **Plugin artifacts** (e.g., surefire, compiler, enforcer) resolve via `<pluginRepositories>` and/or `settings.xml` mirrors.
++- **Project dependencies** resolve via `<repositories>` and/or `settings.xml` mirrors.
++
++When debugging, run both with verbose transfer logging:
++
++```bash
++mvn -X -U -DskipTests dependency:resolve-plugins
++mvn -X -U -DskipTests dependency:go-offline
++```
++
++If *only plugins* fail, fix `<pluginRepositories>` or your `settings.xml` mirror/proxy. If *both* fail, focus on network/TLS/proxy.
++
++#### 2) Legacy TLS / protocol failures (old JDK / old Maven)
++
++Symptoms:
++- `Unrecognized SSL message, plaintext connection?`
++- `handshake_failure`, `PKIX path building failed`
++- downloads failing from `https://repo.maven.apache.org/maven2`
++
++Checks and mitigations:
++- Verify repository URLs: use **https** (not http) and correct host/port.
++- In very old environments, the HTTPS stack may be too old for modern repos. Prefer a corporate mirror/proxy that supports your runtime.
++- Use a `settings.xml` mirror and proxy config rather than editing POMs.
++- If your CI is forcing `-Dhttps.protocols=TLSv1.2` but the JDK cannot negotiate TLSv1.2 reliably, you must upgrade the JDK/Maven or use a compatible mirror. (POM changes cannot fix a broken TLS stack.)
++
++#### 3) Pin compatible plugin versions in `<pluginManagement>` for the build JDK
++
++Pinning prevents Maven defaults or parent POMs from selecting a plugin compiled for a newer Java.
++
++```xml
++<build>
++  <pluginManagement>
++    <plugins>
++      <plugin>
++        <groupId>org.apache.maven.plugins</groupId>
++        <artifactId>maven-compiler-plugin</artifactId>
++        <version>3.1</version>
++      </plugin>
++      <plugin>
++        <groupId>org.apache.maven.plugins</groupId>
++        <artifactId>maven-surefire-plugin</artifactId>
++        <version>2.12.4</version>
++      </plugin>
++      <plugin>
++        <groupId>org.apache.maven.plugins</groupId>
++        <artifactId>maven-invoker-plugin</artifactId>
++        <version>1.8</version>
++      </plugin>
++    </plugins>
++  </pluginManagement>
++</build>
++```
++
++(Exact versions depend on your target Java/Maven; the point is to **pin** versions known to work in that environment.)
++
++#### 4) Fix plugin classpath / transitive dependency failures (e.g., `NoClassDefFoundError`)
++
++Sometimes the plugin downloads but fails at runtime due to conflicting transitive deps.
++
++Mitigations:
++- **Override the plugin’s transitive dependencies** by declaring `<dependencies>` under the `<plugin>`.
++- Or **exclude** a problematic transitive dependency and add a known-good version.
++
++Example pattern:
++
++```xml
++<plugin>
++  <groupId>org.apache.maven.plugins</groupId>
++  <artifactId>maven-surefire-plugin</artifactId>
++  <version>2.22.2</version>
++  <dependencies>
++    <dependency>
++      <groupId>org.apache.maven.surefire</groupId>
++      <artifactId>surefire-junit4</artifactId>
++      <version>2.22.2</version>
++    </dependency>
++  </dependencies>
++</plugin>
++```
++
++Use this when you see errors like `NoClassDefFoundError`/`ClassNotFoundException` originating from a plugin’s own classes.
++
++#### 5) CI stability controls: safe, profile-guarded skips for common plugins
++
++Temporary skips are acceptable for **environment bring-up** (network/TLS/proxy issues) or to isolate failures. Prefer profile-gated behavior so normal builds stay strict.
++
++Common flags:
++- Surefire: `-DskipTests` (skips running tests), `-Dmaven.test.skip=true` (skips compiling + running tests)
++- Enforcer: `-Denforcer.skip=true`
++- Invoker (integration test projects): `-Dinvoker.skip=true` (plugin-dependent)
++
++Profile-gated example:
++
++```xml
++<profiles>
++  <profile>
++    <id>ci-bootstrap</id>
++    <activation>
++      <property>
++        <name>ci.bootstrap</name>
++        <value>true</value>
++      </property>
++    </activation>
++    <properties>
++      <skipTests>true</skipTests>
++      <enforcer.skip>true</enforcer.skip>
++      <invoker.skip>true</invoker.skip>
++    </properties>
++  </profile>
++</profiles>
++```
++
++Run with:
++
++```bash
++mvn -Dci.bootstrap=true -DskipTests verify
++```
++
++Criteria for using temporary skips:
++- Use only to confirm whether failures are network/TLS/repository-related vs. project-related.
++- Remove/disable the profile once the root cause is fixed (mirror/proxy, pinned versions, or corrected plugin deps).

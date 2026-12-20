@@ -1,0 +1,214 @@
+--- before/analyze-ci/SKILL.md
++++ candidate/analyze-ci/SKILL.md
+@@ -37,3 +37,73 @@
+ # Analyze specific job URLs directly
+ uv run skills analyze-ci https://github.com/mlflow/mlflow/actions/runs/12345/job/67890
+ ```
++
++
++## CI Triage Workflow (Actionable)
++
++Use this workflow to go from failing GitHub Actions/tox output to a pinpointed root cause and a reliable local reproduction.
++
++### 1) Find the *first causal* failure (avoid cascades)
++- Prefer the **earliest, most specific assertion error** in the log (first failing test in the first failing job).
++- Treat later errors as **follow-on** until proven otherwise (e.g., “session already started”, teardown errors, secondary assertion diffs).
++- If multiple jobs/Python versions fail with the same symptom, **assume one shared root cause** and triage once.
++
++Practical heuristics:
++- In `pytest` output, start from the first `FAILED ...` block (not the final summary).
++- Look for the first unexpected state transition, missing request, or mismatched expected/actual values.
++
++### 2) Group failures by symptom (collapse repeats)
++Across jobs/envs, group by:
++- **Test file + assertion** (e.g., `tests/test_session.py::... assert 0 == 1`)
++- **Common warning/error line** (e.g., “already started”, “cannot start session”, connection refused)
++- **Mocking/request diffs** (e.g., request history count, endpoint/headers mismatch)
++
++Output should explicitly say:
++- “These X failures are the same root cause (repeated across py38/py39/py312).”
++
++### 3) Reproduce locally using the same env(s)
++- Re-run the same tox environment(s) shown in CI:
++  - `tox -e py311` (or the failing env)
++  - If many versions fail similarly, start with the **fastest** failing env.
++- Isolate quickly with pytest flags:
++  - `pytest -x` to stop at the first failure
++  - `pytest -k <pattern>` to narrow to the failing tests
++  - `pytest <path/to/test_file.py>::<test_name>` for precision
++
++Aim: produce a **single command** that reproduces the earliest failure.
++
++### 4) Check for state leakage / shared global state
++Many multi-test failures come from one leaked singleton or background worker.
++Indicators:
++- Warnings like **“already started”**, “cannot start session”, “event loop is closed”, “task was destroyed but pending”
++- Assertions about **extra/missing HTTP calls** (e.g., `len(request_history)` differs)
++- Test order sensitivity: passing alone but failing in suite
++
++Triage steps:
++- Re-run the failing test alone vs. the full file.
++- Look for module-level singletons, caches, global clients, background threads/queues not reset between tests.
++
++### 5) Separate infra/setup issues from deterministic regressions
++Classify the failure early:
++- **Infra/setup**: dependency resolution, import errors, missing system libs, network flakes, timeouts, segfaults
++- **Deterministic behavior regression**: assertion diffs, consistent request/response mismatches, consistent warnings
++
++If deterministic:
++- Identify the behavior change (what used to happen vs now) and locate the code path that changed.
++
++## Checklist: Common CI-only Python Failure Patterns
++- **Singleton/config contamination** across tests (module-level client, cached config, global session)
++- **Background worker/queue not drained** (async tasks, threads, timers) causing late HTTP calls
++- **Timing flakiness** (sleep-based assertions, race conditions) amplified on CI
++- **Request-mocking mismatch** after behavior change:
++  - endpoint path changed
++  - header name/value changed
++  - request count changed due to retries/batching
++- **Asyncio mode differences** (strict mode, loop scope) causing pending tasks or fixture leakage
++
++## What to include in the final analysis output
++- Earliest failing test + assertion (the “first causal failure”)
++- Grouped failure summary across jobs/envs
++- Minimal local reproduction command(s) (tox + pytest)
++- Likely root cause category (state leakage vs behavior regression vs infra)
++- The key log snippet(s) that justify the root cause
+--- before/testing-python/SKILL.md
++++ candidate/testing-python/SKILL.md
+@@ -131,6 +131,42 @@
+ 
+ ### Prefer function-scoped fixtures
+ 
++
++
++### Reset shared state between tests
++
++Libraries that manage global clients, singleton sessions, caches, background queues, or module-level config can leak state across tests and create order-dependent failures.
++
++Use autouse fixtures or explicit teardown hooks to reset shared state:
++
++```python
++import pytest
++import mylib
++
++@pytest.fixture(autouse=True)
++def reset_client_state(monkeypatch):
++    # Reset singleton/session references
++    mylib._client = None
++    mylib._session = None
++
++    # Clear mutable globals or cached config
++    monkeypatch.setattr(mylib, "REQUEST_HISTORY", [])
++
++    yield
++
++    # Flush background work before next test
++    if getattr(mylib, "client", None):
++        mylib.client.flush()
++        mylib.client.shutdown()
++```
++
++Watch for symptoms like:
++- `session already started` warnings
++- Request counts changing depending on prior tests
++- Tags/config unexpectedly persisting between tests
++- Tests passing in isolation but failing in the full suite
++
++Prefer explicit reset helpers over hidden cached clients. Tests should control session lifecycle directly.
+ ```python
+ @pytest.fixture
+ def client():
+@@ -152,6 +188,29 @@
+ 
+ ## Mocking
+ 
++
++
++### Verify observable behavior, not implementation details
++
++When testing telemetry, API clients, decorators, or queued background work, assert against emitted requests or recorded events instead of internal private methods.
++
++```python
++async def test_emits_single_action(mock_req, client):
++    client.start_session(tags=["test"])
++
++    await client.record_action("search")
++    await client.flush()
++
++    assert len(mock_req.request_history) == 2
++    assert mock_req.last_request.json()["session"]["tags"] == ["test"]
++```
++
++If tests depend on queued uploads or async batching, expose reliable `flush()` or `wait_for_empty_queue()` helpers instead of relying on arbitrary sleeps.
++
++Decorator-based instrumentation can also introduce duplicate or missing requests. Verify the behavioral contract explicitly:
++- starting a session twice should be idempotent if intended
++- repeated tag insertion should preserve deduplication behavior
++- wrapped async functions should still emit events exactly once
+ ### Mock at the boundary
+ 
+ ```python
+@@ -186,6 +245,30 @@
+ 
+ ## Error Testing
+ 
++
++
++## Async and decorator debugging
++
++Avoid blocking calls such as `time.sleep()` inside async tests or async functions under test. Use async-safe coordination primitives instead:
++
++```python
++import asyncio
++
++async def test_background_flush(client):
++    await client.record("event")
++    await client.flush()
++
++    history = client.transport.request_history
++    assert len(history) == 1
++
++    await asyncio.sleep(0)
++```
++
++Decorators can change call timing, exception propagation, and request emission behavior. When debugging decorated async functions:
++- verify the wrapped function is awaited correctly
++- assert emitted events before and after teardown/flush
++- confirm retries/background tasks are complete before assertions
++- avoid timing-sensitive sleeps when explicit flush hooks or events are available
+ ```python
+ import pytest
+ 
+@@ -200,6 +283,31 @@
+ 
+ ## Running Tests
+ 
++
++
++### Debugging order-dependent and stateful failures
++
++If a test passes alone but fails in the suite, isolate ordering and shared-state problems first.
++
++Useful commands:
++
++```bash
++uv run pytest --maxfail=1 --ff
++uv run pytest --lf
++uv run pytest -k "session or decorator"
++uv run pytest tests/test_file.py::test_name -vv
++```
++
++To expose hidden coupling, run tests in different orders with plugins like `pytest-randomly`.
++
++Common root causes:
++- Singleton/session objects persisting across tests
++- Module-level mutable state
++- Background workers still flushing requests after a test ends
++- Cached configuration or environment variables
++- Mock request history not reset between tests
++
++When debugging outbound request counts, inspect `request_history` directly and confirm whether setup hooks, retries, decorators, or teardown logic emitted additional requests.
+ ```bash
+ uv run pytest -n auto              # Run all tests in parallel
+ uv run pytest -n auto -x           # Stop on first failure

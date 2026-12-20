@@ -26,6 +26,9 @@ python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
 - `--segments`: One or more segment JSON files to combine
 - `--output`: Path to output combined segments JSON
 
+
+- `--merge-gap`: Maximum gap in seconds between adjacent segments to merge into one (default: 2). After sorting, any two segments whose gap is <= this threshold are combined into a single contiguous segment. Overlapping segments are always merged.
+
 ### Input Format
 
 Each input file should have a `segments` array:
@@ -52,6 +55,8 @@ Each input file should have a `segments` array:
 }
 ```
 
+Note: adjacent/overlapping segments are merged. For example, inputs `{"start":522,"end":524}` and `{"start":525,"end":527}` (gap of 1s, within default `--merge-gap 2`) are combined into a single `{"start":522,"end":527,"duration":5}` segment in the output.
+
 ## Dependencies
 
 - Python 3.11+
@@ -59,9 +64,10 @@ Each input file should have a `segments` array:
 ## Example
 
 ```bash
-# Combine segments from multiple detectors
+# Combine segments from multiple detectors (merging gaps <= 2s)
 python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
     --segments initial_silence.json pauses.json \
+    --merge-gap 2 \
     --output all_segments.json
 ```
 
@@ -70,3 +76,5 @@ python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
 - Segments are sorted by start time
 - Compatible with video-processor --remove-segments input
 - All input files must have `segments` array
+- Segments within merge-gap seconds of each other are merged into one; the output contains no overlaps and no gaps smaller than merge-gap.
+- Merging improves IoU-based precision when ground-truth pauses are contiguous spans but detectors produce fragmented adjacent detections (e.g., {522-524} + {525-527} → {522-527}).

@@ -1,0 +1,240 @@
+--- before/jackson-security/SKILL.md
++++ candidate/jackson-security/SKILL.md
+@@ -54,6 +54,19 @@
+ - **Property override**: Empty keys may interact unexpectedly with `@JsonAnySetter` or custom deserializers
+ - **Framework behaviors**: Some frameworks interpret `""` as "apply to parent" or "default target"
+ 
++
++
++### How `""` Actually Gets Routed in Jackson (Common Mechanisms)
++
++Empty field names don’t “disappear”; they get handled by whatever binding path your endpoint uses. Typical routing mechanisms:
++
++- **`Map<String, ?>` / `ObjectNode` binding**: If any intermediate type is `Map`/`JsonNode`, the empty key is preserved and can later influence logic when converted/merged into a POJO.
++- **`@JsonAnySetter` / “unknown property sink”**: If a POJO has an any-setter (or a builder/creator equivalent), `""` is treated as just another unknown property name and can be stored/processed.
++- **Creator-based binding (`@JsonCreator` / constructor params)**: If your model accepts a `Map`/`JsonNode` parameter, the empty key arrives there even when regular setters would have rejected it.
++- **POJO conversion steps (`treeToValue`, `convertValue`)**: Security checks may run on the first representation, but the later conversion step can re-interpret structure (including `""`) and bypass annotation-based expectations.
++
++**Implication:** Annotation tweaks (e.g., `@JsonIgnoreProperties`, `@JacksonInject`) can be insufficient if *any* deserialization entry point binds through `Map`/`JsonNode` or any-setter/creator paths before the security decision.
++
+ ### The Visibility Problem
+ 
+ After deserialization, there is no standard way to know an empty key was present:
+@@ -64,6 +77,63 @@
+     // Where did "" go? Depends on configuration. You cannot tell from obj.
+ 
+ The attack's effectiveness depends on the specific Jackson configuration and target class—but the defender examining only the resulting object cannot determine whether `""` was used.
++
++
++
++## Operational Remediation: Reject Empty Field Names *Before* Binding
++
++The reliable mitigation is to **fail fast during parsing/deserialization** when `currentName()` is empty.
++
++### Option A: Streaming pre-parse guard (recommended for security-sensitive endpoints)
++Wrap the request body parsing and reject any field name `""` (at any nesting depth) before calling `readValue()`:
++
++```java
++public static void rejectEmptyFieldNames(byte[] json) throws IOException {
++  JsonFactory f = new JsonFactory();
++  try (JsonParser p = f.createParser(json)) {
++    while (p.nextToken() != null) {
++      if (p.currentToken() == JsonToken.FIELD_NAME) {
++        String n = p.currentName();
++        if (n != null && n.isEmpty()) {
++          throw new JsonParseException(p, "Empty JSON field name is not allowed");
++        }
++      }
++    }
++  }
++}
++
++// Usage in an endpoint handler:
++rejectEmptyFieldNames(requestBytes);
++MyType v = mapper.readValue(requestBytes, MyType.class);
++```
++
++### Option B: `DeserializationProblemHandler` (works when binder consults unknown-property hooks)
++Useful when empty keys are encountered as properties; note this may not catch all `Map`/`JsonNode` flows.
++
++```java
++ObjectMapper mapper = new ObjectMapper();
++mapper.addHandler(new DeserializationProblemHandler() {
++  @Override
++  public boolean handleUnknownProperty(DeserializationContext ctxt,
++      JsonParser p, JsonDeserializer<?> deserializer,
++      Object beanOrClass, String propertyName) throws IOException {
++    if (propertyName != null && propertyName.isEmpty()) {
++      throw new JsonMappingException(p, "Empty JSON field name is not allowed");
++    }
++    return false;
++  }
++});
++```
++
++### Option C: Parser/Factory decorator (global enforcement)
++If you control `JsonFactory` creation, decorate the parser and throw when a field name is empty. This is the most general *central* enforcement but requires wiring the factory throughout your app.
++
++**Design rule:** Prefer a guard that runs on the raw request bytes/stream so it covers `readTree`, `convertValue`, `Map` binding, any-setter paths, and multi-stage conversions.
++
++### Why annotation-only approaches can fail
++- `@JsonIgnoreProperties` and `FAIL_ON_UNKNOWN_PROPERTIES` do **not** stop `""` from being accepted into a `Map`/`JsonNode`.
++- `@JacksonInject` / creator injection constraints can be bypassed if the endpoint first binds to a permissive structure (e.g., `ObjectNode`) and later merges/converts it.
++- `@JsonAnySetter` explicitly provides a sink for “unexpected” keys—including `""`.
+ 
+ ---
+ 
+@@ -110,3 +180,26 @@
+     }
+ 
+ Simple string checks might miss patterns buried in nested structures.
++
++
++
++## Mapper Hardening Guidance (Use Where Compatible)
++
++These settings don’t replace empty-key rejection, but reduce surprise behavior:
++
++- **Fail on unknowns (where schemas are strict):**
++
++```java
++mapper.enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
++```
++
++- **Avoid/limit `@JsonAnySetter` on security-sensitive request DTOs.** If you must accept extension fields, validate keys (reject `""`, whitespace-only, control chars) and restrict namespaces.
++- **Avoid broad `JsonNode`/`Map` → POJO conversions** (`treeToValue`, `convertValue`) for security-critical configs; prefer binding directly to a well-defined DTO with strict features enabled.
++
++## Validation & Testing Checklist (CVE-2021-25646-style)
++
++1. **Confirm the real deserialization entry point** used by the endpoint (direct `readValue` to POJO vs `readTree`/`ObjectNode` then `convertValue`). Patch/guard the *earliest* point that sees raw JSON.
++2. **Add tests for empty keys at multiple depths** (root and nested) and for both POJO and `Map`/`JsonNode` binding paths.
++3. **Expected behavior:** exploit payload returns **4xx** (or a clear “rejected/illegal empty field name” error) and does not execute any code paths that depend on the injected field.
++4. **Regression:** legitimate sampler/config requests still return **200** and produce expected output.
++5. **Don’t pattern-match the payload.** Ensure the fix blocks the mechanism (empty-field-name acceptance), not just specific JavaScript strings/commands.
+--- before/senior-java/SKILL.md
++++ candidate/senior-java/SKILL.md
+@@ -578,3 +578,124 @@
+ **Support:** For issues or questions, refer to domain guide at `../CLAUDE.md`
+ 
+ **Version:** 1.0.0 | **Last Updated:** 2025-12-16 | **Status:** Production Ready
++
++
++## Security Procedure: Jackson hardening in real services (endpoint-scoped, verifiable)
++
++When a deserialization exploit still works after “global” Jackson changes, assume the fix is applied to the wrong `ObjectMapper` or not on the binding path the vulnerable endpoint actually uses (common in multi-module systems like Apache Druid).
++
++### 1) Trace the *exact* endpoint and JSON binding path
++
++**Goal:** identify (a) which resource/controller method handles the request, (b) which JSON provider / `ObjectMapper` deserializes it, and (c) which DTO/polymorphic types are involved.
++
++**Steps (works for Jersey, Spring MVC, and mixed stacks):**
++
++1. **Locate the endpoint handler**
++   - Search for the route path (example: `/druid/indexer/v1/sampler`).
++     - Jersey: look for `@Path("/druid")` + subpaths, or a resource class named similar to `SamplerResource`.
++     - Spring MVC: `@RequestMapping` / `@PostMapping`.
++   - Confirm the method signature: is it `String body`, `byte[]`, `InputStream`, `JsonNode`, or a typed POJO? This determines whether framework binding is used.
++
++2. **Identify the JSON framework/provider**
++   - Jersey: check `ResourceConfig` / module wiring for `JacksonJaxbJsonProvider`, `JacksonFeature`, or custom providers.
++   - Spring: check `MappingJackson2HttpMessageConverter` configuration.
++   - In Druid-like systems, also search for internal helpers like `JacksonUtils`, `ObjectMappers`, `DefaultObjectMapper`, or “jsonMapper”.
++
++3. **Find the mapper actually used on the path**
++   - If the endpoint takes a POJO parameter, the framework chooses a mapper configured in its provider. Trace provider construction.
++   - If the endpoint reads raw bytes and calls `mapper.readValue(...)`, that mapper instance is the one that matters—follow its injection/creation.
++
++4. **Confirm with runtime logging (recommended)**
++   - Temporarily log mapper identity on the endpoint path:
++     - `System.identityHashCode(mapper)` and `mapper.getRegisteredModuleIds()`.
++   - Add a one-off unit/integration test that exercises the endpoint and asserts the same mapper is used (e.g., by injecting a marker module in test).
++
++**Pitfall illustrated by the baseline:** hardening annotations/types that are *not* the DTO deserialized by the sampler endpoint won’t stop the exploit, even if code compiles and other endpoints work.
++
++### 2) Choose scope: endpoint-scoped vs global Jackson changes
++
++Prefer the *least risky* scope that blocks the exploit:
++
++#### A. Endpoint-scoped (recommended for hot fixes)
++Use when you must not risk breaking unrelated ingestion/query APIs.
++
++Patterns:
++- **Per-request `ObjectReader` with strict constraints**
++  - Create `ObjectReader reader = mapper.readerFor(RequestDto.class)` and apply:
++    - `reader.with(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)` (or a targeted variant)
++    - `reader.with(MapperFeature... )` as needed
++  - Deserialize using this reader inside the vulnerable endpoint.
++
++- **Endpoint-only `ObjectMapper` copy**
++  - `ObjectMapper hardened = mapper.copy(); hardened.enable(...) / hardened.addHandler(...);`
++  - Use only for that endpoint.
++
++- **Tree-first parse + manual mapping**
++  - Parse to `JsonNode`/`Map` first, validate shape/keys, then bind.
++  - This is especially effective for “weird key” bypasses (e.g., empty key `""`).
++
++#### B. Global (only if you can prove minimal blast radius)
++Use when the vulnerability is systemic across many endpoints.
++
++Patterns:
++- **Custom `Module` / `BeanDeserializerModifier`** to reject dangerous constructs globally.
++- **`DeserializationProblemHandler`** to detect invalid field names/structures.
++- **Provider-level configuration** (Jersey/Spring) to enforce mapper features everywhere.
++
++**Decision heuristic:** if you cannot name the exact provider/mapper instance used by the exploit endpoint, do not attempt a global fix first—make the vulnerable endpoint explicitly use a hardened reader.
++
++### 3) Boundary DTO validation: block malformed keys/unknown structures safely
++
++Exploit classes often rely on:
++- unknown properties to smuggle config (`"": {"enabled": true}`),
++- polymorphic or “type”-driven payloads,
++- unexpected nested objects.
++
++**Recommended validation patterns:**
++
++1. **Reject empty or illegal field names early**
++   - If parsing to `JsonNode`, traverse `ObjectNode` fields and reject keys where:
++     - `key == null || key.isEmpty()`
++     - key contains control chars or suspicious unicode
++   - Return **4xx** with a clear message.
++
++2. **Fail closed on unknown properties for security-critical DTOs**
++   - Prefer endpoint-scoped `FAIL_ON_UNKNOWN_PROPERTIES`.
++   - If compatibility concerns exist, allow a small, explicit allowlist of legacy fields.
++
++3. **Validate “type” and nested structure**
++   - For `type` dispatch (`filter.type == "javascript"`), validate that enabling flags cannot be overridden by request content.
++   - Treat unexpected objects at security boundaries as invalid, not ignored.
++
++4. **Add bean validation where feasible**
++   - `@NotNull`, `@Size`, `@Pattern` on critical strings.
++   - Custom validator for “no empty JSON keys” if your binding layer supports it.
++
++### 4) Verification: integration tests that prove exploit blocked and baseline intact
++
++Add an integration test that sends:
++
++**A. Exploit variants (must be blocked):**
++- POST to the vulnerable endpoint with:
++  - `filter.type = "javascript"`
++  - empty key `""` containing `{ "enabled": true }`
++  - multiple JS functions/commands (do not rely on command string matching)
++
++Assert:
++- HTTP status is **4xx** (prefer 400/403), and/or response contains a stable error like "disabled", "not allowed", "illegal".
++- Never accept **200** with normal-looking response content.
++
++**B. Legitimate baseline (must still work):**
++- A normal sampler/index request without the bypass key.
++- Assert **200** and expected fields present.
++
++**Recipe:**
++- Use black-box HTTP tests (JUnit + Apache HttpClient / OkHttp) so the test exercises the real JSON provider and mapper wiring.
++- Run tests against a running instance when possible (or an in-memory container if supported).
++
++### Practical checklist (use during incident response)
++- [ ] Can I point to the exact handler method for the vulnerable endpoint?
++- [ ] Do I know which `ObjectMapper` instance deserializes that request?
++- [ ] Is the fix applied *on that mapper/reader*?
++- [ ] Does the endpoint reject empty keys/unknown structures before execution?
++- [ ] Do integration tests prove exploit payloads yield 4xx and baseline yields 200?

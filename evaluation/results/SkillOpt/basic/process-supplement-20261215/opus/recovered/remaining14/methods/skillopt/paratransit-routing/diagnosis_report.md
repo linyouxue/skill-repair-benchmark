@@ -1,0 +1,34 @@
+# Diagnosis Report: skillopt / paratransit-routing
+
+## 1. 诊断修复前轨迹
+- baseline_result: `/Users/elsie/Desktop/SkillOpt-eva/experiments/opus47-remaining14-skillopt-opus47-tatu-20261205/baseline/original-skill/paratransit-routing/benchmark_result.json`
+- baseline comparable/pass: `True` / `False`
+- baseline error category: `None`
+- rollout_dir: `/Users/elsie/Desktop/SkillOpt-eva/experiments/opus47-remaining14-skillopt-opus47-tatu-20261205/jobs/baseline-original-skill/paratransit-routing-opus47-original-skill-r001`
+
+## 2. 诊断定位的 skill，以及如何修复
+- overall diagnosis: The agent produces a feasible OR-Tools PDPTW for paratransit but under-serves trips (403/466 vs 443 required, ~87% vs 95% threshold). Across all three diagnoses, the core failure is solution quality for connected passenger groups with all-or-none semantics: the skill's grouped-disjunction pattern either collapses served count to 27 (when over-constrained) or leaves 403 (independent + postprocess drop). Secondary contributors in the base routing skill: suboptimal search metaheuristic choice (TABU vs GLS) for penalty-disjunction coverage objectives, under-budgeted solve time relative to the 900s verifier window, and unclear discrete shift-start modeling (SetValues on start cumul vs per-shift vehicle clones). Note: a prior round proposed in-model atomicity via ActiveVar equality chains and was rejected for not improving outcomes — the merged repair should emphasize an iterative solve/repair/reinsert loop rather than hard atomicity equalities as the primary strategy.
+- diff: `/Users/elsie/Desktop/SkillOpt-eva/experiments/opus47-remaining14-skillopt-opus47-tatu-20261205/methods/skillopt/paratransit-routing/diff.patch`
+- `ortools-pickup-delivery-routing/SKILL.md` diagnosed=True confidence=0.9
+  - diagnosis: The 'connected request sets' guidance is insufficiently concrete for paratransit all-or-none passenger groups. The agent tried both (a) grouped pickup disjunction with max_cardinality=|group| which collapsed served to 27 and (b) independent disjunctions with postprocess partial-group removal which stalled at 403. The skill lacks: an iterative solve-then-repair-then-reinsert workflow that recovers freed capacity after dropping partial groups; calibrated penalty guidance (per-trip penalty >> max arc cost); a concrete pickup-window derivation recipe from dropoff windows using direct travel + service time; and explicit tradeoff discussion between in-model atomicity constraints vs. independent + postprocess. A previous round's hard ActiveVar-equality atomicity patch was rejected for not improving served count, so the repair must center on the iterative reinsertion loop and calibration guidance rather than hard atomicity.
+  - repair: Replace the 'Optional And Connected Service' section with a concrete two-phase recipe: (1) Solve phase — use independent per-pair disjunctions with per-trip penalty calibrated as `penalty >> max_total_route_cost` (e.g., 10M when travel is minutes); link each pickup/dropoff pair with `ActiveVar(pickup) == ActiveVar(dropoff)` so dropoffs cannot be orphaned; do NOT create zero-penalty dropoff disjunctions. (2) Repair phase — iteratively: identify partially-served connected groups, remove those trips, free capacity/time, then warm-start or re-solve with remaining unserved trips available for insertion; repeat to fixpoint. Explicitly warn that a single-pass drop-partial-groups postprocessor leaves capacity unused and typically costs 30+ served trips. Add a worked paratransit example (500+ trips, group sizes 1–3, hourly shift starts). Add a pickup-window-derivation subsection: when the problem gives dropoff arrival windows and no max-ride constraint, set pickup window as `[shift_start, dropoff_LA - direct_travel - service]` rather than an artificially tight `[EA-30, EA-direct]` — overly tight pickup windows block feasible insertions. Briefly mention in-model atomicity (ActiveVar equality across group) as an alternative for small groups, but flag that it degrades local-search mobility on large instances.
+  - change_summary: ['replace:applied_replace', 'replace:applied_replace']
+  - diff_stats: {'added_lines': 0, 'removed_lines': 0}
+- `ortools-routing-modeling/SKILL.md` diagnosed=True confidence=0.65
+  - diagnosis: Search-parameter, time-budget, and discrete shift-start guidance is too generic for large (>500 node) penalty-disjunction coverage objectives. The agent used PARALLEL_CHEAPEST_INSERTION + GENERIC_TABU_SEARCH at 300s and landed 40 trips short. For maximize-served objectives GUIDED_LOCAL_SEARCH typically dominates TABU; the solver should consume ~70–80% of the available wall clock; and hourly shift starts via SetValues on a single vehicle's start CumulVar interacts poorly with insertion heuristics. Span caps copied from assumed shift length can silently suppress served count.
+  - repair: Add a 'Solution-Quality Tuning for Coverage Objectives' subsection: (1) when the objective is dominated by AddDisjunction skip penalties, prefer `local_search_metaheuristic = GUIDED_LOCAL_SEARCH` over GENERIC_TABU_SEARCH; try PARALLEL_CHEAPEST_INSERTION and LOCAL_CHEAPEST_INSERTION as first-solution and keep the better; (2) scale time_limit to 70–80% of available wall clock (600–900s for ~500-trip instances) and set lns_time_limit to 10–20s; enable log_search during development and extend budget if objective is still improving. Add a 'Discrete Shift-Start Modeling' pattern: prefer cloning each physical vehicle into one solver-vehicle per allowable start time with a tight `SetRange(t, t)` on `routing.Start(v)` over calling `SetValues([...])` on a single vehicle's start cumul, because insertion heuristics interact poorly with multi-valued start domains. Add guidance to do a relaxed (no-span-cap) solve first to observe realized route durations before locking a span upper bound, and set the cap just above the observed useful max rather than copying an assumed shift length.
+  - change_summary: ['replace:applied_replace', 'replace:applied_replace', 'insert_after:applied_insert_after', 'insert_after:applied_insert_after']
+  - diff_stats: {'added_lines': 0, 'removed_lines': 0}
+
+## 3. 是否修复成功及原因
+- comparable/pass: `True` / `False`
+- skill_exposure_verified: `True`
+- outcome_category: `located_but_not_fixed`
+- analysis: A skill was localized and rewritten, but the comparable method-skill run still failed; likely causes are insufficient repair content or downstream model execution limits.
+
+## 4. 修复时间及成本开销
+- optimizer total tokens: `15333`
+- optimizer duration sec: `23.256`
+- baseline evaluation: `{'wall_time_sec': 1097.2, 'cost_usd': None, 'provider_requests': 35, 'agent_iterations': 34, 'termination_reason': 'end_turn'}`
+- method evaluation: `{'wall_time_sec': 1097.2, 'cost_usd': None, 'provider_requests': 35, 'agent_iterations': 34, 'termination_reason': 'end_turn'}`
+- known_total_cost_usd: `0`

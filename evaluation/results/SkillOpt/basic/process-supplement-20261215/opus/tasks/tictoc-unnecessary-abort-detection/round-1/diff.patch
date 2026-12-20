@@ -1,0 +1,87 @@
+--- original/transaction-protocol-reasoning/SKILL.md
++++ round-1/transaction-protocol-reasoning/SKILL.md
+@@ -77,3 +77,34 @@
+ - **Metadata insufficiency**: protocol needs old-version validity but stores only latest.
+ - **Scope mismatch**: uses per-key evidence to enforce cross-key ordering claims.
+ - **Over-approx validation**: uses a sufficient condition (safe) that is not necessary (causes false aborts).
++
++
++## Worked Example: TicToc Unnecessary-Abort Predicate
++
++TicToc is the canonical case of "conservative validation produces false aborts." Pin down the exact predicate from its two rules:
++
++**Rule A — commit_ts selection.** For a validating transaction, `commit_ts = T` is chosen as
++`T = max( max over writes w in WS of (w.wts + 1 or similar lower bound), max over reads r in RS of (r.local_rts + 1 if extension needed) )`.
++The key fact: T is the smallest value consistent with all reads' current rts and all writes' current wts. T is already fixed before we judge each read.
++
++**Rule B — read validity via rts extension.** A read of version with `wts = L` and `rts = R` is valid at `commit_ts = T` iff the version's rts can be extended to cover T, which requires: **no committed overwrite** `w` on the same key with `L < w.new_wts ≤ T`.
++- `w.new_wts == L` is the SAME version the txn read (not an overwrite) — exclude via strict `L < w.new_wts`.
++- `w.new_wts == T` IS a conflict: that overwrite is serialized at exactly commit_ts, so the old version cannot have `rts ≥ T` — include via `≤ T`.
++- Hence the interval is **half-open on L, closed on T**: `(L, T]`.
++
++**Unnecessary-abort predicate (per abort record).** Given `(txn, key, local_wts=L, commit_ts=T)`:
++- **Necessary** iff ∃ committed write on `key` with `L < new_wts ≤ T`.
++- **Unnecessary** iff NO such overwrite exists (the read could be extended; TicToc aborted only because single-version storage lost the old version's rts).
++
++**Counterexample 1 (unnecessary; new_wts == L).** Write record `(key=k, new_wts=100)`. Abort record `(key=k, local_wts=100, commit_ts=150)`. The only committed write at `new_wts=100` is the version the txn read; there is no overwrite in `(100, 150]`. Abort is UNNECESSARY.
++
++**Counterexample 2 (necessary; new_wts == T).** Write records `(k, new_wts=100)` and `(k, new_wts=150)`. Abort record `(k, local_wts=100, commit_ts=150)`. Overwrite `new_wts=150` lies in `(100, 150]`. Abort is NECESSARY (serializing the aborter at 150 would conflict with the overwrite at 150).
++
++**Tie-breaking.** When timestamps collide, the per-key access counter `ats` orders operations; `ats_at_write` and `ats_at_abort` share the same counter and disambiguate who "sees" whom. Timestamps alone are not a total order — use ats when `new_wts == commit_ts` or `new_wts == local_wts` to confirm which version was read.
++
++**Transaction-level aggregation.** A transaction `txn` is "unnecessarily aborted" iff **ALL** its abort records satisfy the unnecessary predicate. If any single abort record is necessary, the transaction had at least one read that truly could not be serialized at its chosen `commit_ts`, so the transaction-level abort was justified.
++
++Common off-by-one errors to avoid:
++- Using `[L, T]` (wrongly counts the read version itself as an overwrite).
++- Using `(L, T)` (wrongly ignores an overwrite serialized exactly at commit_ts).
++- Using `local_rts` or `current_wts` instead of `commit_ts` as the upper bound.
+--- original/transaction-trace-analysis/SKILL.md
++++ round-1/transaction-trace-analysis/SKILL.md
+@@ -67,3 +67,47 @@
+ - **Treating per-key counters as global order.**
+ - **Using file row order as time order without justification.**
+ - **Calling something ‘unnecessary’ without exhibiting a safe order consistent with evidence.**
++
++
++## TicToc Unnecessary-Abort Classification Recipe
++
++When the trace is a TicToc log with `writes.tsv (txn, key, new_wts, ats_at_write)` and `aborts.tsv (txn, key, local_wts=L, current_wts=C, commit_ts=T, ats_at_abort=A)`, use this exact recipe. Timestamp ties at the interval boundary are decided by the per-key access counter (`ats`), not by file order.
++
++### Per-key committed-write index
++
++For each key, build a list of committed writes sorted by `(new_wts, ats_at_write)` ascending. `ats` is the authoritative secondary order whenever two events share a timestamp on the same key — writes with `ats_at_write <= A` were already visible to the aborting transaction, writes with `ats_at_write > A` happened after.
++
++### Per-abort-record rule
++
++For an abort row `(txn, key, L, C, T, A)` on key `k`, search committed writes on `k` for any `W` with:
++
++- `L < W.new_wts < T` → **NECESSARY** (an overwrite is strictly ordered inside the candidate serialization window).
++- `W.new_wts == T` with `W.ats_at_write <= A` → **NECESSARY** (tie at upper boundary, but the write was already visible → ordered at/before commit_ts).
++- `W.new_wts == T` with `W.ats_at_write > A` → does not count (ordered after this txn).
++- `W.new_wts == L` with `W.ats_at_write > A` → does not count (same wts as the version read, but later on the counter → it is the next overwrite, treat as `> L`). In practice `C == W.new_wts` for that write.
++- Otherwise no qualifying `W` exists → **UNNECESSARY** (txn could serialize at `T` strictly before every later overwrite on `k`).
++
++Sanity check: every aborts row's `current_wts=C` must equal some writes row's `new_wts` on the same key with `ats_at_write <= A` (the current version observed at validation). If this fails, revisit the schema normalization — you probably swapped columns or missed a write.
++
++### Transaction-level aggregation
++
++A transaction is **unnecessarily aborted** iff every abort record it emitted is UNNECESSARY. If any single abort record is NECESSARY, the transaction is necessarily aborted.
++
++### Worked boundary cases (synthetic)
++
++Key `k` committed-write timeline (sorted by `(new_wts, ats_at_write)`):
++
++```
++(new_wts=10, ats_at_write=3)   # W1
++(new_wts=20, ats_at_write=7)   # W2
++(new_wts=20, ats_at_write=9)   # W3
++(new_wts=30, ats_at_write=12)  # W4
++```
++
++- Abort `(L=10, T=20, A=6)`: candidate upper boundary `T=20` ties W2/W3. `W2.ats=7 > 6` and `W3.ats=9 > 6`, so neither counts; no `W` with `10 < new_wts < 20` either → **UNNECESSARY**.
++- Abort `(L=10, T=20, A=8)`: `W2.ats=7 <= 8` and `W2.new_wts==T` → **NECESSARY** (W2 was already visible, so it is ordered at/before commit_ts).
++- Abort `(L=20, T=30, A=9)`: lower boundary tie. `W3.new_wts==L==20` with `ats=9 <= A=9` is the version the txn read (not a later overwrite). No write with `20 < new_wts < 30`; `W4.new_wts==30==T` with `ats=12 > 9` doesn't count → **UNNECESSARY**.
++- Abort `(L=20, T=30, A=10)`: `W4.new_wts==T` with `ats=12 > 10` still doesn't count; no strict-interior write → **UNNECESSARY**.
++- Abort `(L=10, T=30, A=8)`: `W2` and `W3` are strict-interior (`10 < 20 < 30`) → **NECESSARY** regardless of their `ats`.
++
++Pitfall: using `L < new_wts <= T` without the `ats` tiebreak at `new_wts == T` misclassifies boundary ties as necessary when the overwrite actually happened *after* the aborting txn on the per-key counter. That is the hard/soft boundary error.

@@ -1,0 +1,352 @@
+--- before/logistics-rules-to-optimization/SKILL.md
++++ candidate/logistics-rules-to-optimization/SKILL.md
+@@ -147,6 +147,9 @@
+ 
+ ### Soft Demand Satisfaction
+ 
++
++
++**Bike rebalancing note:** station unmet is typically an absolute deviation between target net change and achieved net change. Prefer modeling via `pos[i], neg[i]` with `unmet[i] = pos[i] + neg[i]` (see the bike-rebalancing section) to match `abs()` exactly while staying linear.
+ ```python
+ unmet = {i: model.addVar(vtype="I", lb=0, name=f"unmet_{i}") for i in customers}
+ 
+@@ -217,6 +220,14 @@
+ 
+ ### Load or State Transition Along Selected Arcs
+ 
++
++
++**Strength tip (IRP/bike rebalancing):** if `change_at_j` is itself a decision (pickup/dropoff), bound it as tightly as possible using station data (available bikes / free space) and link it to a visit binary. Then choose `M` from those bounds, not a generic multiple of `vehicle_capacity`.
++
++A common weak point is using a single global `M = 2*vehicle_capacity` (or larger). Prefer per-node or per-arc bounds:
++- `service[v,j] in [-free_space[j], initial_bikes[j]]`
++- `load[v,i] in [0, Q]`
++So a safe tighter constant is `M_j = Q + max(initial_bikes[j], free_space[j])`, and use `M(i,j)=M_j`.
+ If `state[j] = state[i] + change[j]` when arc `(i, j)` is used:
+ 
+ ```python
+@@ -249,6 +260,96 @@
+ 
+ ## Inventory Pickup/Dropoff Pattern
+ 
++
++
++## Bike Rebalancing / Inventory-Routing: Strong Formulations (Incumbent Quality)
++
++Bike rebalancing is an **inventory-routing problem (IRP)**: routing decisions (arcs/visits) must be tightly linked to **station service quantities** and **vehicle load propagation**. A model can be logically correct but still too weak, leading to poor incumbents under time limits.
++
++### 1) Prefer split pickup/drop variables over a single signed service (stronger linking)
++
++Single signed variables are compact but often looser. A stronger pattern is:
++- `p[v,i] >= 0` bikes picked up at station `i` by vehicle `v`
++- `d[v,i] >= 0` bikes dropped off at station `i` by vehicle `v`
++- optional binary `y[v,i]` = vehicle `v` visits station `i`
++- optional binary `z[v,i]` = 1 if pickup at `i` (and 0 implies dropoff) to enforce “not both”
++
++Link quantities tightly to visits with **station-specific bounds** (avoid generic `vehicle_capacity` when tighter bounds exist):
++
++- Pickup is limited by available bikes: `p[v,i] <= initial_bikes[i] * y[v,i]`
++- Dropoff is limited by free space: `d[v,i] <= (station_capacity[i] - initial_bikes[i]) * y[v,i]`
++- Vehicle capacity can also bound each stop: `p[v,i] <= vehicle_capacity * y[v,i]`, `d[v,i] <= vehicle_capacity * y[v,i]` (redundant but can help)
++
++Enforce “at a single stop, do not both pick up and drop off”:
++
++- `p[v,i] <= initial_bikes[i] * z[v,i]`
++- `d[v,i] <= (station_capacity[i] - initial_bikes[i]) * (1 - z[v,i])`
++- `z[v,i] <= y[v,i]` (or `z[v,i] <= y[v,i]` and `y[v,i]` implied by route)
++
++If you do keep a signed `service[v,i]`, still add tight bounds using station data:
++- `service[v,i] <= initial_bikes[i] * y[v,i]`
++- `-service[v,i] <= (station_capacity[i] - initial_bikes[i]) * y[v,i]`
++
++### 2) Stronger vehicle load propagation (avoid loose big-M)
++
++Use explicit load after each visited node and propagate along arcs:
++- `L[v,i]` = load after servicing node `i` (or upon arrival; be consistent)
++
++For split variables with service `s[v,i] = p[v,i] - d[v,i]`:
++
++For every arc `(i,j)` used by vehicle `v`:
++- `L[v,j] >= L[v,i] + s[v,j] - M(i,j) * (1 - x[v,i,j])`
++- `L[v,j] <= L[v,i] + s[v,j] + M(i,j) * (1 - x[v,i,j])`
++
++Pick **tight M**. A safe generic bound is `M = vehicle_capacity`, but you can do better:
++- Since `L` is in `[0, Q]` and `s[v,j]` is in `[-free_space[j], initial_bikes[j]]`, use `M(i,j) = Q + max(initial_bikes[j], free_space[j])` (often much smaller than global constants).
++
++Initialize and terminate load consistently:
++- If `START` is a node: set `L[v,START] = start_load[v]`.
++- If start load is a decision: `0 <= start_load[v] <= Q` and link to first stop via arc constraints.
++- End load: either `L[v,END] = end_load[v]` or compute from last visited node.
++
++### 3) Unmet target as absolute deviation using +/− slacks (numerically stable)
++
++Targets are station net changes:
++- Station net change (pickup minus dropoff): `net[i] = sum_v (p[v,i] - d[v,i])`
++
++Model unmet amount via positive/negative deviation:
++- `net[i] - target[i] = pos[i] - neg[i]`
++- `pos[i] >= 0, neg[i] >= 0`
++- `unmet[i] = pos[i] + neg[i]`
++
++This is equivalent to `abs(target-net)` but often stronger than a single `dev` plus two inequalities when combined with other bounds.
++
++### 4) Valid inequalities / global feasibility checks (tighten early)
++
++Add global bounds that cut impossible service plans before routing is decided:
++
++Let `Pmax_i = initial_bikes[i]` and `Dmax_i = station_capacity[i] - initial_bikes[i]`.
++Then for each station:
++- `net[i] <= Pmax_i` and `net[i] >= -Dmax_i` (already implied by linking, but keep as aggregate cuts)
++
++Fleet capacity across the whole plan:
++- Total pickup cannot exceed total dropoff plus total start-load plus total free capacity along the route; a simple conservative cut:
++  - `sum_{i,v} p[v,i] <= sum_{i,v} d[v,i] + sum_v start_load[v] + vehicle_count * Q`
++  (adjust if vehicles must return with any load; this is a modeling choice)
++
++If each vehicle must visit at least one station:
++- `sum_{j in locations} x[v,START,j] == 1` (or `>= 1`) rather than allowing `0`.
++
++### 5) Objective scaling: travel vs unmet penalty
++
++When penalty is large, the solver should prioritize eliminating unmet bikes, but if the formulation is weak it may still get stuck. Recommendations:
++- Keep `penalty_weight` directly on `unmet[i]` (integers if bike counts are integers).
++- Avoid fractional service variables if bikes must be integral.
++- If needed, use a lexicographic solve: (1) minimize total unmet, then (2) minimize travel with unmet fixed/upper bounded (implement via two solves or a big weight).
++
++### 6) Formulation strength impacts performance
++
++Under fixed time limits, stronger linking + tighter M values usually improves incumbent quality dramatically:
++- tighter service bounds shrink the LP relaxation
++- tighter load propagation reduces symmetric/degenerate solutions
++- explicit pos/neg deviation helps branching on unmet structure
+ For rebalancing or material movement, define one signed service variable. Recommended convention:
+ 
+ - `service[v, i] > 0`: pickup from location `i`, vehicle load increases, location inventory decreases.
+@@ -295,6 +396,9 @@
+ 
+ ## Objective Assembly
+ 
++
++
++**Performance note:** If the solver returns feasible but slightly subpar solutions under a time limit, it is often a formulation-strength issue rather than a coding bug. Tighten linking bounds, tighten big-M, and consider a two-stage objective (min unmet first, then travel) when penalty dominates.
+ Build named components:
+ 
+ ```python
+--- before/routing-subtour-elimination/SKILL.md
++++ candidate/routing-subtour-elimination/SKILL.md
+@@ -71,6 +71,14 @@
+ 
+ Use MTZ first when correctness and implementation speed matter more than best possible MIP strength.
+ 
++
++
++Performance note for inventory-routing and bike-rebalancing models:
++
++- Plain MTZ is often feasible but weak for branch-and-bound because fractional LP solutions can still contain many disconnected partial cycles.
++- If solve quality is close to a benchmark threshold or incumbents improve slowly, prefer single-commodity flow, cutset SECs, or lazy DFJ separation before tuning solver parameters.
++- MTZ becomes stronger when paired with tight bounds on visit/order variables and with explicit vehicle-use binaries that prevent unused vehicles from carrying arbitrary order values.
++- For small-to-medium VRPs where memory is still manageable, flow-based connectivity formulations usually produce better primal bounds and faster incumbent discovery than plain MTZ.
+ ## 2. Single-Commodity Flow Connectivity
+ 
+ Add an artificial connectivity flow that starts at the depot and sends one unit to every visited station. This flow is not physical vehicle load.
+@@ -116,6 +124,15 @@
+ 
+ Use this when MTZ gives weak incumbents or slow progress and the instance is still modest in size.
+ 
++
++
++Connectivity flow interacts well with load propagation in pickup/dropoff routing:
++
++- Keep connectivity flow separate from physical bike load variables. Physical load may increase or decrease after each stop, while artificial connectivity flow should monotonically distribute reachability from the depot.
++- However, load bounds can still tighten connectivity indirectly. If a station is visited, require the corresponding pickup/dropoff and load-transition constraints to activate through the same visit indicator used by routing arcs.
++- Tighten big-M values using vehicle capacity or station-demand bounds instead of generic `n` whenever possible.
++- If each visited station must exchange at least one bike, add linking constraints such as `pickup[i] + dropoff[i] <= M * visit[i]` and lower bounds like `pickup[i] + dropoff[i] >= visit[i]`.
++- In bike-rebalancing problems with optional service and unmet-demand penalties, stronger visit/load coupling often improves incumbent quality substantially.
+ ## 3. DFJ Subset Cuts
+ 
+ For every nonempty proper subset `S` of stations, selected station-to-station arcs inside `S` cannot form a closed cycle:
+@@ -219,15 +236,59 @@
+ 
+ Use this when static MTZ is too weak and the solver environment does not make lazy callbacks convenient.
+ 
++
++
++## 5. Strengthening and Symmetry Breaking
++
++Even when no explicit subtours appear, routing formulations can remain weak. The following strengthening patterns often improve solve time and incumbent quality.
++
++Vehicle symmetry breaking:
++
++```python
++vehicle_used = {
++    v: model.addVar(vtype="B", name=f"used_{v}")
++    for v in vehicles
++}
++
++for v in vehicles:
++    departures = quicksum(x[v, START, j] for j in stations)
++    model.addCons(departures == vehicle_used[v])
++
++for v in vehicles[:-1]:
++    model.addCons(vehicle_used[v] >= vehicle_used[v + 1])
++```
++
++This prevents equivalent permutations of identical vehicles.
++
++Depot-reachability strengthening:
++
++```python
++for v in vehicles:
++    for i in stations:
++        inbound = quicksum(x[v, j, i] for j in from_nodes if j != i)
++        outbound = quicksum(x[v, i, j] for j in to_nodes if j != i)
++
++        # visited stations must lie on a depot-connected path
++        model.addCons(inbound == outbound)
++        model.addCons(inbound <= vehicle_used[v])
++```
++
++Additional practical strengthening:
++
++- Remove obviously dominated arcs using distance limits or impossible load transitions.
++- Use tighter arc-specific big-M coefficients instead of a single global constant.
++- Seed the solver with a constructive incumbent route if callbacks/cut separation delay primal progress.
++- For small and medium instances, lazy DFJ cuts plus flow-based load propagation is often materially stronger than plain MTZ alone.
+ ## Method Choice
+ 
+ | Method | Best For | Avoid When |
+ | --- | --- | --- |
+-| MTZ | Quick, compact, small/medium MIPs | Large hard VRPs where relaxation strength matters |
+-| Single-commodity flow | Stronger static connectivity, optional visits | Memory is tight, or `n` is large |
+-| Multi-commodity flow | Very strong small routing models | Most practical benchmark tasks; too many variables |
++| MTZ | Quick, compact, debugging, small easy instances | Hard VRPs where LP relaxation strength drives incumbent quality |
++| Single-commodity flow | Stronger static connectivity, optional visits, inventory-routing | Memory is tight, or `n` is very large |
++| Multi-commodity flow | Very strong small routing models with difficult connectivity | Most practical benchmark tasks; too many variables |
+ | Static DFJ | Tiny instances, debugging | More than roughly 15-18 stations without careful filtering |
+ | Lazy/iterative DFJ cuts | Strong routing models with many possible SECs | Solver API/callback complexity is too risky |
++| Flow + lazy DFJ hybrid | Small/medium high-quality VRP solves under time pressure | Very large-scale instances with severe memory limits |
+ 
+ For pickup/dropoff rebalancing, start with MTZ or artificial connectivity flow. Do not use physical truck load as the only subtour-elimination mechanism because pickup/dropoff load can increase and decrease and may not prove route connectivity.
+ 
+--- before/scip-opt/SKILL.md
++++ candidate/scip-opt/SKILL.md
+@@ -225,3 +225,119 @@
+ ```
+ 
+ Treat SCIP feasibility as necessary but not sufficient. The final reported file still needs independent checks for schema, route reconstruction, capacity, inventory, penalties, and objective arithmetic.
++
++
++## Benchmark-Competitive SCIP Workflow For Routing And Rebalancing
++
++For vehicle routing, bike rebalancing, and inventory-routing tasks, a correct formulation alone is often not enough to beat verifier benchmarks under time limits. Prioritize obtaining strong incumbents early and improving them continuously.
++
++### Recommended SCIP Parameters
++
++Use explicit solve limits and heuristic settings instead of relying on defaults.
++
++```python
++model.setParam("limits/time", 300)
++model.setParam("limits/gap", 0.01)
++
++# Emphasize primal solution discovery.
++model.setParam("heuristics/emphasis", "aggressive")
++model.setParam("presolving/maxrounds", 10)
++model.setParam("separating/maxrounds", 10)
++
++# Useful for routing-style MIPs with many binaries.
++model.setParam("branching/leastinf/priority", 1000)
++
++# Keep logs available while tuning.
++model.hideOutput(False)
++```
++
++If parameter names differ across SCIP versions, wrap `setParam` calls in `try/except` helpers.
++
++For benchmark tasks, record both primal and dual bounds during experiments. A feasible solution with a small remaining gap is usually preferable to a model that never finds a strong incumbent.
++
++### Build And Inject MIP Starts
++
++Routing and bike-rebalancing models benefit heavily from warm starts.
++
++Construct an initial feasible solution before optimization:
++
++- greedy nearest-neighbor routes;
++- depot-to-single-station routes for high-penalty stations;
++- pickup-first then dropoff repair heuristics;
++- route merges using savings-style logic;
++- repairing infeasible routes instead of discarding them.
++
++Inject the incumbent:
++
++```python
++sol = model.createSol()
++
++for (k, i, j), var in x.items():
++    model.setSolVal(sol, var, initial_x[k, i, j])
++
++for key, var in load.items():
++    model.setSolVal(sol, var, initial_load[key])
++
++accepted = model.addSol(sol, free=True)
++print("mip start accepted:", accepted)
++```
++
++Always verify that the warm start respects vehicle capacities, inventory balance, and route continuity before injection.
++
++
++
++## Incumbent Improvement And Formulation Tightening
++
++After SCIP finds a feasible solution, continue improving the incumbent instead of stopping at the first valid route set.
++
++### Post-Solve Improvement Loop
++
++A practical workflow is:
++
++1. solve the MIP briefly to obtain a feasible incumbent;
++2. reconstruct routes explicitly;
++3. run local search improvements such as 2-opt, relocate, swap, or cross-exchange;
++4. re-inject the improved incumbent as a new MIP start;
++5. re-optimize with the remaining time budget.
++
++For bike rebalancing, also try:
++
++- moving small unmet quantities between nearby stations;
++- consolidating lightly loaded vehicle routes;
++- removing detours whose travel cost exceeds penalty savings.
++
++When the benchmark tolerance is tight, these polishing passes can outperform a single long SCIP call.
++
++### Strengthen Routing Formulations
++
++Weak LP relaxations slow incumbent improvement.
++
++Prefer tighter formulations and bounds:
++
++- eliminate impossible arcs using distance or inventory logic;
++- tighten big-M constants aggressively;
++- bound vehicle loads and inventory variables as narrowly as possible;
++- break symmetry by fixing vehicle ordering or forcing earlier vehicles to be used first;
++- add valid inequalities such as degree tightening, capacity cuts, subtour cuts, or visit-limit cuts;
++- forbid useless pickup-dropoff oscillations.
++
++For inventory-routing problems, explicitly model feasible pickup/dropoff ranges derived from station inventory and capacity:
++
++```python
++pickup_ub = min(initial_bikes[i], vehicle_capacity)
++dropoff_ub = min(station_capacity[i] - initial_bikes[i], vehicle_capacity)
++```
++
++### Troubleshooting Weak Incumbents
++
++If SCIP stalls with a feasible but weak incumbent:
++
++- inspect which stations contribute most unmet penalty;
++- check whether travel cost scaling dominates penalties or vice versa;
++- reduce symmetry and disconnected subtours;
++- verify that vehicles are not carrying unnecessary residual load;
++- test a smaller arc set using nearest-neighbor candidate edges;
++- compare incumbent routes against a greedy baseline;
++- increase heuristic emphasis before increasing total runtime.
++
++For routing benchmarks, a high-quality feasible incumbent early in the solve is often more important than proving optimality.
