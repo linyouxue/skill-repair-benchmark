@@ -1,4 +1,4 @@
-"""Rebuild references from the reviewed page boxes and verify the five frozen splits."""
+"""Rebuild references from the reviewed page boxes and verify the four frozen splits."""
 import argparse
 import json
 from pathlib import Path

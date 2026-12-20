@@ -65,8 +65,12 @@ def redact(source, spec, output, skip=None, color=(0, 0, 0)):
                         hit = r + (-0.22, -0.22, 0.22, 0.22)
                         graphics = True
                     else:
-                        dy = 0.32 * r.height
-                        dx = min(0.35, 0.08 * r.width)
+                        if r.height > 2 * r.width and r.height > 30:
+                            # Narrow across a rotated DOI, keeping its full length.
+                            dx, dy = 0.32 * r.width, 0.15
+                        else:
+                            dy = 0.32 * r.height
+                            dx = min(0.35, 0.08 * r.width)
                         hit = r + (dx, dy, -dx, -dy)
                     p.add_redact_annot(hit, fill=False, cross_out=False)
                     visual.append(r + (0, -0.15, 0, 0.25) if graphic else r)
@@ -118,10 +122,20 @@ def controls(split, papers):
                 ("erase_roles", "paper3.pdf", "p-0311210-keep-24"),
             ]
         )
-    if split == "group_04":
+    if split == "group_02":
+        queries.extend([
+            ("internship_affiliation", "paper1.pdf", "c-zhang23am-011"),
+            ("current_affiliation", "paper1.pdf", "c-zhang23am-016"),
+        ])
         queries.extend(
             (f"body_p18_{n}", "paper3.pdf", f"p-0240468-{n:03d}") for n in (41, 42, 43)
         )
+    if split == "group_03":
+        queries.extend([
+            ("additional_author", "paper2.pdf", "i-sainath21-023"),
+            ("wrapped_credit", "paper3.pdf", "p-0323755-020"),
+            ("erase_roles", "paper3.pdf", "p-0323755-keep-23"),
+        ])
     return queries
 
 
