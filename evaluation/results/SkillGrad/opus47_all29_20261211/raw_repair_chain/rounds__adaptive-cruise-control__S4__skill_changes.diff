@@ -1,0 +1,1569 @@
+--- before/pid-controller/SKILL.md
++++ after/pid-controller/SKILL.md
+@@ -76,14 +76,18 @@
+ mode switch — a change of gains, setpoints or targets within one run — is not
+ one, because the plant state and its accumulated error carry across it.
+ 
+-Decision rule: if a residual error survives a change in `Kp`/`Ki` and does not
+-shrink as `Ki` rises, the integrator is not contributing. Distinguish why
+-before tuning again — a non-zero count of `reset()` calls on the loop's own
+-history means it was wiped; otherwise it is being gated, and the band is wrong.
++Decision rule: if a residual error survives a change in `Kp`/`Ki`, the loop's
++mechanism is at fault, not its constants. Three structural readings, three
++different fixes — a non-zero `reset()` count means the history was wiped; an
++integral that does not move means it was gated by the wrong band; and a
++command held at its limit for more than ~1 s while the quantity it reacts to is
++not in an emergency means the residual is *pegged* — the error sign or the
++error channel is wrong, and no band or gain change reaches it.
+ 
+ Read references/anti-windup-scope.md when the output of one controller feeds
+-the setpoint of another, when a residual error is insensitive to gain, or when
+-`reset()` appears anywhere in the stepping path.
++the setpoint of another, when a residual error is insensitive to gain, when the
++command sits at a limit for more than a step or two, or when `reset()` appears
++anywhere in the stepping path.
+ Skip when every controller writes directly to its own final actuator, gains
+ respond normally to tuning, and no state wipe occurs inside the loop.
+ 
+@@ -108,7 +112,12 @@
+ - **Clearing state where you meant to limit it**: a per-step `reset()` and a
+   saturated gate produce the same zero-integral symptom but need opposite
+   remedies. Both are structural; neither is fixed by a gain sweep.
++- **Smoothing a wrong error instead of diagnosing it**: a bumpless-transfer
++  term, a widened saturation band, or a raised emergency threshold all make a
++  pegged loop behave smoothly. If the error was wrong-signed or read from the
++  wrong channel, the smooth version is wrong with better manners — route it to
++  the channel classification first.
+ - **Treating a structural defect as a tuning problem**: repeated gain searches
+   that all plateau near the same residual error indicate the loop's mechanism,
+   not its constants. Inspect the integrator history — movement *and* reset
+-  count — before the next sweep.
++  count — and the command's time at its limit, before the next sweep.
+--- before/pid-controller/references/anti-windup-scope.md
++++ after/pid-controller/references/anti-windup-scope.md
+@@ -2,7 +2,8 @@
+ 
+ Trigger: two or more controllers are chained (one loop's output becomes the
+ setpoint of another), a single controller's saturation flag is read by more
+-than one loop, or a standing error survives gain changes.
++than one loop, a standing error survives gain changes, or the command sits at
++its limit for more than a step or two.
+ 
+ ## Why the band must match the command
+ 
+@@ -53,26 +54,39 @@
+ accumulate the integral and then have the caller decide whether it "should
+ have". Accumulation happens inside the conditional, not before it.
+ 
+-## Runtime branch — gated off, or wiped?
++## Runtime branch — gated, wiped, pegged, or tunable?
+ 
+-Two mechanisms produce the same symptom (integral contributes nothing, error
+-persists). They need opposite remedies, so the diagnosis is a three-way branch,
+-ordered so the cheap structural check comes first.
++Four mechanisms produce a residual that does not fall. They need different
++remedies, so the diagnosis is a four-way branch, ordered so the cheapest
++structural check comes first.
+ 
+ ```python
+-def diagnose_residual(loop, history, gain_variants):
++PEG_MIN_S, PEG_RATIO = 1.0, 1.5
++
++def diagnose_residual(loop, history, gain_variants, state=None):
+     """Decide whether a standing error is structural or a tuning problem."""
+     residuals = [abs(h['error']) for h in history[-N:]]
+     trend = residuals[-1] - residuals[0]
+     int_movement = abs(history[-1]['integral'] - history[0]['integral'])
+     frozen = trend > -TOL and int_movement < INT_TOL
+ 
+-    # Branch C first: a caller-side reset() explains a frozen integral without
++    # Branch A first: a caller-side reset() explains a frozen integral without
+     # any saturation question, and no band fix can undo it.
+     if loop.resets > 0:
+         return 'reset-in-loop', (
+             f"reset() called {loop.resets}x during the segment; integrator was "
+             f"destroyed, not gated — delete the call at the site")
++
++    # Branch B: the command is held at its limit while nothing justifies it.
++    # Saturated-and-standing is not frozen: the integral may be moving fine.
++    if state and state['hold_s'] > PEG_MIN_S:
++        justified = (state['distance'] < state['ref_gap']
++                     or (state['ttc'] is not None and state['ttc'] < state['ttc_min']))
++        if not justified and state['distance'] / state['ref_gap'] > PEG_RATIO:
++            return 'pegged-residual', (
++                f"command at limit {state['hold_s']:.1f}s while "
++                f"distance/ref_gap={state['distance']/state['ref_gap']:.2f} and "
++                f"ttc={state['ttc']} — the error sign or channel is wrong")
+ 
+     if frozen:
+         return 'frozen-integrator', (
+@@ -87,9 +101,14 @@
+ ## Corrective action per verdict
+ 
+ - **`reset-in-loop`** → delete the `reset()` call inside the stepping loop.
+-  Keep it only where a genuinely new episode begins (a fresh run, a new object,
+-  a re-initialisation from a different initial condition). Then re-run and
+-  re-diagnose; the reset count must read zero for the segment.
++  Keep it only where a genuinely new episode begins. Re-run; the reset count
++  must read zero for the segment.
++- **`pegged-residual`** → do not touch the band and do not sweep gains. The
++  outer loop is commanding full authority against a setpoint it should already
++  have satisfied, which means the error it reads has the wrong sign or comes
++  from the wrong channel. Return to the channel classification. A
++  "bumpless-transfer" term added here smooths the discontinuity and hides the
++  wrong sign; it does not correct it.
+ - **`frozen-integrator`** → unbind the integrator from the actuator band: give
+   the outer loop its own band, or gate it on the downstream loop's saturation
+   state. Then re-run.
+@@ -104,7 +123,7 @@
+ ## Verification
+ 
+ ```python
+-diag = diagnose_residual(loop, history, gain_variants)
++diag, why = diagnose_residual(loop, history, gain_variants, state)
+ 
+ if diag == 'reset-in-loop':
+     assert loop.resets == 0, (
+@@ -112,6 +131,11 @@
+ elif diag == 'frozen-integrator':
+     assert abs(history[-1]['integral']) > INT_TOL, (
+         "integrator still frozen — check the gating test reads this loop's band")
++elif diag == 'pegged-residual':
++    ratio = state['distance'] / state['ref_gap']
++    assert ratio <= PEG_RATIO or state['ttc'] is not None, (
++        f"still pegged: command at limit with distance/ref_gap={ratio:.2f} and "
++        f"ttc={state['ttc']} — reclassify the channel, do not sweep gains")
+ 
+ assert residuals[-1] < prior_residual - TOL or standalone_ok, (
+     "residual unchanged — re-examine the band assignment and the reset sites, "
+@@ -121,6 +145,8 @@
+                      "integrator history for a second wipe site")
+ ```
+ 
+-Failing the reset assertion sends you back to the call sites, not to the
+-tuning section. A loop whose integrator moves but whose error still does not
+-fall is a genuine tuning case and may then be swept.
++Failing the reset assertion sends you back to the call sites, not to the tuning
++section. Failing the peg assertion sends you to
++`vehicle-dynamics/references/recorded-input-vs-simulated-state.md`: the
++correction is upstream of every gain. A loop whose integrator moves but whose
++error still does not fall is a genuine tuning case and may then be swept.
+--- before/simulation-metrics/SKILL.md
++++ after/simulation-metrics/SKILL.md
+@@ -13,21 +13,28 @@
+ order and the stopping rule before the first tuning attempt.
+ 
+ 1. Write the contract into the source file: the exact formula for every output
+-   column, the channel classification, and the run commands in order. This is
+-   the artifact you test against; without it, observations drift.
+-2. Run the pipeline end-to-end immediately, with bad gains, so every artifact
+-   (tuning file, results CSV, report) exists on disk before any number is good.
+-   A rough complete run outranks a refined incomplete one.
+-3. Convert the task's targets into one named, numeric pass criterion over the
++   column, the channel classification, and the run commands in order.
++2. Write the pipeline as an ordered list of (phase, script, **task-named output
++   path**). The paths are the ones the task statement names; a number printed,
++   an attribute inspected, or a file under a scratch directory is not an
++   artifact, and the phase closes only when the file exists at its deliverable
++   path.
++3. Run the pipeline end-to-end immediately, with bad gains, so every artifact
++   exists on disk before any number is good. A rough complete run outranks a
++   refined incomplete one.
++4. Convert the task's targets into one named, numeric pass criterion over the
+    full evaluated range, and write it down before searching.
+-4. Search against that criterion only, with a fixed budget (grid, iteration
+-   cap, or wall-clock). When the search stops improving, stop and ship — a new
+-   search, or a new structural rewrite, is not an improvement.
+-5. Regenerate every derived artifact after any upstream change. A stored tuning
++5. Search against that criterion only, with a fixed budget. When the search
++   stops improving, stop and ship — a new search, or a new structural rewrite,
++   is not an improvement.
++6. Reserve the last portion of the run budget for simulate + report. When the
++   budget enters that reserve with any target unmet, leave tuning
++   unconditionally and write the met/not-met table: honest achieved values are
++   the deliverable, and a run that dies with the report unwritten ships nothing.
++7. Regenerate every derived artifact after any upstream change. A stored tuning
+    file, a cached metrics table, or a report written against an earlier
+-   structure is stale the moment the structure moves; the file that owns it
+-   must rewrite it, never be carried forward.
+-6. End every phase by writing the artifact that phase produces.
++   structure is stale the moment the structure moves.
++8. End every phase by writing the artifact that phase produces, at its path.
+ 
+ Read references/commit-to-attested-contract.md when the run has more than one
+ phase, or when a stored tuning/config file is consumed by a later step.
+@@ -38,16 +45,26 @@
+ Prose in a docstring, comment, or report that describes what the loop does is
+ the place where the design error survives: the sentence is written in the file
+ the next edit reads, it is true as intent, and nothing compares it to the code.
+-Convert it at write time.
+-
+-```python
+-# Docstring (and module comment): "the gap is integrated each step from the
+-# recorded lead speed."
+-for t in range(1, len(rows)):
+-    expected = rows[t - 1]['gap'] + (rows[t - 1]['lead_speed']
+-                                    - rows[t - 1]['speed']) * DT
+-    assert abs(rows[t]['gap'] - expected) < TOL, (
+-        f"stated integration not performed at t={rows[t]['time']}")
++
++Pick the assertion form from the contract's own word, never from the mechanism
++the code was written to perform — a green suite from the wrong form is worse
++than a red one from the right form.
++
++```python
++def assert_channel(rows, source, col, contract_class, dt, tol=1e-6):
++    """'recorded' => equals the source; 'produced' => the step update holds."""
++    if contract_class == 'MEASURED':
++        bad = [(r['time'], r[col], s) for r in rows
++               if (s := source.at(r['time'], col)) is not None
++               and abs(r[col] - s) > tol]
++        msg = f"{col} recorded but diverges from source"
++    else:
++        bad = [(r['time'], r[col], None) for r in rows[1:]
++               if abs(r[col] - (rows[rows.index(r) - 1][col]
++                   + (rows[rows.index(r) - 1]['lead_speed']
++                      - rows[rows.index(r) - 1]['speed']) * dt)) > tol]
++        msg = f"{col} produced but the step update does not hold"
++    assert not bad, f"{msg} at t={bad[0][0]}: {bad[0][1:]}"
+ ```
+ 
+ Two triggers fire on this section. A mechanism sentence with no assertion
+@@ -56,9 +73,7 @@
+ data-consistency check that finds the data unreachable, a score that disagrees
+ with the sign of the physical response) is a stop signal, not an observation to
+ footnote: halt, return to the channel classification, and re-run before
+-reporting anything. A diagnostic computed on a channel the model owns measures
+-the data against the model's own output, so its "unreachable" verdict indicts
+-the model by default.
++reporting anything.
+ 
+ Read references/mechanism-assertions.md when a delivered column has a stated
+ per-step rule, or when a self-check's verdict implicates the modelling
+@@ -191,8 +206,10 @@
+ 
+ - **A self-consistent score read as correctness**: the score shares its target
+   with the model that produced the output, so it certifies coherence, not
+-  correctness. Only a join back to the source data settles correctness, and
+-  that join settles nothing about a channel the model should itself produce.
++  correctness. Only a join back to the source data settles correctness — and
++  that join is decisive in *both* directions: a divergence on a recorded column
++  means it was wrongly advanced, and an exact match on a produced column means
++  a copy.
+ - **Silently narrowed scope**: a window or filter that excludes the phase
+   under test turns a failure into a pass. Always print the scope label next to
+   the number.
+@@ -202,9 +219,13 @@
+ - **An unbounded search**: a gain sweep with no written pass criterion and no
+   budget can never return "good enough", so it consumes the whole run and
+   ships nothing. Fix the criterion and the budget before the first iteration,
+-  and ship the current best when the budget closes.
++  and convert the last of the budget into a report rather than into more
++  searching.
+ - **A diagnostic that indicts the assumption it was written to test**: a
+   feasibility or consistency check built on the same channel whose
+   classification is in question will describe the classification error as a
+   property of the data. Read its verdict as a design finding and go back one
+   step.
++- **The artifact that exists somewhere else**: a scratch file, a printed number,
++  or a REPL attribute reads as progress but leaves the graded path empty. Close
++  each phase on a file at the task-named path only.
+--- before/simulation-metrics/references/commit-to-attested-contract.md
++++ after/simulation-metrics/references/commit-to-attested-contract.md
+@@ -6,24 +6,42 @@
+ 
+ ## The failure this prevents
+ 
+-Each phase is implemented correctly and the run still ships nothing. The tuner
+-is re-run, its output is inspected inline, a structure is improved, the
+-inspected values are discarded, and the loop repeats until the budget closes.
+-Two artifacts are missing at the end: the generated config file (stale from an
+-early bad run) and the final deliverables (never produced, because "the gains
+-are not good yet"). The missing element is order plus a terminal condition.
++Each phase is implemented correctly and the run still ships nothing. Three
++distinct mechanisms have produced this outcome, and the third is the most
++insidious because every earlier check passes:
+ 
+-## Step 1 — Declare the pipeline as an ordered list
++1. No end-to-end run at all — the tuner is re-run, its output is inspected
++   inline, a structure is improved, and the loop repeats until the budget
++   closes.
++2. Stale artifacts carried forward — the generated config predates the last
++   structural change, and the simulation reads gains for code that no longer
++   exists.
++3. **The artifact exists, on the wrong path** — the output is written to a
++   scratch directory for inspection and never promoted to the working
++   directory, so an end-to-end run occurred, a file exists, and the graded path
++   is empty. From the grader's perspective this is identical to writing nothing.
+ 
+-Write the phases and the artifact each one owns into the source tree, before
+-implementing any of them. The list is the stopping structure: a phase is done
+-when its artifact exists, not when its numbers look good.
++The missing element across all three is a stopping structure: order, an exact
++destination per artifact, and a rule that converts the remaining budget into a
++report instead of into more searching.
++
++## Step 1 — Declare the pipeline with the task-named output paths
++
++The paths in this list are the paths the task statement names, not where it is
++convenient to write. A scratch path, a temporary directory, or a stdout print is
++not a deliverable location.
+ 
+ ```python
++TASK_OUTPUT_PATH = {
++    'tune':     'gains.yaml',        # verbatim from the task statement
++    'simulate': 'results.csv',
++    'report':   'report.md',
++}
++
+ PIPELINE = [
+-    ('tune',     'tuner.py',              'tuning_results.yaml'),
+-    ('simulate', 'simulate.py',           'simulation_results.csv'),
+-    ('report',   'report.py',             'deliverable_report.md'),
++    ('tune',     'tuner.py',    TASK_OUTPUT_PATH['tune']),
++    ('simulate', 'simulate.py', TASK_OUTPUT_PATH['simulate']),
++    ('report',   'report.py',   TASK_OUTPUT_PATH['report']),
+ ]
+ 
+ def phase_status(phases, exists):
+@@ -38,18 +56,15 @@
+ 
+ The first full pass exists to create the artifacts and expose the contract
+ mismatches (column order, row count, units). Run it with whatever gains the
+-tuner currently holds, even bad ones.
++tuner currently holds, even bad ones. Start from the first absent artifact and
++work forward; never re-run an earlier phase while a later artifact is missing.
++An early crash here is the cheapest information in the run.
+ 
+-```python
+-for name, script, _out in PIPELINE:
+-    if missing_artifact(name):
+-        break            # the first absent artifact is the phase to run
+-# Corrective order: fix the failing phase, then re-run from that point.
+-# Do not re-run an earlier phase while a later artifact is missing.
+-```
+-
+-An early crash here is the cheapest information in the run: it names an
+-interface mismatch while there is still budget to fix it.
++A scratch file used for inspection during this pass must be copied or
++regenerated at the deliverable path before the phase closes. The rule that
++separates a run like this from a shipped one: **a number printed to stdout, a
++file in a scratch directory, or an attribute inspected in a REPL is not an
++artifact.**
+ 
+ ## Step 3 — Invalidate downstream artifacts on any upstream change
+ 
+@@ -66,35 +81,45 @@
+     return all(os.path.getmtime(src) <= stamp for src in controller_sources)
+ 
+ STRUCTURE = ['controller.py', 'vehicle.py']
+-if not config_is_current('tuning_results.yaml', STRUCTURE):
++if not config_is_current(TASK_OUTPUT_PATH['tune'], STRUCTURE):
+     raise RuntimeError("stale tuning file: re-run the tuner before simulating")
+ ```
+ 
+ On this check failing, the corrective action is fixed: re-run the tuner once
+-from scratch and overwrite the config. Do not hand-edit the file to patch it to
++from scratch and overwrite the config. Never hand-edit the file to patch it to
+ the current structure — a hand-edited gains file has no provenance and cannot
+ be reproduced.
+ 
+-## Step 4 — Bound the search and define "good enough"
++## Step 4 — Bound the search, and reserve budget for shipping
++
++The tuner's exit is not the run's exit. A tuner that stops because its budget
++closed hands off to simulate and report; it does not hand back to a fresh
++search. So two gates exist, at different levels: one inside the sweep, one over
++the whole run.
+ 
+ ```python
+-CRITERION = {'name': 'worst_full_range_metric', 'target': 0.0}
++SHIP_RESERVE = 0.20          # fraction of the run budget held back for shipping
+ 
+ def accepts(cost, best_cost, iter_index, max_iters, improvement_floor):
++    """Tuner-level exit. All three exits proceed to simulate + report."""
+     if cost <= CRITERION['target']:
+-        return True
++        return True, 'criterion met'
+     if iter_index >= max_iters:
+-        return True                     # budget closed: ship the best found
+-    return best_cost is not None and (best_cost - cost) < improvement_floor
++        return True, 'budget closed'
++    if best_cost is not None and (best_cost - cost) < improvement_floor:
++        return True, 'no improvement'
++    return False, 'searching'
+ 
+-# Loop exit reasons are distinct and must be logged:
+-#   'criterion met' / 'budget closed' / 'no improvement' — all three end the
+-#   tuning phase and hand off to the simulate phase.
++def must_ship(iter_index, max_iters, unmet_targets):
++    """Run-level gate, above the tuning budget."""
++    return iter_index >= max_iters * (1 - SHIP_RESERVE) and bool(unmet_targets)
+ ```
+ 
+-Exit reason `budget closed` or `no improvement` still proceeds to simulation
+-and reporting. The report then states the achieved values against the targets,
+-which is a complete deliverable; an unbounded search produces none.
++When `must_ship` returns True, the tuning phase ends unconditionally: run
++simulate, then report. A met/not-met table containing honest achieved values and
++a named cause is a complete deliverable; a run that dies at the iteration cap
++with every target unmet and the report unwritten scores exactly as much as a run
++that wrote nothing.
+ 
+ ## Verification
+ 
+@@ -102,17 +127,24 @@
+ missing = phase_status(PIPELINE, os.path.exists)
+ assert not missing, f"pipeline incomplete, still owes: {missing}"
+ 
+-fresh = config_is_current('tuning_results.yaml', STRUCTURE)
++for name, out in TASK_OUTPUT_PATH.items():
++    assert os.path.exists(out), f"{name} artifact absent at {out}"
++    assert os.path.dirname(os.path.abspath(out)) == os.getcwd(), (
++        f"{name} wrote to {out}, outside the working directory — promote it "
++        f"to the task-named path, then re-run every later phase")
++
++fresh = config_is_current(TASK_OUTPUT_PATH['tune'], STRUCTURE)
+ if not fresh:
+     raise SystemExit("re-run the tuner, then re-run every later phase")
+ 
+-rows = read_rows('simulation_results.csv')
++rows = read_rows(TASK_OUTPUT_PATH['simulate'])
+ assert len(rows) == EXPECTED_ROWS, (
+     f"row count {len(rows)} != {EXPECTED_ROWS}: fix the time grid before reporting")
+-print("pipeline complete: config current, all artifacts present")
++print("pipeline complete: config current, all artifacts present at task paths")
+ ```
+ 
+-If the assertion fires, do not start a new tuning round. Run the earliest
+-missing phase and continue forward from it; if the row-count assertion fires,
+-fix the simulation's time grid and re-run the simulate and report phases in
+-that order.
++If an assertion fires, do not start a new tuning round. Run the earliest missing
++phase and continue forward from it; if the artifact exists but outside the
++working directory, copy or regenerate it at the task path and re-run the later
++phases against that copy; if the row-count assertion fires, fix the simulation's
++time grid and re-run simulate then report in that order.
+--- before/simulation-metrics/references/mechanism-assertions.md
++++ after/simulation-metrics/references/mechanism-assertions.md
+@@ -10,61 +10,98 @@
+ A design error survives a whole run because the sentence describing the design
+ is true as intent, is written where the next edit reads it, and is never
+ executed. The code does the open-loop thing; the docstring says the closed-loop
+-thing; nothing compares them. The same run then builds a diagnostic on the
+-broken assumption, gets a verdict that indicts it ("the data is unreachable"),
+-and reports that verdict as a data property — the check certifies the error it
+-was written to catch.
++thing; nothing compares them.
+ 
+-## Step 1 — Harvest the mechanism sentences
++There is a second, sharper form. The assertion can itself encode the error. A
++run whose first profiling command computed the correct formula —
++`distance_error = distance − (ego_speed*headway + min_distance)` — then wrote a
++class whose docstring reversed it and whose body integrated the gap. The
++chapter's own prescribed check `assert_integrated(rows, 'gap', ...)` appears to
++catch that; it does not. It certifies that the integration *was performed*,
++which is precisely the modelling error. On a contract where the channel is
++recorded, `assert_integrated` on it is the bug stated as a test.
+ 
+-Read back every docstring/comment you wrote and list the ones that assert a
+-per-step behaviour of a delivered channel. Each is a test to write, not a note.
++**The rule: derive the assertion from the contract sentence, not from the
++mechanism the code was written to implement.**
++
++## Step 1 — Harvest the mechanism sentences, contract first
++
++Read back every docstring/comment you wrote *and* every mechanism sentence in the
++task contract. For each, write down the assertion form the contract implies —
++not the assertion that would pass.
+ 
+ ```python
+ CLAIM_PATTERNS = ('integrat', 'accumulat', 'each step', 'per step',
+-                  'gated by', 'saturat', 'derived from', 'reset')
+-claims = [line for line in read_source(sources)
+-          if any(p in line.lower() for p in CLAIM_PATTERNS)]
+-for c in claims:
+-    print(c)      # each printed line must have a matching assertion below
++                  'gated by', 'saturat', 'derived from', 'reset',
++                  'measured', 'recorded', 'input', 'state')
++
++def mechanism_claims(contract, sources):
++    claims = [(line, 'contract') for line in contract.sentences()
++              if any(p in line.lower() for p in CLAIM_PATTERNS)]
++    claims += [(line, 'source') for line in read_source(sources)
++               if any(p in line.lower() for p in CLAIM_PATTERNS)]
++    return claims
++
++for line, origin in mechanism_claims(contract, sources):
++    print(f"[{origin}] {line}")   # each line needs a matching assertion below
+ ```
+ 
+-If a mechanism sentence has no assertion, the sentence must be deleted or the
+-assertion written in the same edit. An unasserted claim is the mechanism
+-error's hiding place.
++A contract line is the strongest claim in the run: it is what the deliverable is
++graded against. An unasserted claim — from either origin — is the mechanism
++error's hiding place. Delete it or assert it in the same edit.
+ 
+-## Step 2 — Write the assertion against the delivered artifact
++## Step 2 — Pick the assertion form from the contract's word
+ 
+-Assert against the *output rows*, never against the intended formula in the
+-code that produced them.
++Two assertion forms, and they are not interchangeable. Choosing the wrong one
++produces a green suite over the exact error under investigation.
+ 
+ ```python
+-def assert_integrated(rows, state_key, dt, tol):
+-    """The claimed update holds on the delivered rows, every step."""
++def assert_measured(rows, source, col, tol=1e-6):
++    """"recorded" ⇒ the delivered column EQUALS the source, every populated row."""
++    bad = []
++    for r in rows:
++        src = source.at(r['time'], col)
++        if src is None:
++            continue                      # source absent: not this check's row
++        if abs(r[col] - src) > tol:
++            bad.append((r['time'], r[col], src))
++    return bad
++
++def assert_integrated(rows, state_key, dt, tol=1e-6):
++    """"produced" ⇒ the per-step update holds on the delivered rows."""
+     bad = []
+     for t in range(1, len(rows)):
+         prev, cur = rows[t - 1], rows[t]
+-        expected = (prev[state_key]
+-                    + (prev['lead_speed'] - prev['speed']) * dt)
++        expected = prev[state_key] + (prev['lead_speed'] - prev['speed']) * dt
+         if abs(cur[state_key] - expected) > tol:
+             bad.append((cur['time'], cur[state_key], expected))
+     return bad
+ 
+-bad = assert_integrated(rows, 'gap', DT, 1e-6)
+-if bad:
+-    t, got, exp = bad[0]
+-    raise SystemExit(
+-        f"stated integration absent at t={t}: delivered {got:.3f}, "
+-        f"claimed {exp:.3f} — the loop read the column instead of advancing it")
++FORM_BY_CLASS = {'MEASURED': assert_measured,
++                 'INTEGRATED': assert_integrated}
++
++def assert_channel(rows, source, col, contract_class, dt):
++    fn = FORM_BY_CLASS[contract_class]
++    bad = (fn(rows, source, col) if contract_class == 'MEASURED'
++           else fn(rows, col, dt))
++    if bad:
++        t, got, exp = bad[0]
++        raise SystemExit(
++            f"{col} [{contract_class}] violated its contract assertion at "
++            f"t={t}: delivered {got:.3f}, expected {exp:.3f}")
+ ```
+ 
+-If the assertion fires, the corrective action is fixed and ordered: (1) find
+-the assignment that produced the channel; (2) if it is a per-row copy from the
+-input, return to the coupling classification in
+-`vehicle-dynamics/references/recorded-input-vs-simulated-state.md`; (3) replace
+-the copy with the seeded integration; (4) re-run the assertion. Do not proceed
+-to tuning with a firing mechanism assertion — every metric downstream of it is
+-measured on a different system than the one described.
++Decision line, worth memorising: **if the contract calls the channel recorded,
++`assert_integrated` on it is the bug, not the test; if the contract calls it
++produced, `assert_measured` on it certifies a copy.** Run the assertion that
++matches the class, never the one that matches the code.
++
++Corrective action when an assertion fires: (1) find the assignment that produced
++the channel; (2) compare it to the contract sentence; (3) if they disagree, the
++contract governs — reclassify, rewrite the assignment, re-run; (4) if they agree,
++the defect is elsewhere and the assertion was mis-derived. Never proceed to
++tuning with a firing channel assertion: every metric downstream measures a
++different system than the one described.
+ 
+ ## Step 3 — Classify each diagnostic by what its input channel is
+ 
+@@ -81,42 +118,46 @@
+     return 'reportable'              # independent source, verdict is about data
+ ```
+ 
+-A check whose inputs include a channel the command owns, or whose reference
+-trajectory is the model's own output, returns `design-finding`. Its verdict is
+-evidence about the classification, the wiring, or the formula — in that order.
+-
+ ## Step 4 — Branch on the classification
+ 
+ ```python
+ scope = diagnostic_scope(check, owned_channels)
+ if scope == 'design-finding':
+-    # Stop. This is a halt, not a footnote.
+     print(f"HALT: {check.name} verdict={check.verdict!r} is about our own "
+           f"assumption ({sorted(check.inputs & owned_channels)}); "
+           f"returning to channel classification")
+-    reclassify_and_rerun()          # then re-run this check before reporting
++    reclassify_and_rerun()
+ else:
+-    report(check.verdict)           # genuinely a property of the source data
++    report(check.verdict)
+ ```
+ 
+ Reproducing the `design-finding` verdict after reclassification means the
+ assumption was sound and the model is wrong elsewhere — go to the divergence
+-branch, not to the reporting path. Only a verdict that survives correct
+-classification may enter the met/not-met report.
++branch, not to the reporting path.
+ 
+ ## Verification
+ 
+ ```python
+ source = read_source(sources)
+-unasserted = [c for c in mechanism_claims(source) if not has_assertion(c, source)]
++unasserted = [c for c in mechanism_claims(contract, sources)
++              if not has_assertion(c, source)]
+ assert not unasserted, f"mechanism sentences with no assertion: {unasserted}"
++
++mismatched = [c for c, cls in channel_classes.items()
++              if assertion_form_for(c, source) != FORM_BY_CLASS[cls]]
++assert not mismatched, (
++    f"assertion form disagrees with the contract class for {mismatched}: "
++    f"a MEASURED channel asserted with the integration identity (or its "
++    f"reverse) certifies the error under investigation")
+ 
+ assert not any(diagnostic_scope(c, owned) == 'design-finding' for c in checks), (
+     "a check reading a command-owned channel is still being reported as data")
+-print(f"{len(mechanism_claims(source))} mechanism claims asserted; "
++print(f"{len(mechanism_claims(contract, sources))} claims asserted; "
+       f"{len(checks)} diagnostics classified")
+ ```
+ 
+ If the first assertion fires, write the missing assertion before any further
+-write to the deliverable. If the second fires, return to Step 4 and halt — do
++write to the deliverable. If the second fires, swap the assertion form to the
++contract's class and re-run — a green result from the wrong form is worse than a
++red one from the right form. If the third fires, return to Step 4 and halt; do
+ not write the report with that verdict in it.
+--- before/simulation-metrics/references/unattainable-targets.md
++++ after/simulation-metrics/references/unattainable-targets.md
+@@ -1,7 +1,8 @@
+ # Unattainable Targets: Feasibility Test and the Not-Met Report
+ 
+ Trigger: a target metric has not moved after the controller structure was
+-changed and its gains were swept, and the deliverable still has to be written.
++changed and its gains were swept, the run budget is entering its final portion
++with a target still unmet, and the deliverable still has to be written.
+ 
+ ## The failure this prevents
+ 
+@@ -16,7 +17,31 @@
+ deliverable's own response, and it will find the data "unreachable" — which is
+ the classification error wearing the costume of a data finding.
+ 
+-## Step 0 — The precondition: run it on an INPUT-class channel only
++## Step 0 — Two ways into the report path, and both are mandatory exits
++
++The report is not only for a completed feasibility proof. It fires on either of:
++
++```python
++import os
++
++SHIP_RESERVE_START = 0.8
++
++def enter_report_path(iter_index, max_iters, unmet, verdict=None):
++    """The report is entered on a finding OR on budget — never only on proof."""
++    if verdict == 'unattainable on this input':
++        return True, 'feasibility finding'
++    in_reserve = iter_index >= max_iters * SHIP_RESERVE_START
++    if in_reserve and unmet:
++        return True, 'budget reserve entered with unmet targets'
++    return False, ''
++```
++
++Waiting for a rigorous infeasibility proof before writing anything is how a run
++reaches the iteration cap with every target unmet and no report. Achieved
++values measured, honestly reported, with an argued cause, are a complete
++deliverable even when the proof is partial.
++
++## Step 1 — The precondition: run the feasibility test on an INPUT-class channel only
+ 
+ The feasibility test compares what the data *demands* against a hard limit in
+ the contract. That sentence only means something when the demand is external.
+@@ -32,13 +57,13 @@
+     return 'reportable'
+ ```
+ 
+-If the scope is `blocked`, do not run or report the test: return to the channel
+-classification, fix the class, re-run the pipeline, and only then ask whether
+-the target is attainable. A feasibility verdict whose inputs include a channel
+-the command owns measures the data's consistency with the model, not the
+-controller's reach.
++If the scope is `blocked`, do not report the test as evidence about the data.
++Note the ordering: a report entered on budget does not wait for this
++precondition — it reports the achieved numbers and names the suspected cause as
++unconfirmed. The precondition gates the *claim that the data makes the target
++impossible*, not the act of shipping.
+ 
+-## Step 1 — Separate "the model is wrong" from "the target is impossible"
++## Step 2 — Separate "the model is wrong" from "the target is impossible"
+ 
+ The two explanations for a missed target look identical in the score. Distinguish
+ them by testing whether any admissible input would change the outcome, not by
+@@ -62,74 +87,82 @@
+ ```
+ 
+ Each clause compares a quantity the data demands against a hard limit in the
+-contract. If either clause fires, no gain tuple satisfies the target and
+-further search cannot succeed.
++contract. If either clause fires, no gain tuple satisfies the target.
+ 
+-## Step 2 — Branch, and let the branch decide the next action
++## Step 3 — Branch, and let the branch decide the next action
+ 
+ ```python
++enter, reason = enter_report_path(iter_index, max_iters, unmet)
+ if feasibility_scope(check_inputs, owned_channels) == 'blocked':
+     next_action = 'reclassify channels, re-run pipeline, then re-test'
+-elif infeasible:
++elif enter and infeasible:
+     verdict, next_action = 'unattainable on this input', 'write the not-met report'
++elif enter:
++    verdict, next_action = 'not attained on this run', 'write the not-met report'
+ else:
+     verdict, next_action = 'attainable but not attained', 'fix wiring or bounded search'
+ print(f"{verdict} -> {next_action}: {evidence}")
+ ```
+ 
+-Once `verdict == 'unattainable on this input'`, the tuning phase is over: run
+-the pipeline once on the current configuration and write the report. Re-entering
+-the tuner after this print is the exact behaviour this chapter exists to stop.
++Once the report path is entered, the tuning phase is over: run the pipeline once
++on the current configuration and write the report. Re-entering the tuner after
++this print is the exact behaviour this chapter exists to stop.
+ 
+-## Step 3 — Report shape for unmet targets
++## Step 4 — Report shape for unmet targets
+ 
+ Every target appears in one table, with the achieved value over the full range
+ and the specific data feature that prevents it. A limitation without a number
+-and a timestamp is not a finding.
++and a time window is not a finding.
+ 
+ ```python
+-def target_table(metrics, targets):
++def target_table(metrics, targets, confirmed):
+     rows = []
+     for name, target in targets.items():
+         value = metrics[name]          # computed over the full evaluated range
+         row = {'metric': name, 'target': target, 'achieved': value,
+                'status': 'met' if satisfies(name, value, target) else 'not met'}
+         if row['status'] == 'not met':
+-            row['cause'] = CAUSES[name]   # data feature, with its time window
++            row['cause'] = CAUSES[name] if confirmed else \
++                f"unconfirmed — {CAUSES.get(name, 'see feasibility note')}"
+         rows.append(row)
+     return rows
+ 
+-for r in target_table(metrics, targets):
++for r in target_table(metrics, targets, confirmed):
+     print(f"{r['metric']:24s} target={r['target']:>8} "
+           f"achieved={r['achieved']:>8} {r['status']:8s} {r.get('cause','')}")
+ ```
+ 
+ `CAUSES` entries name the mechanism quantitatively — the event's time window,
+ the value the data reaches there, and the limit it violates — so the report
+-stands as an argued finding rather than an excuse.
++stands as an argued finding rather than an excuse. When the cause is
++unconfirmed, say so in the row; a labelled uncertainty is still a deliverable,
++an unwritten report is not.
+ 
+ ## Verification
+ 
+ ```python
+-table = target_table(metrics, targets)
++table = target_table(metrics, targets, confirmed)
+ unmet = [r for r in table if r['status'] == 'not met']
+ 
+-assert feasibility_scope(check_inputs, owned_channels) == 'reportable', (
+-    "feasibility verdict rests on a command-owned channel; reclassify first")
+ assert len(table) == len(targets), "a target is missing from the report table"
+ assert all(r.get('cause') for r in unmet), (
+-    "every unmet target needs a quantitative cause; re-run the feasibility test")
++    "every unmet target needs a named cause (or an explicit 'unconfirmed'), "
++    "re-run the feasibility test")
+ assert all(metric_scope(results)[1] == 'full range' for _ in table), (
+     "achieved values must be over the full evaluated range")
++assert not confirmed or feasibility_scope(check_inputs, owned_channels) == 'reportable', (
++    "feasibility verdict rests on a command-owned channel; reclassify before "
++    "calling it confirmed")
++assert os.path.exists(REPORT_PATH), (
++    "report file absent at its deliverable path — the phase is not closed")
+ 
+-if any(r for r in unmet if not r.get('cause')):
+-    raise SystemExit("expand CAUSES from the feasibility evidence, then re-report")
+ print(f"reported {len(table)} targets, {len(unmet)} unattainable on this input")
+ ```
+ 
+-If the scope assertion fires, stop and reclassify: a not-met verdict derived
+-from the model's own output would be published as a property of the input data.
+-If the range assertion fires, recompute the achieved values over the complete
+-range and regenerate the table. If the report cannot be assembled because an
+-artifact is missing, return to the pipeline sequencing chapter and run the
+-absent phase first.
++If the cause assertion fires, expand `CAUSES` from the feasibility evidence or
++mark the row unconfirmed; do not delete the row. If the range assertion fires,
++recompute the achieved values over the complete range and regenerate the table.
++If the scope assertion fires, downgrade the causes to unconfirmed rather than
++stopping — shipping the honest numbers beats proving the cause. If the file
++assertion fires, write the report at the task-named path before doing anything
++else; a report in a scratch directory is not a deliverable.
+--- before/simulation-metrics/references/validate-against-source-of-truth-rows.md
++++ after/simulation-metrics/references/validate-against-source-of-truth-rows.md
+@@ -7,81 +7,104 @@
+ ## The failure this prevents
+ 
+ A deliverable can be numerically wrong at nearly every row while passing every
+-internal check: row count correct, columns correct, score excellent. That
+-combination arises when the score is computed by the same code path that
+-produced the output, so it measures coherence, not correctness. The only
+-independent evidence is the input data the output claims to represent.
++internal check: row count correct, columns correct, score excellent. The
++observed instance inspected `acc.gap` and `acc.distance_pid.integral` for
++roughly forty tool calls — both numbers the buggy code itself produced — and
++never once compared its delivered `distance` column against the input file's
++`distance` column for the same timestamp. One side-by-side would have shown
++60 → 121 → 1000 m in a single line of output.
+ 
+-## Step 1 — Choose the hard rows
++The general statement: **an internal attribute cannot disagree with the code
++that produced it. Only the source file can.** Every minute spent reading
++internal state in place of the join is a minute in which the run cannot be
++surprised.
+ 
+-Pick validation rows by coupling density, not by convenience.
++## Step 1 — Make the per-column join the first output of the first end-to-end run
+ 
+-```python
+-def hard_rows(results, key=None):
+-    """Rows most likely to expose a modelling error."""
+-    if key is None:
+-        candidates = [r for r in results if r.get('mode', 'cruise') != 'cruise']
+-    else:
+-        candidates = [r for r in results if key(r)]
+-    if not candidates:
+-        raise ValueError("no hard rows found — check the mode/phase derivation")
+-    n = len(candidates)
+-    return [candidates[i] for i in (0, n // 2, n - 1)]
+-```
+-
+-If `hard_rows` raises, the phase or mode derivation is itself suspect. Stop and
+-inspect the mode column before validating anything else.
+-
+-## Step 2 — Join and print both values
++Not a sampled check, not a final gate — the first thing the pipeline prints,
++every column, including the ones that are clean. Printing clean columns is the
++point: a missing block is then detectable, whereas a silent pass is not.
+ 
+ ```python
+ import pandas as pd
+ 
+-results = pd.DataFrame(results)
+-source = pd.read_csv('source.csv', na_values=['', 'NA', 'null'])
++REPORTED = ['speed', 'distance']          # every delivered column joinable to source
+ 
+-for row in hard_rows(results.to_dict('records')):
+-    match = source[source['time'] == row['time']]
+-    if match.empty:
+-        print(f"t={row['time']}: no matching source row — time grid mismatch")
+-        continue
+-    src = match.iloc[0]
+-    for col in reported_columns:
+-        gap = abs(row[col] - src[col])
+-        print(f"t={row['time']:7.1f} {col:10s} out={row[col]:9.3f} "
+-              f"src={src[col]:9.3f} gap={gap:9.3f} {'OK' if gap < 1e-6 else 'FAIL'}")
++def source_join(results, source_path, columns, tol=1e-6):
++    """Full-scope, per-column join. Prints a verdict for EVERY column."""
++    out = pd.DataFrame(results)
++    src = pd.read_csv(source_path, na_values=['', 'NA', 'null'])
++    merged = out.merge(src, on='time', how='left', suffixes=('', '_src'))
++    joined = 0
++    for col in columns:
++        s = merged[f'{col}_src']
++        mask = s.notna()
++        joined += int(mask.sum())
++        if not mask.any():
++            print(f"JOIN {col:10s} no source rows — column not recorded here")
++            continue
++        gap = (merged.loc[mask, col] - s[mask]).abs()
++        worst = gap.max()
++        at = merged.loc[mask, 'time'].iloc[int(gap.values.argmax())]
++        print(f"JOIN {col:10s} rows={int(mask.sum()):5d} worst={worst:9.3f} "
++              f"@t={at:7.1f} {'OK' if worst < tol else 'DIVERGES'}")
++    return merged, joined
++
++merged, joined = source_join(results, 'source.csv', REPORTED)
++assert joined > 0, (
++    "no column joined to any source row — the join itself is broken "
++    "(time grid or column names), fix that before reading any metric")
+ ```
+ 
+-Report the printed gaps, not the verdict word alone. A gap of 10 m between a
+-delivered column and its source is the finding; "validated" is not.
++If `joined == 0`, fix the time grid and column naming first; every downstream
++comparison is meaningless until rows line up. If a column prints `DIVERGES`,
++read the printed magnitude and time before deciding which branch below applies.
+ 
+-## Step 3 — Act on the result
++## Step 2 — Land on the column whose contract class decides the action
+ 
+-Branch on the printed comparison. Note the last two branches: a column can
+-match its source perfectly and still be the wrong thing to emit, so a clean join
+-is not the terminal branch.
++The verdict is not the action; the column's contract class is.
+ 
+-- **All sampled rows within tolerance** → the wiring is sound *for channels
+-  classified INPUT*. Widen to a full-column comparison to confirm the sample
+-  was not lucky — but then check ownership before reporting completion: if the
+-  column is one the command should have produced, an exact match is evidence of
+-  a copy, not of correctness. Go to the responsiveness branch.
+-- **A derived column diverges while its source column matches** → the
+-  derivation is wrong. Recheck the formula against the task statement, not
+-  against the tuning objective.
+-- **A source-matching column diverges** → the channel was not read from the
+-  input, or was read and then advanced. Go back to the channel classification
+-  and confirm the class before touching the assignment.
+-- **A source-matching column never diverges yet drives the controller** → the
+-  channel was copied from the input although the command owns it. Perturb the
+-  command and re-run: if the column does not move, it is unresponsive state
+-  masquerading as a faithful recording. Return to the coupling classification.
+-- **Time grid mismatch (no matching source row)** → fix the timestep alignment
+-  first; every downstream comparison is meaningless until the rows line up.
++```python
++def action_for(col, verdict, contract_class):
++    if verdict == 'OK' and contract_class == 'MEASURED':
++        return 'keep — recorded channel tracks its source'
++    if verdict == 'OK' and contract_class == 'INTEGRATED':
++        return 'suspect a copy — perturb the command and re-run'
++    if verdict == 'DIVERGES' and contract_class == 'MEASURED':
++        return 'HALT: recorded channel was advanced — delete the update line'
++    if verdict == 'DIVERGES' and contract_class == 'INTEGRATED':
++        return 'check the rate law and the seed; then re-run the join'
++    return 'fix the time grid'
++```
+ 
+-Do not tune gains in response to a divergence in a source-matching column.
+-Tuning changes the model's behaviour; the divergence proves the model should
+-not be producing that channel at all.
++The two `OK` branches are counter-intuitive and both have been observed: an
++exact match on a channel the model should have produced is evidence of a copy,
++and a divergence on a channel the input records is evidence of an unwanted
++integration. Neither is resolved by looking harder at the code.
++
++## Step 3 — Replace internal inspection with the join, permanently
++
++The verification loop must contain no reads of the model's own internals as
++evidence. Where a source exists, the row-joined residual replaces every
++internal-attribute read — and it is the residual fed to any
++`diagnose_residual`-style diagnosis, so a channel-level structural break
++produces a diagnosable residual instead of an internally coherent one.
++
++```python
++# Instead of:  print(acc.gap, acc.distance_pid.integral)
++residual = (merged['distance'] - merged['distance_src']).abs()
++over_time = residual.groupby(merged['time'] // 10 * 10).max()
++print(over_time.head(10))     # a trend here is the finding; a single number is not
++
++# Instead of:  print(acc.distance_pid.integral)
++#   diagnose from the joined residual, which the buggy code cannot fake
++diag_input = {'error': residual.fillna(0.0).tolist(),
++              'integral': merged['distance'].tolist()}
++```
++
++A `diagnose_residual` history built from the joined residual fires on a
++structurally wrong model; one built from `*.integral` reports a coherent loop
++that happens to be regulating a fictional quantity.
+ 
+ ## Step 4 — Declare scope of any score
+ 
+@@ -91,18 +114,36 @@
+     print(f"NOTE: tuned and scored on {score_rows}")
+ ```
+ 
+-A report that says "sse = 0.011" without a scope is an incomplete claim. The
+-scope must equal the full evaluated range for the score to serve as a pass
+-criterion; otherwise the partial scope is stated explicitly and the claim is
+-weakened accordingly — never upgraded to "targets met".
++A report that says "sse = 0.011" without a scope is an incomplete claim.
+ 
+-## Verification of this procedure
++## Verification
+ 
+-The procedure is complete when, for every INPUT-class channel, the maximum
+-absolute gap over all rows is below tolerance, every channel the command owns
+-has been shown responsive under a command perturbation, and the scope label on
+-each reported metric reads "full range". If a join check fails, return to the
+-branch above that matches the failing column's class and re-run from Step 2. If
+-a responsiveness check fails, return to the classification procedure in
+-`vehicle-dynamics/references/recorded-input-vs-simulated-state.md` and re-derive
+-the channel's class before re-running the pipeline.
++```python
++merged, joined = source_join(results, 'source.csv', REPORTED)
++assert joined > 0, "join produced no matched rows — fix the time grid first"
++
++for col in REPORTED:
++    verdict = 'OK' if merged[f'{col}_src'].notna().any() else 'NO-SOURCE'
++    if f'{col}_src' in merged:
++        s = merged[f'{col}_src']
++        if s.notna().any():
++            worst = (merged.loc[s.notna(), col] - s[s.notna()]).abs().max()
++            verdict = 'OK' if worst < 1e-6 else f'DIVERGES {worst:.3f}'
++    print(f"{col}: {verdict} -> {action_for(col, verdict.split()[0], classes[col])}")
++    assert not (verdict.startswith('DIVERGES') and classes[col] == 'MEASURED'), (
++        f"{col} is MEASURED but diverges {verdict} — delete its update line and "
++        f"re-run the join before any metric is computed")
++
++assert all(metric_scope(results)[1] == 'full range' for _ in REPORTED), (
++    "reported metrics must cover the full evaluated range")
++print("join complete: every recorded channel tracks, every produced channel "
++      "was shown responsive")
++```
++
++If a `DIVERGES`-on-`MEASURED` assertion fires, the run stops and returns to the
++channel classification in
++`vehicle-dynamics/references/recorded-input-vs-simulated-state.md`; it does not
++tune. If the scope assertion fires, widen the window and recompute the metric
++before reporting it. If a `NO-SOURCE` column appears in `REPORTED`, it belongs to
++a channel the model produces — assert it with the integration identity instead,
++per `mechanism-assertions.md`.
+--- before/vehicle-dynamics/SKILL.md
++++ after/vehicle-dynamics/SKILL.md
+@@ -7,36 +7,40 @@
+ 
+ ## Classify Channels Before Writing the Simulation Loop
+ 
+-Split the output columns into classes before coding, and write the decision plus
+-its one-line reason into the source file. The deciding test is **coupling**: a
+-channel whose future values change when the command changes is model state,
+-whatever the input file contains.
++The class of a channel is a property of the task contract, not of the physics and
++not of the input file's column names. The contract states which columns are
++recorded inputs and which the model must produce; that statement settles the
++class and no heuristic overrides it.
+ 
+-- **INPUT** — no command the deliverable issues changes this channel (the
+-  lead's recorded speed history). Read it per row.
+-- **STATE** — the command influences it, directly or through another state
+-  channel (ego speed; a gap that is `(lead_speed − ego_speed)` integrated).
+-  Integrate it and seed it once from the first observed value.
++- **INPUT** — the contract records it. Read it per row; the simulation tracks
++  it and never advances it.
++- **STATE** — the contract does not record it. Integrate it from its rate law
++  and seed it once from the first observed value.
+ - **DERIVED** — a function of the two above, computed at its own row.
+ 
+ ```python
+-def classify(output_columns, input_columns, actuator_path):
+-    """Coupling decides; an input column only supplies the seed."""
++def classify(output_columns, contract, input_columns):
++    """The contract names recorded inputs; coupling only fills the gaps."""
+     return {c: ('DERIVED' if c in DERIVED_NAMES
+-                else 'STATE' if actuator_path(c)
++                else 'INPUT' if contract.records(c)      # contract wins
++                else 'STATE' if c not in input_columns
++                else 'STATE' if contract.produced(c)
+                 else 'INPUT')
+             for c in output_columns}
+-# 'gap' has an input column AND an actuator path -> STATE, seeded from row 0
++# A recorded column that is ALSO physically command-coupled stays INPUT:
++# the model is asked to track that channel, not to generate it.
+ ```
+ 
+-An input column is the authoritative source only for channels the model cannot
+-influence. Its existence is not evidence that the channel is a recording of
+-something the deliverable merely reports.
++Write the class and its one-line reason into the source file. When a coupling
++argument and the contract disagree, the contract governs and the disagreement is
++logged — resolving it in the code's favour is how a correct classification gets
++inverted by a plausible-sounding physics story.
+ 
+-Read references/recorded-input-vs-simulated-state.md when an output channel
+-also appears as an input column, or when a derived diagnostic depends on both.
+-Skip when the simulation generates every channel from initial conditions and
+-the input carries no output-named columns.
++Read references/recorded-input-vs-simulated-state.md when an output channel also
++appears as an input column, or when a coupling argument would move a column the
++contract records.
++Skip when every channel is either named by the contract with no ambiguity, or
++generated from initial conditions with no same-named input column.
+ 
+ ## Basic Kinematic Model
+ 
+@@ -46,9 +50,9 @@
+ new_gap = current_gap + delta * dt       # STATE channels only
+ ```
+ 
+-The gap update runs for a channel classified STATE. Do not skip it because the
+-input happens to carry a gap column — check the coupling classification above
+-first.
++The gap update runs for a channel classified STATE. A same-named input column is
++not what decides that — the contract is, and an input column may exist while the
++contract still says the loop produces the channel.
+ 
+ ## Safe Following Distance
+ 
+@@ -72,10 +76,15 @@
+     return gap / relative_speed
+ ```
+ 
++TTC built from two channels is only meaningful when both describe the *same*
++drive: a recorded lead series composed with a commanded ego series produces a
++relative speed with no physical referent.
++
+ ## Acceleration Limits
+ 
+-Clamp magnitude, and rate-limit the approach to a limit rather than stepping to
+-it: a mode that demands the extreme must ramp there at the actuator's rate.
++Clamp magnitude, rate-limit the approach to a limit, and bound how long the
++limit may be held: a command at the extreme is admitted only while the quantity
++that justifies it stays in an emergency condition.
+ 
+ ```python
+ def clamp_acceleration(accel, max_accel, max_decel, prev_accel=None, dt=None):
+@@ -84,7 +93,23 @@
+         step = MAX_JERK * dt              # actuator rate limit
+         accel = max(prev_accel - step, min(accel, prev_accel + step))
+     return accel
++
++def limit_is_sanctioned(accel, max_accel, max_decel, distance, ref_gap, ttc):
++    at_limit = accel <= max_decel + TOL or accel >= max_accel - TOL
++    emergency = (distance < ref_gap) or (ttc is not None and ttc < TTC_EMERGENCY)
++    return not at_limit or emergency or distance < 1.5 * ref_gap
+ ```
++
++A ramp does not fix a step that never ends: the sustained case is the failure
++mode, and a limit held outside its emergency condition is a wrong-signed or
++wrong-channel outer error, not a gain problem. Cross-link to `pid-controller`'s
++anti-windup diagnosis for the saturated-error verdict.
++
++Read references/acceleration-limits.md when a mode can demand the extreme
++command, or when braking or acceleration is held near a limit for more than a
++step or two.
++Skip when the command never approaches its limit, or the limit is applied only
++as a brief clamp inside a proportional response.
+ 
+ ## State Machine Pattern
+ 
+@@ -105,17 +130,18 @@
+ 
+ ## Common Pitfalls
+ 
+-- **Solving the classification by provenance alone**: assigning a channel to
+-  INPUT because a same-named column exists, or to STATE because it does not.
+-  The rule is inverted in both directions, and the wrong direction shows up only
+-  as a loop that cannot influence its own error.
+-- **A source match read as correctness**: a copied channel matches its source
+-  exactly, so the join passes precisely when the classification is wrong.
+-  Responsiveness under a command perturbation is the check that distinguishes
+-  them.
++- **Letting the coupling heuristic overrule the contract's channel class**:
++  provenance alone and physics alone are both wrong bids. A same-named input
++  column does not make a channel INPUT, and a plausible coupling chain does not
++  make a recorded channel STATE. The same header can carry the opposite class
++  across two tasks; read which one the contract names.
++- **A read-back without a threshold, or of a quantity the suspect code made**:
++  a sign check passes vacuously while a magnitude is absurd, and an internal
++  attribute (`*.gap`, `*.integral`) cannot disagree with the code under
++  suspicion. Compare against an independent record, with numeric bands.
+ - **Proof by comment**: a docstring or comment asserting the mechanism the code
+   does not perform. State the mechanism as an executable assertion in the same
+   edit as the prose.
+-- **Validating only the easy phase**: the segment where the model is trivially
+-  exact matches under any classification. Validate where the coupling is
+-  strongest, and read the printed trajectory back for the sign of the response.
++- **Symptom patches inside a wrong model**: seeding, sign, gating and
++  "bumpless" transfer terms all shape a loop whose channel is misclassified;
++  each patch makes the output smoother and none makes it right.
+--- before/vehicle-dynamics/references/acceleration-limits.md
++++ after/vehicle-dynamics/references/acceleration-limits.md
+@@ -0,0 +1,129 @@
++# Ramping, Sanctioning and Reading Back a Limit Command
++
++Trigger: a mode can demand the extreme of the actuator, or the commanded
++acceleration stays within a step or two of a limit for more than ~1 s.
++
++## Why this chapter exists
++
++Two successive failures lived here. First the limit was assigned as an
++instantaneous step on a mode transition, so the ego speed fell 22 → 18 → 14 →
++11 m/s over consecutive steps — a sequence no rate-limited actuator produces.
++The ramp fixed that, and the failure relocated to the sustained case: the ramp
++arrived at the limit and *stayed there*, holding emergency-level deceleration
++for ~6.5 s while the gap in front of the car was 60 m and never closing. The ego
++dropped 30 → ~5 m/s and the minimum distance finished 50 m beyond the required
++floor.
++
++The read-back that was supposed to catch this had no thresholds. A sign check
++passed — braking did open the gap, which is the "right" sign — while the
++magnitude was absurd and unbounded. A check without a band is not a check.
++
++## Step 1 — Ramp into the limit, and then bound the hold
++
++```python
++MAX_JERK = 5.0          # m/s^3, actuator rate limit
++EMERGENCY_HOLD_S = 1.0  # longest a limit may be held outside an emergency
++
++def clamp_acceleration(accel, max_accel, max_decel, prev_accel=None, dt=None):
++    accel = max(max_decel, min(accel, max_accel))
++    if prev_accel is not None and dt:
++        step = MAX_JERK * dt
++        accel = max(prev_accel - step, min(accel, prev_accel + step))
++    return accel
++
++def limit_sanctioned(accel, limits, state, hold_s):
++    """A limit command is admissible only while something justifies it."""
++    at_decel = accel <= limits['max_decel'] + 1e-9
++    at_accel = accel >= limits['max_accel'] - 1e-9
++    if not (at_decel or at_accel):
++        return True, 0.0
++    emergency = (state['distance'] < state['ref_gap']
++                 or (state['ttc'] is not None
++                     and state['ttc'] < limits['ttc_emergency']))
++    hold_s = hold_s + state['dt'] if (at_decel or at_accel) else 0.0
++    if not emergency and hold_s > EMERGENCY_HOLD_S:
++        return False, hold_s
++    return True, hold_s
++```
++
++The sanction condition is stated in terms of the quantity the command reacts
++to, not in terms of the mode that issued it. `mode == 'emergency'` is not a
++justification: the mode is an output of the same code under suspicion, whereas
++`distance` versus the reference gap, and `ttc` versus its threshold, are
++observable.
++
++## Step 2 — Branch on the sanction check
++
++```python
++ok, hold = limit_sanctioned(accel, LIMITS, state, hold)
++if not ok:
++    raise SystemExit(
++        f"HALT t={state['t']:.1f}: {accel:+.2f} m/s^2 held {hold:.1f}s while "
++        f"distance={state['distance']:.1f} vs ref_gap={state['ref_gap']:.1f} "
++        f"(ratio {state['distance']/state['ref_gap']:.2f}), ttc={state['ttc']} "
++        f"-> not a gain problem: return to the channel classification")
++```
++
++Three distinguishable readings, three different next moves:
++
++- **Ratio > 1.5 while braking at the limit, ttc `None` or large** → the outer
++  error has the wrong sign or reads the wrong channel. Return upstream; do not
++  tune, and do not add a bumpless-transfer term.
++- **Ratio near 1 and ttc small, hold long** → genuinely an emergency, but the
++  controller is not converging on it: route to the saturated-residual branch of
++  `pid-controller/references/anti-windup-scope.md`.
++- **Ratio oscillating about 1 with the limit held intermittently** → a tuning
++  or junction problem; the bounded sweep is legitimate here.
++
++## Step 3 — Print and read the read-back with thresholds
++
++After any mode transition, print the numbers for the surrounding seconds and
++compare each against its band. A printed table nobody thresholds is not a check.
++
++```python
++BANDS = {'ratio_max_emergency': 1.5, 'ttc_min': 3.0, 'hold_max_s': 1.0}
++
++def read_back(rows, bands=BANDS):
++    """Per-step table + explicit verdict; the verdict is what the run acts on."""
++    flags = []
++    for r in rows:
++        ratio = r['distance'] / r['ref_gap']
++        if (r['accel'] <= r['max_decel'] + 1e-9 or r['accel'] >= r['max_accel'] - 1e-9):
++            bad_ratio = ratio > bands['ratio_max_emergency']
++            bad_ttc = (r['ttc'] is None) or (r['ttc'] > bands['ttc_min'])
++            print(f"t={r['time']:7.1f} acc={r['accel']:+6.2f} "
++                  f"dist={r['distance']:7.2f} ratio={ratio:5.2f} ttc={r['ttc']}")
++            if bad_ratio and bad_ttc:
++                flags.append(r['time'])
++    return flags
++
++flags = read_back(rows)
++assert not flags, (
++    f"limit commanded at {flags[:3]} while the gap was >1.5x the reference and "
++    f"ttc was absent/large — outer error sign/channel is wrong, go upstream")
++```
++
++If the assertion fires, the corrective sequence is fixed: (1) re-run the channel
++classification checks in `recorded-input-vs-simulated-state.md`; (2) re-run the
++source join on the channel the outer loop reads; (3) only if both are clean does
++this become a gain question. A "bumpless" transfer term added before step (1)
++smooths a wrong sign rather than correcting it — it was added and then removed
++again in a run that had exactly this failure.
++
++## Verification
++
++```python
++ok_ramp = all(abs(rows[i]['accel'] - rows[i-1]['accel'])
++              <= MAX_JERK * DT + 1e-9 for i in range(1, len(rows)))
++assert ok_ramp, "acceleration stepped past the jerk limit — ramp, do not assign"
++
++flags = read_back(rows)
++assert not flags, "unsanctioned limit command remains; return to classification"
++print(f"ramp ok; no unsanctioned limit holds in {len(rows)} rows")
++```
++
++If the ramp assertion fires, the assignment site bypasses
++`clamp_acceleration` — route the mode's raw command through it and re-run. If
++the sanction assertion fires, do not sweep gains and do not lengthen the
++emergency hold band to silence it: an emergency threshold widened to admit the
++observed behaviour makes the check vacuous.
+--- before/vehicle-dynamics/references/recorded-input-vs-simulated-state.md
++++ after/vehicle-dynamics/references/recorded-input-vs-simulated-state.md
+@@ -1,121 +1,182 @@
+ # Recorded vs Integrated Channels
+ 
+ Trigger: the deliverable contains a channel that also appears as a column in
+-the input data, and at least one other channel must be produced by the model.
++the input data, or a coupling argument would move a column the task contract
++names as recorded.
+ 
+ ## Why the branch exists
+ 
+-Two questions get confused here, and confusing them silently inverts the whole
+-loop. The first is *provenance*: does a column with this name exist in the
++Two questions get confused here, and answering the wrong one first inverts the
++whole loop. The first is *provenance*: does a column with this name exist in the
+ input file? The second is *coupling*: can the command this deliverable issues
+-change this channel's future values? Provenance tells you where a value could
+-be read from. Coupling tells you whether you are allowed to read it.
++change this channel's future values? Neither is the deciding question. The
++deciding question is what the **task contract** says the channel is: a recorded
++measurement the model must track, or a quantity the model must generate.
+ 
+-A discrete-time update such as `gap -= relative_speed * dt` is correct for a
+-channel the model owns. Applied to a channel the input file genuinely supplies
+-for every row, it overwrites ground truth with a quantity that drifts away from
+-it. But the converse error is more damaging and less visible: reading a channel
+-the model is supposed to produce makes the loop open with respect to its own
+-output. The controller then sees a value it did not cause, its commands have no
+-causal effect on it, and every downstream metric is measured against someone
+-else's trajectory. That failure is invisible to a source join, because a copied
+-column matches its source *exactly* — by construction.
++Both inversions have been observed on the same column name across two tasks:
+ 
+-## Classification procedure — coupling decides, provenance only enables
++- **A produced channel read from the recording.** The contract says the gap is
++  produced by the loop and only the lead speed is recorded. The code copies the
++  gap column every row, so the ego's commands have no causal effect on the
++  channel and the controller is regulated against someone else's trajectory. The
++  source join passes with zero error, because a copy matches by construction.
++- **A recorded channel integrated as state.** The contract says the gap is
++  recorded and only the ego speed is integrated. The code seeds the gap once and
++  then advances it by `(lead_speed − ego_speed)·dt`. Because the recorded lead
++  series came from a different drive, the integration diverges within seconds
++  and every downstream error becomes fictional. The loop looks correct in
++  miniature and is unphysical in the large.
++
++The coupling heuristic fires in both directions, and in the second case it
++argues on the wrong side: "the gap update contains the control signal, so the
++gap is state." That argument is valid only when the input column is a
++control-independent trajectory. A recorded channel that the controller is
++judged against — a sensor measurement the ego's own command is supposed to
++track — is not that.
++
++## Decision order — contract first, coupling second, log the disagreement
+ 
+ ```python
+-def classify_channels(output_columns, input_columns, contract, actuator_path):
+-    """Split output columns into MEASURED / INTEGRATED / DERIVED.
++def classify_channels(output_columns, input_columns, contract, actuator_path,
++                      derived_names=()):
++    """MEASURED / INTEGRATED / DERIVED, decided in this order.
+ 
+-    Deciding test: can the command change this channel's future values?
+-    Only if it cannot is the input column the authoritative source.
++    (1) the contract sentence naming recorded inputs settles the class;
++    (2) the coupling test applies only where the contract is silent;
++    (3) a disagreement is logged; it never flips a contract-named class.
+     """
+-    classes = {}
++    classes, conflicts = {}, []
+     for col in output_columns:
+-        if col in DERIVED_NAMES:
+-            classes[col] = 'DERIVED'
++        if col in derived_names:
++            classes[col] = 'DERIVED'                       # step 0: pure function
++            continue
++        named = contract.class_of(col)                     # 'recorded' | 'produced' | None
++        if named == 'recorded':
++            classes[col] = 'MEASURED'
++            if actuator_path(col):
++                conflicts.append((col, 'contract=recorded, coupling=state'))
++        elif named == 'produced':
++            classes[col] = 'INTEGRATED'
++            if not actuator_path(col):
++                conflicts.append((col, 'contract=produced, coupling=input'))
+         elif col not in input_columns:
+-            classes[col] = 'INTEGRATED'          # no source: model must produce it
++            classes[col] = 'INTEGRATED'                    # nothing to read
+         elif actuator_path(col):
+-            classes[col] = 'INTEGRATED'          # has a source, but command-driven
++            classes[col] = 'INTEGRATED'                    # silent + coupled
+         else:
+-            classes[col] = 'MEASURED'
++            classes[col] = 'MEASURED'                      # silent + uncoupled
++    for col, why in conflicts:
++        print(f"CLASS-CONFLICT {col}: {why} — contract governs")
+     return classes
+ ```
+ 
+-`actuator_path(col)` asks whether the state update for `col` contains the
+-control signal anywhere in its chain. For a following gap the chain is
+-`gap ← (lead_speed − ego_speed)·dt` and `ego_speed ← accel·dt`, so the gap is
+-actuator-dependent even though a `distance` column exists in the input. The
+-lead's own speed history has no such chain: no command the deliverable issues
+-changes what the lead did. That asymmetry — not the presence of a column — is
+-the deciding evidence.
++Two rules this encodes, both of which have been violated in practice:
+ 
+-Record the classification plus the one-line reason into the source file as a
+-comment ("gap: INTEGRATED — depends on ego_speed, which the command drives").
+-The reason is what the next edit needs; the label alone does not survive.
++1. **A contract-named class is not up for review by a heuristic.** If the
++   contract says `distance` is a measured input, a chain through
++   `ego_speed ← accel·dt` is not evidence that it is state. Same column name,
++   opposite class, across two tasks — the contract, not the physics, decides.
++2. **A disagreement is a log line, not a licence.** Print it. If the contract is
++   genuinely ambiguous, the ambiguity is what to resolve, not the class to
++   silently flip.
++
++Record the class plus the one-line reason into the source file as a comment
++("`distance`: MEASURED — contract names it as a recorded input; the loop tracks
++it"). The reason is what the next edit needs; the label alone does not survive.
+ 
+ ## Wiring the loop
+ 
+ ```python
+ for row in sensor_rows:
+-    lead_speed = row['lead_speed']          # MEASURED: nothing we do changes it
+-    if gap is None:
+-        gap = row['distance']               # seed once from the first observation
++    if classes['distance'] == 'MEASURED':
++        gap = row['distance']                    # tracked, never advanced
+     else:
+-        gap += (lead_speed - ego_speed) * dt  # INTEGRATED: advanced by the loop
++        if gap is None:
++            gap = row['distance']                # seed once from first observation
++        else:
++            gap += (row['lead_speed'] - ego_speed) * dt
+ 
+     accel = controller.compute(gap, ego_speed, dt)
+     accel = clamp_acceleration(accel, max_accel, max_decel, prev_accel, dt)
+     prev_accel = accel
+-    ego_speed = max(0.0, ego_speed + accel * dt)
++    ego_speed = max(0.0, ego_speed + accel * dt)  # the one integrated state
+     results.append({..., 'distance': gap, 'speed': ego_speed})
+ ```
+ 
+-Seeding from the first observed value is not the same as reading it every row:
+-seed once so the state starts where the data starts, then own it. An update
+-line for a MEASURED channel must never appear in this loop.
++Seeding is not reading: seed once so the state starts where the data starts,
++then own it — but only for a channel the contract says you own. An update line
++for a MEASURED channel must never appear in this loop.
+ 
+-## Runtime verification — two checks, and the second is the decisive one
+-
+-The source join and the responsiveness check answer different questions. Run
+-both; a passing source join on a copied column is expected, not exculpatory.
++## Runtime verification — three checks, and the third is the one that sees the failure
+ 
+ ```python
+-# (1) Source join: fires when a MEASURED channel was integrated by mistake.
++TOL, RESP_TOL, DIVERGENCE_MAX, DIVERGENCE_WINDOW = 1e-6, 1e-3, 0.5, 5.0
++
++# (1) Source join — MEASURED channels, EVERY row the source populates.
++#     No mode guard: the rows where a measured channel was integrated by
++#     mistake are exactly the active (non-cruise) rows.
+ for r in results:
+-    if r['mode'] != 'cruise':
+-        assert abs(r['distance'] - src_at(r['time'], 'distance')) < TOL, (
+-            "measured channel drifted — it was integrated")
+-# (2) Responsiveness: fires when an INTEGRATED channel was copied by mistake.
+-REPROBE = 0.0
+-def run(accel_bias):
+-    """Re-run the loop with the command biased by accel_bias."""
+-    return [r['distance'] for r in simulate(accel_bias=accel_bias)]
++    src = src_at(r['time'], 'distance')
++    if src is None:
++        continue                             # source absent -> not this check's row
++    assert abs(r['distance'] - src) < TOL, (
++        f"MEASURED channel drifted at t={r['time']}: out={r['distance']:.3f} "
++        f"src={src:.3f} — it was integrated")
+ 
+-base, probe = run(0.0), run(REPROBE + DELTA)
++# (2) Responsiveness — INTEGRATED channels move under a command perturbation.
++base = [r['distance'] for r in simulate(accel_bias=0.0)]
++probe = [r['distance'] for r in simulate(accel_bias=DELTA)]
+ assert max(abs(b - p) for b, p in zip(base, probe)) > RESP_TOL, (
+     "state channel did not move under a command perturbation — it is a copy")
++
++# (3) Divergence rate — a STATE channel that ALSO has an input column.
++#     Responsiveness cannot distinguish a sound integration from an unphysical
++#     one; the ratio against the same-named recording can.
++first_active = next(r['time'] for r in results if src_at(r['time'], 'distance'))
++for r in results:
++    if r['time'] > first_active + DIVERGENCE_WINDOW:
++        break
++    src = src_at(r['time'], 'distance')
++    if src:
++        ratio = abs(r['distance'] - src) / abs(src)
++        assert ratio < DIVERGENCE_MAX, (
++            f"INTEGRATED channel diverged {ratio:.0%} from its recording at "
++            f"t={r['time']}: out={r['distance']:.3f} src={src:.3f} — the "
++            f"coupling assumption is refuted, reclassify")
+ ```
+ 
+-If check (1) fires, a MEASURED channel is being carried as state: find the
+-`+= rate*dt` line for it, delete it, and re-read the value from the row. If
+-check (2) fires, an INTEGRATED channel is being copied: return to the coupling
+-test above, re-derive `actuator_path(col)` for the unresponsive channel, and
+-re-run both checks before any tuning. Never tune between these checks — a gain
+-sweep on an unresponsive channel changes nothing and consumes the budget.
++Read the coverage. Check (1) answers "is a measured channel being advanced?",
++check (2) answers "is a state channel being copied?", and check (3) answers "is
++the integration physically referable to the recording it claims to explain?".
++No two of them subsume the third: an unphysical integration is fully responsive
++and passes (2), and a copy passes (1). Withdrawing (1) from the active rows
++removes the only rows where a wrong class actually shows.
++
++Corrective action on failure, in order:
++
++- (1) fires → find the `+= rate*dt` line for that channel, delete it, read the
++  row value instead, re-run all three checks before any tuning.
++- (2) fires → the channel is being copied; return to the decision order,
++  re-derive the class, re-run.
++- (3) fires → a `MEASURED`/`INTEGRATED` decision was inverted. Do not tune, do
++  not add a seeding or sign or "bumpless" term: return to the contract sentence,
++  flip the class, and re-run. Forty symptom patches inside this loop have been
++  observed and none of them moved the divergence.
+ 
+ ## Edge cases
+ 
+-- **Missing values in a MEASURED channel**: forward-fill the input, or treat
+-  the row as having no lead; never substitute an integrated estimate, because
+-  the difference between the two is exactly what the deliverable reports.
++- **A recorded channel the command attaches to physically** (a gap the ego can
++  close): still MEASURED if the contract records it. The controller's job is to
++  drive toward that measurement; the model's job is not to reproduce it.
++- **Missing values in a MEASURED channel**: forward-fill the input, or treat the
++  row as having no lead; never substitute an integrated estimate, because the
++  difference between the two is exactly what the deliverable reports.
+ - **A channel with no input column and no dependency on the command**: it is
+-  INTEGRATED but exogenous — integrate it from its own recorded rate, and say
+-  so in the classification comment, since its insensitivity is correct rather
+-  than a copy.
++  INTEGRATED but exogenous — integrate it from its own recorded rate and say so
++  in the classification comment, since its insensitivity is correct rather than
++  a copy.
+ - **Sample rows supplied as a target**: they check the wiring, they are not a
+   source of values for later rows.
+-- **Two channels that the command couples to each other**: classify both as
+-  INTEGRATED and integrate both; a MEASURED/INTEGRATED split between coupled
+-  channels makes them inconsistent at every row after the first.
++- **Two channels the command couples to each other**: both STATE if the contract
++  says so; a split between coupled channels makes them inconsistent at every row
++  after the first.

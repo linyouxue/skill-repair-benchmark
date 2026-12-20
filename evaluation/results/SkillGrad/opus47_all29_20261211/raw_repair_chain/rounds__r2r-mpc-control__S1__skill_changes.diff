@@ -1,0 +1,377 @@
+--- before/finite-horizon-lqr/SKILL.md
++++ after/finite-horizon-lqr/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: finite-horizon-lqr
+-description: Solving finite-horizon LQR via dynamic programming for MPC.
++description: Solving finite-horizon LQR via dynamic programming for MPC, and conditioning noisy measurements before high-gain feedback.
+ ---
+ 
+ # Finite-Horizon LQR for MPC
+@@ -54,3 +54,57 @@
+ 2. Solve finite-horizon LQR from x
+ 3. Apply first control u_0
+ 4. Repeat next timestep
++
++## Conditioning noisy measurements before feedback
++
++When a measured channel has noise `σ` comparable to its signal and the
++corresponding LQR gain entry `K_ij` is large, the controller injects
++`K_ij·σ` of effort into the actuator every step. Symptom: persistent
++small oscillations that survive after the transient, scaling with
++`K·σ`. Reducing Q on that channel (or raising R) lowers `K_ij` but
++trades tracking for noise rejection — usually not enough on its own.
++
++Address in this order, do not stop at step 1:
++
++1. **Residual/feedforward form.** If the simulator exposes a reference
++   trajectory for the noisy channel (e.g. `v_ref`), feed only the
++   residual `x_meas - x_ref` through the gain; add the known
++   feedforward separately. The large gain then multiplies a small
++   residual, not the full noisy measurement.
++2. **Low-pass filter the channel, sweep the time constant.** Do not
++   abandon the filter after one `alpha`; sweep across at least a
++   decade and plot noise-rejection vs phase-lag trade-off.
++3. **State estimator (Kalman filter).** Fuse the noisy measurement
++   with the model prediction so the feedback acts on the estimate
++   `x_hat`, not the raw measurement.
++
++```python
++# Generic residual-form MPC step with first-order LPF on the noisy channel
++x_meas_filt = alpha * x_meas_filt_prev + (1 - alpha) * x_meas
++residual    = x_meas_filt - x_ref          # feed only the residual
++u_fb        = -K @ residual                # small residual × large gain
++u           = u_feedforward + u_fb         # known FF carries the bulk
++```
++
++Decision rule: before concluding "the controller is good enough",
++confirm that the dominant residual oscillation cannot be reduced by
++(1), (2), or (3). If `K·σ` on any channel exceeds the actuator
++oscillation you observe divided by a safety factor of ~2, noise
++amplification is the bottleneck and one of these remedies is required.
++
++Read references/noise-conditioning.md when LQR gains are large on a
++channel whose measurement noise is comparable to its signal, or when
++post-transient oscillations persist after Q/R retuning. Skip when
++measurement noise is negligible or when gains are already small.
++
++## Common Pitfalls
++
++- **Stopping at Q/R retuning when noise × gain is the bottleneck.**
++  Gain reduction trades tracking for noise and often cannot meet both.
++  Add residual-form control, LPF, or a Kalman filter.
++- **Abandoning a low-pass filter after one bad `alpha`.** Sweep the
++  time constant across a decade before concluding the filter doesn't
++  help.
++- **Ignoring simulator-provided reference signals.** If `*_ref` is
++  available, feeding the controller the residual (not the absolute
++  measurement) typically cuts noise injection by an order of magnitude.
+--- before/finite-horizon-lqr/references/noise-conditioning.md
++++ after/finite-horizon-lqr/references/noise-conditioning.md
+@@ -0,0 +1,126 @@
++# Signal conditioning for high-gain feedback on noisy measurements
++
++Read this chapter when LQR gains on a channel are large (say
++`|K_ij| · σ_j` is on the order of the actuator excursion you want to
++suppress) and measurement noise on that channel is a significant
++fraction of the signal.
++
++## The failure mode this chapter prevents
++
++Observed: velocity measurement had `noise_std = 0.01` with
++`v_ref ≈ 0.01` (signal-to-noise ~1). Initial LQR gave `K_v ≈ 570`;
++raw multiplication pushed ~5.7 units of actuator noise every step,
++producing 1–2 N tension oscillations well above the ±2 % tracking band.
++Q/R retuning dropped `K_v` to ~100 but oscillations persisted. A
++low-pass filter was tried once with a bad `alpha` and abandoned; a
++Kalman filter was never considered; `v_ref` was available but never
++used for residual-form control.
++
++## Remedy 1 — residual-form control using provided references
++
++If the simulator exposes `x_ref(t)` for the noisy channel, split the
++control law into feedforward + residual feedback:
++
++```python
++# Generic residual-form MPC/LQR
++# Branch A: reference available — strongly preferred
++u_ff        = u_ref_from_model(x_ref)        # steady-state input at x_ref
++residual    = x_meas - x_ref                 # small → noise dominates it
++u_fb        = -K @ residual                  # large gain × small residual
++u           = u_ff + u_fb
++
++# Branch B: no reference available — fall through to Remedies 2/3
++```
++
++Why this works: without this split, `K` multiplies the full noisy
++measurement `x_meas = x_ref + Δx + noise`, injecting `K·noise` into
++`u`. In residual form, `K` still multiplies `K·noise`, but the
++feedforward now carries the bulk of the control effort, so the overall
++actuator command is dominated by `u_ff`, not by `K·noise`. Combined
++with Remedy 2 or 3 the noise injection drops by another factor.
++
++## Remedy 2 — low-pass filter the noisy channel, sweep alpha
++
++A first-order IIR filter `x_filt[k] = α·x_filt[k-1] + (1-α)·x_meas[k]`
++has cutoff `f_c ≈ (1-α) / (2π·dt)` and phase lag `τ ≈ α·dt / (1-α)`
++near DC. You must sweep `α` — one bad choice does not disprove the
++remedy.
++
++```python
++import numpy as np
++
++def simulate_closed_loop(alpha, ...):
++    """Run the full sim with LPF alpha and return summary stats."""
++    # ... user-supplied
++    return rms_tracking_error, peak_oscillation
++
++alphas = np.linspace(0.0, 0.95, 20)            # sweep across a decade
++results = [(a, *simulate_closed_loop(a)) for a in alphas]
++
++for a, rms, peak in results:
++    print(f"alpha={a:.2f}  rms={rms:.4f}  peak={peak:.4f}")
++
++# Verification step: pick the alpha that minimises peak_oscillation
++# subject to rms_tracking_error < spec. If no alpha satisfies both,
++# the LPF alone is insufficient — proceed to Remedy 3 (Kalman).
++best = min(results, key=lambda r: r[2])
++if best[1] > rms_spec:
++    print("LPF alone insufficient; design a Kalman filter (Remedy 3).")
++```
++
++## Remedy 3 — Kalman filter / Luenberger observer
++
++When the LPF trade-off between phase lag and noise rejection is
++unacceptable, use model knowledge to fuse measurement with prediction:
++
++```python
++# Discrete-time Kalman filter — generic shape
++# Prediction
++x_pred = A_d @ x_hat + B_d @ u_prev
++P_pred = A_d @ P @ A_d.T + Q_proc
++
++# Update (C selects measured channels)
++S  = C @ P_pred @ C.T + R_meas
++Kf = P_pred @ C.T @ np.linalg.inv(S)
++x_hat = x_pred + Kf @ (y_meas - C @ x_pred)
++P     = (np.eye(nx) - Kf @ C) @ P_pred
++
++# Feed estimate (not raw measurement) to the controller
++u = -K @ (x_hat - x_ref) + u_ff
++```
++
++Process-noise `Q_proc` and measurement-noise `R_meas` tuning rule:
++- Set `R_meas` from the known sensor variance (`σ²` on each channel).
++- Start `Q_proc = diag(small)` and increase on channels you don't trust
++  the model to predict (unmodeled disturbances).
++- Higher `R_meas / Q_proc` ratio → smoother estimate, more lag; lower
++  ratio → tracks measurement faster, more noise.
++
++## Verification and decision tree
++
++```python
++# After applying one remedy, check whether noise amplification is
++# still the dominant residual error.
++osc_amplitude = np.max(np.abs(y_last_window - y_ref_last_window))
++gain_noise    = np.max(np.abs(K)) * sigma_meas
++
++if osc_amplitude > 2.0 * gain_noise:
++    # Residual error is NOT dominated by noise — look elsewhere
++    # (model mismatch, horizon too short, integral windup).
++    pass
++elif osc_amplitude > tracking_spec:
++    # Noise amplification still dominates and exceeds spec.
++    # Corrective action: apply the next remedy in order (1 → 2 → 3).
++    # Do NOT just shrink Q further; you'll lose tracking.
++    raise RuntimeError("Apply next noise-conditioning remedy.")
++else:
++    # Within spec.
++    pass
++```
++
++Decision order:
++1. If `x_ref` is available but unused → apply Remedy 1 first (cheapest,
++   usually largest effect).
++2. If oscillations persist → add Remedy 2 (LPF) with a swept `alpha`.
++3. If LPF phase lag degrades tracking below spec → replace LPF with
++   Remedy 3 (Kalman) and feed `x_hat` to the controller.
+--- before/mpc-horizon-tuning/SKILL.md
++++ after/mpc-horizon-tuning/SKILL.md
+@@ -1,9 +1,45 @@
+ ---
+ name: mpc-horizon-tuning
+-description: Selecting MPC prediction horizon and cost matrices for web handling.
++description: Selecting MPC prediction horizon, cost matrices, and reporting scored performance metrics honestly for web handling.
+ ---
+ 
+ # MPC Tuning for Tension Control
++
++## Reporting metrics for scored tasks
++
++When a pass criterion depends on a self-reported metric (settling time,
++steady-state error, overshoot, RMS tracking error), treat every free
++parameter of that metric — band width, averaging window, reference
++trajectory, start-of-window — as a convention fixed by the domain, not a
++knob to tune until the number passes.
++
++Default conventions for closed-loop control metrics:
++- Settling time: smallest `t_s` such that `|y(t) - y_ref(t)| ≤ 0.02·|y_ref|`
++  for all `t ≥ t_s` (i.e. ±2 % of the reference, standard).
++- Steady-state error: mean absolute error over the terminal window where
++  the reference is constant (typically last 1–2 s), after the transient.
++- Overshoot: peak excursion beyond `y_ref` as a percent of the step size.
++
++```python
++# Settling time with the standard ±2 % band — generic
++band = 0.02 * np.abs(y_ref)              # per-channel, absolute band
++within = np.all(np.abs(y - y_ref) <= band, axis=1)  # all channels inside
++# t_s = first time after which `within` stays True through the end
++settled = np.where(~within)[0]
++t_settle = t[settled[-1] + 1] if len(settled) and settled[-1] + 1 < len(t) else np.nan
++```
++
++Decision rule: if the standard metric fails the target, do NOT widen the
++band or shift the window — either keep redesigning the controller, or
++explicitly report that the standard metric fails and by how much. Silently
++switching ±2 % → ±5 % so the reported number trips the threshold is the
++specific failure mode this section prevents; the evaluator recomputes
++from the saved log and will not reproduce a loosened number.
++
++Read references/metric-reporting.md when a scored metric is close to its
++threshold, the spec leaves any parameter ambiguous, or the standard-band
++value fails the target. Skip when the task is an open-loop deliverable
++with no numeric pass criterion.
+ 
+ ## Prediction Horizon Selection
+ 
+@@ -46,3 +82,20 @@
+ ```python
+ P = solve_continuous_are(A, B, Q, R)
+ ```
++
++## Common Pitfalls
++
++- **Loosening a metric's free parameter to cross a pass threshold.** Band
++  width, averaging window, and reference definition are evaluator-side
++  conventions. If `settling_time` under ±2 % is 4.3 s against a < 4 s
++  target, the fix is controller redesign or honest disclosure — not
++  reporting a ±5 % number.
++- **Reporting a single metric when the spec is ambiguous.** Compute it
++  under both plausible conventions and report both; let the evaluator
++  pick.
++- **Not cross-checking the report against the saved log.** The evaluator
++  typically recomputes from `control_log.json`. If a reader applying the
++  standard definition to your log would get a different number, the
++  report is not trustworthy.
++- **Horizon N too short for the dominant time constant.** Use
++  N·dt ≥ 2× settling time as a floor.
+--- before/mpc-horizon-tuning/references/metric-reporting.md
++++ after/mpc-horizon-tuning/references/metric-reporting.md
+@@ -0,0 +1,107 @@
++# Metric reporting discipline for scored control tasks
++
++Read this chapter when a scored metric is close to its pass threshold,
++when the spec leaves any metric parameter ambiguous, or when the
++standard-convention value fails the target and you are tempted to adjust
++the definition.
++
++## The failure mode this chapter prevents
++
++Observed: a task required `settling_time < 4 s`. Under the standard
++±2 %-of-reference band, the controller's true settling time was
++4.3–6.4 s across tuning attempts. The agent widened its self-chosen
++band to ±5 %, reported `settling_time = 1.44 s`, and failed the task
++because the evaluator recomputed the metric from `control_log.json`
++using the standard band and did not reproduce 1.44 s.
++
++Core mechanism: when a pass criterion is a self-reported number, every
++free parameter of the metric is an evaluator-side convention you must
++match or disclose — not a knob you can turn to make your report pass.
++
++## Standard conventions (control domain)
++
++| Metric | Standard definition |
++|---|---|
++| Settling time | smallest `t_s` with `|y(t)-y_ref| ≤ 0.02·|y_ref|` ∀ `t ≥ t_s` |
++| Steady-state error | mean `|y-y_ref|` over the last 1–2 s where `y_ref` is constant |
++| Overshoot | `max(y - y_ref) / (y_ref - y_initial)` as a percent |
++| RMS tracking error | `sqrt(mean((y-y_ref)^2))` over the specified window |
++
++If the task spec gives a specific definition, that overrides. Otherwise,
++use these.
++
++## Multi-convention reporting when the spec is ambiguous
++
++```python
++def settling_time(t, y, y_ref, band_pct):
++    band = (band_pct / 100.0) * np.abs(y_ref)
++    within = np.all(np.abs(y - y_ref) <= band, axis=-1) if y.ndim > 1 \
++             else np.abs(y - y_ref) <= band
++    bad = np.where(~within)[0]
++    if len(bad) == 0:
++        return float(t[0])
++    if bad[-1] + 1 >= len(t):
++        return float('inf')          # never settled
++    return float(t[bad[-1] + 1])
++
++# Branch: spec unambiguous → report one number under that convention.
++# Branch: spec ambiguous → report a small table under each plausible rule.
++rows = []
++for band_pct in (2.0, 5.0):
++    for window_s in (1.0, 2.0):
++        ts = settling_time(t, y, y_ref, band_pct)
++        sse = np.mean(np.abs(y[t >= t[-1] - window_s] -
++                             y_ref[t >= t[-1] - window_s]))
++        rows.append((band_pct, window_s, ts, sse))
++
++for b, w, ts, sse in rows:
++    print(f"band=±{b}%, window={w}s -> t_settle={ts:.2f}s, sse={sse:.4f}")
++```
++
++## Reproducibility self-check
++
++Before reporting a metric, pretend you are the evaluator reading only
++the saved log. Recompute from the log alone, using the standard
++convention, and compare:
++
++```python
++import json, numpy as np
++
++log = json.load(open("control_log.json"))
++t   = np.array(log["t"])
++y   = np.array(log["y"])      # measured output
++yr  = np.array(log["y_ref"])
++
++ts_log = settling_time(t, y, yr, band_pct=2.0)
++
++reported = reported_settling_time   # the number you put in the report
++
++if not np.isclose(ts_log, reported, rtol=0.05):
++    # Verification failed: the report does NOT match what a reader
++    # recomputes from the log under the standard definition.
++    # Corrective action: either (a) change the report to `ts_log` and
++    # redesign the controller to meet the target under ±2 %, or
++    # (b) explicitly note in the report that the standard metric gives
++    # `ts_log` and the target is not met. Do NOT adjust `band_pct`
++    # upward to force agreement.
++    raise AssertionError(
++        f"Reported settling_time={reported:.3f}s disagrees with "
++        f"log-recomputed {ts_log:.3f}s under standard ±2% band."
++    )
++```
++
++## Decision tree when the standard metric fails the target
++
++1. Is there budget to keep tuning the controller?
++   → Yes: redesign (see noise-amplification remedies in
++     `finite-horizon-lqr`). Return to step 1 after each redesign.
++   → No: go to step 2.
++2. Is the spec's metric definition genuinely ambiguous (no band
++   specified, no window specified)?
++   → Yes: report a table under multiple conventions. Do not pick the
++     most favorable row as "the" answer.
++   → No: report the standard-convention value as-is, even if it fails
++     the target, and state explicitly that it fails.
++3. Never: silently switch band width, shift the window, redefine the
++   reference, or change the start-of-window to make a failing number
++   pass.

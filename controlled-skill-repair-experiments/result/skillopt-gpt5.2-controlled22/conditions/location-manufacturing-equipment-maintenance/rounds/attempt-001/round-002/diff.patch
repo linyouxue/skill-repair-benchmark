@@ -1,0 +1,74 @@
+--- a/reflow-profile-compliance-toolkit/SKILL.md
++++ b/reflow-profile-compliance-toolkit/SKILL.md
+@@ -24,13 +24,21 @@
+ - `/app/output/q04.json`
+ - `/app/output/q05.json`
+ 
++
++**No extra outputs**: Do NOT write any other files and do NOT print substitute JSON blocks as a replacement for these files. Only these five paths count as task completion.
++
+ General JSON rules (apply to ALL questions):
+-1) **No hallucination**: any limit/region/window/definition MUST be supported by `handbook.pdf` (cite internally in notes if needed, but do not invent). If a required handbook value cannot be found, emit `null` for the dependent numeric fields and mark compliance booleans/status accordingly.
+-2) **Deterministic ordering**:
+-   - Arrays MUST be sorted ascending by `run_id` (or `board_family` where applicable).
+-   - Objects keyed by run_id (e.g., `max_ramp_by_run`, `min_peak_by_run`) MUST be emitted in ascending key order.
+-3) **Rounding**: all float outputs MUST be rounded to 2 decimals at final emission.
+-4) **Nulls**: never emit NaN/Inf; use `null`. If a metric cannot be computed (missing TC samples, missing threshold, missing geometry), output `null` for that field.
++1) **No hallucination**: any limit/region/window/definition MUST be supported by `handbook.pdf`. If a required handbook value cannot be found, emit `null` for all dependent numeric fields and do NOT invent fallback constants.
++2) **Deterministic ordering** (mandatory):
++   - Arrays MUST be sorted lexicographically ascending by the primary key: `run_id` for Q01–Q04, `board_family` for Q05.
++   - Objects keyed by run_id (e.g., `max_ramp_by_run`, `min_peak_by_run`) MUST be emitted with keys in lexicographically ascending order.
++   - Any per-run tie must be broken deterministically using the rules in the relevant section (otherwise fall back to lexicographically smallest `tc_id`).
++3) **Rounding (final emission only)**: all floating-point outputs in JSON MUST be rounded to **2 decimals** at the moment of writing JSON. Do not round intermediate computations except where explicitly required for tie-breaking.
++4) **Nulls / invalid numerics**: never emit NaN/Inf; use `null`.
++5) **Missing-data behavior (explicit)**:
++   - Missing thermocouple samples for a run/TC/region => the dependent metric is `null`.
++   - Missing handbook thresholds/windows/margins needed for a metric => the dependent metric is `null`.
++   - When a boolean/status depends on a `null` requirement or a `null` measured value, set the boolean/status to the task-defined failing value (e.g., `meets=false`, `status="non-compliant"`) WITHOUT fabricating numbers.
+ 
+ Question-specific completion checks:
+ - **Q01** (`q01.json`) must match schema exactly:
+@@ -43,7 +51,8 @@
+   ```
+   `violating_runs` contains run_ids whose selected representative ramp exceeds the handbook limit; if limit is `null`, `violating_runs` MUST be `[]`.
+ - **Q02** (`q02.json`) must be an array of objects with fields exactly:
+-  `run_id`, `tc_id`, `tal_s`, `required_min_tal_s`, `required_max_tal_s`, `status` where status is exactly `"compliant"` or `"non-compliant"`. If any required threshold/window is `null`, set `status` to `"non-compliant"`.
++  `run_id`, `tc_id`, `tal_s`, `required_min_tal_s`, `required_max_tal_s`, `status` where status is exactly `"compliant"` or `"non-compliant"`.
++  Missing-data rule (benchmark-strict): if `tal_s` is `null` OR either required window endpoint is `null`, then set `status` to `"non-compliant"` and keep the unavailable numeric fields as `null` (do not invent defaults).
+ - **Q03** (`q03.json`) must match schema exactly and treat missing TC data as failing:
+   if a run has **no thermocouple data**, it MUST appear in `failing_runs`, and its `min_peak_by_run[run_id]` values should be `null` (including `tc_id` as `null` if no TC exists).
+ - **Q04** (`q04.json`) must be an array sorted by run_id with fields exactly:
+@@ -104,6 +113,9 @@
+ Finite-difference slope on consecutive samples:
+ - `s_i = (T_i - T_{i-1}) / (t_i - t_{i-1})` for `dt > 0`
+ - the “max ramp” is `max(s_i)` over the region.
++
++
++**Missing/empty region rule (Q01/Q02/Q03 shared)**: if region filtering yields zero valid segments/samples for a TC, that TC’s metric is `null` (not 0). Run-level selection must ignore null-valued TCs unless all TCs are null, in which case the run-level metric and `tc_id` are `null`.
+ 
+ Region filtering patterns:
+ - Temperature band region: only include segments where **both endpoints** satisfy `tmin <= T <= tmax`.
+@@ -173,10 +185,19 @@
+ - If selecting a **maximum** metric (e.g., max ramp rate in preheat): choose the TC with the largest value; tie-break by **lexicographically smallest** `tc_id`.
+ - If selecting a **minimum** metric (e.g., coldest peak, worst-case TAL if the handbook treats insufficient TAL as risk): choose the TC with the smallest value; tie-break by **lexicographically smallest** `tc_id`.
+ 
+-**Q02 TAL representative TC rule (default unless handbook specifies otherwise):**
+-- Compute TAL **per TC** using the interpolation method in section (3) across the liquidus threshold.
+-- Treat the run’s representative (worst-case/cold-spot) TAL as the **minimum** `tal_s` across TCs (because too-low TAL is typically the failure mode); tie-break with the **lexicographically smallest** `tc_id` among TCs whose TAL ties **within 0.01 s after rounding to 2 decimals**.
+-- Output `tc_id` as the selected representative TC for that run in Q02.
++**Q02 TAL representative TC rule (handbook-grounded, deterministic):**
++1) **Prefer explicit handbook sensor guidance**: if the handbook defines a specific placement/sensor to evaluate compliance (e.g., “cold spot”, “worst-case”, “densest area”, a named location), select that thermocouple deterministically:
++   - If the mapping from placement name/location to `tc_id` exists in the provided data, use it.
++   - If the handbook-required sensor cannot be identified from the data, then `tc_id=null`, `tal_s=null`, `status="non-compliant"` (do not guess a mapping).
++2) **Otherwise (no explicit handbook mapping), select the conservative TC for the compliance outcome**:
++   - Compute TAL per TC via interpolation (section 3).
++   - If both `required_min_tal_s` and `required_max_tal_s` are available: for each TC compute `distance_outside = max(0, required_min_tal_s - tal_s) + max(0, tal_s - required_max_tal_s)`. Choose the TC with the **largest** `distance_outside` (most non-compliant). If all distances are 0, choose the TC with the **smallest** `tal_s` (most margin against falling below the minimum).
++   - If only `required_min_tal_s` is available: choose the TC with the **smallest** `tal_s`.
++   - If only `required_max_tal_s` is available: choose the TC with the **largest** `tal_s`.
++3) **Tie-breaks (mandatory)**:
++   - Compare using unrounded values; if equal within 1e-9, tie-break by lexicographically smallest `tc_id`.
++   - If a TC’s TAL cannot be computed (missing samples or missing liquidus threshold), that TC is ineligible unless **all** TCs are ineligible; if all are ineligible, output `tc_id=null`, `tal_s=null`, `status="non-compliant"`.
++4) Emit the selected `tc_id` for the run in Q02.
+ 
+ Examples (deterministic):
+ ```python

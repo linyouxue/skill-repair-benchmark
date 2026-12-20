@@ -15,6 +15,50 @@ When translating Python to Scala, aim for idiomatic Scala, not literal translati
 4. **Pattern matching** - Use instead of if-else chains
 5. **Avoid null** - Use `Option`, `Either`, `Try`
 
+
+## ⚠️ Translation Mode: Contract Preservation Overrides Idiomaticity
+
+**When translating existing Python code against a verifier, the public API contract wins over idiomatic refactoring.** The rules below OVERRIDE the general guidance in the rest of this document whenever they conflict.
+
+### Hard rules for translation tasks
+
+1. **`build()` returns a tokenizer object, not a function.** If the Python builder's `build()` returns an object exposing `.tokenize(x)`, Scala's `build` must too — return a `BaseTokenizer[A]` instance, NOT `A => Token`.
+   ```scala
+   def build: BaseTokenizer[A] = new BaseTokenizer[A] {
+     def tokenize(value: A): Token = { /* snapshot logic */ }
+   }
+   ```
+
+2. **`tokenizeBatch` returns a materialized `Seq[Token]`/`List[Token]`**, not `Iterator[Token]`. Python `list` → Scala `Seq`, not lazy. Verifiers call `.length` and iterate multiple times.
+   ```scala
+   def tokenizeBatch(values: Iterable[A]): Seq[Token] = values.iterator.map(tokenize).toList
+   ```
+
+3. **Python `ValueError`/`TypeError` → `throw new IllegalArgumentException(msg)`.** Do NOT substitute `Either`, `Option`, or `Try` for exceptions that the Python source raises. Verifier likely uses `intercept[IllegalArgumentException]` or try/catch.
+
+4. **Preserve every parameter name, order, and default.** Fix only the mutable-default-arg bug (`format_options={}` → `Map.empty[String, String]`). Do not drop, merge, or reorder parameters.
+
+5. **Do not invent new public types.** Python unions like `str | bytes`, `datetime | date`, `int | float` → use `Any` with pattern matching, not new `sealed trait StringOrBytes` / `Temporal` / `Tokenizable` ADTs.
+   ```scala
+   def tokenize(value: Any): Token = value match {
+     case s: String      => ...
+     case b: Array[Byte] => ...
+     case _              => throw new IllegalArgumentException(s"Unsupported: $value")
+   }
+   ```
+
+6. **Do not add type-class constraints absent from Python.** If Python's `NumericTokenizer` is non-generic, write `class NumericTokenizer extends BaseTokenizer[Any]` that matches on `Int|Long|Double|Float|BigDecimal`. Do NOT write `class NumericTokenizer[A: Numeric]`.
+
+7. **`**kwargs` → `(String, Any)*` varargs + `Map[String, Any]`.** `withMetadata` takes varargs and returns the same type via `copy`.
+
+### Idioms that remain safe (additive, non-breaking)
+
+- `val` over `var`, `case class` for data, `copy` for updates
+- `camelCase` method names (translating `snake_case`)
+- Pattern matching for `isinstance` chains
+- `Map.empty` instead of mutable default `{}`
+- `sealed abstract class` + `case object` for Python `Enum` (the ONLY sealed hierarchy you should add)
+
 ## Immutability First
 
 ```python

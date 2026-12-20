@@ -1,4 +1,37 @@
-# MMG2Skill / Claude Opus 4.7 Gold15
+# MMG2Skill / Claude Opus 4.7 · 29 题
+
+## 29 题结果
+
+原 15 题有 2 题满分，新增 14 题有 7 题满分。合计 **9/29 题满分**，官方分数总和为 10.45，平均分为 0.3603。新增题的两个部分分为 0.6 和 0.85。
+
+[29 题索引](results-29.json) · [29 题提交](submission-29.json) · [新增轨迹索引](trajectory_timelines/trajectory_timeline_index-14.json) · [分析及改写记录](generation/)
+
+新增题沿用 [Opus 4.7 原始 79 题](../Opus47-OriginalSkill-79Tasks-20260920/) 的失败轨迹和完整输入。每 15 步分块，改写阶段不附教程。每题独立评测一次，每步最多 60 次父迭代，纯文本续跑最多 1 次。14 次评测均为 0 次显式调用，正文预载证据另列。
+
+原批使用 OpenRouter，输出上限 32,768。新批使用 Tatu `claude-opus-4-7`，修复输出上限 128,000，未显式指定推理强度。评测日志未逐条记录输出上限。合计仅描述两批历史结果。
+
+### 新增 14 题执行分数
+
+| 任务 | 基线 | 最终分 | 修复轮数 |
+| --- | ---: | ---: | ---: |
+| [adaptive-cruise-control](tasks/adaptive-cruise-control/) | 0 | 1 | 1 |
+| [debug-trl-grpo](tasks/debug-trl-grpo/) | 0.6 | 0.6 | 1 |
+| [energy-ac-optimal-power-flow](tasks/energy-ac-optimal-power-flow/) | 0 | 0 | 1 |
+| [fix-visual-stability](tasks/fix-visual-stability/) | 0 | 1 | 1 |
+| [hvac-control](tasks/hvac-control/) | 0 | 1 | 1 |
+| [latex-formula-extraction](tasks/latex-formula-extraction/) | 0 | 0 | 1 |
+| [manufacturing-fjsp-optimization](tasks/manufacturing-fjsp-optimization/) | 0 | 0 | 1 |
+| [paratransit-routing](tasks/paratransit-routing/) | 0 | 0 | 1 |
+| [pptx-reference-formatting](tasks/pptx-reference-formatting/) | 0 | 1 | 1 |
+| [r2r-mpc-control](tasks/r2r-mpc-control/) | 0 | 0 | 1 |
+| [suricata-custom-exfil](tasks/suricata-custom-exfil/) | 0 | 1 | 1 |
+| [threejs-to-obj](tasks/threejs-to-obj/) | 0 | 1 | 1 |
+| [tictoc-unnecessary-abort-detection](tasks/tictoc-unnecessary-abort-detection/) | 0.85 | 0.85 | 1 |
+| [travel-planning](tasks/travel-planning/) | 0 | 1 | 1 |
+
+历史 `submission.json` 及原 15 题报告沿用原范围。公开日志省略凭据、内部推理和隐藏评分内容。新增题仅报告执行分数。
+
+## 原 15 题历史记录
 
 15题/32缺陷已完成验收及语义评测：2 PASS、13 FAIL，实际通过率13.33%。原语义与F→P全缺陷TP替代版本均保留。
 

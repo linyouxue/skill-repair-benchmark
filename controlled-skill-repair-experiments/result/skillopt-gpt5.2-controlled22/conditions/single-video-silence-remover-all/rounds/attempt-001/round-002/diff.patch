@@ -1,0 +1,365 @@
+--- a/energy-calculator/scripts/calc_energy.py
++++ b/energy-calculator/scripts/calc_energy.py
+@@ -23,23 +23,41 @@
+     window_size = int(sample_rate * window_seconds)
+     energies = []
+ 
++
++    # Total duration in seconds based on sample count (more accurate than len(energies)*window_seconds)
++    total_seconds = (len(audio_array) / sample_rate) if sample_rate else 0.0
++
++    # Guard: empty audio (or unreadable frames)
++    if len(audio_array) == 0 or window_size <= 0:
++        return {
++            "sample_rate": sample_rate,
++            "window_seconds": window_seconds,
++            "total_seconds": float(total_seconds),
++            "energies": [],
++            "stats": {"min": None, "max": None, "mean": None, "std": None},
++        }
+     for i in range(0, len(audio_array), window_size):
+         window = audio_array[i : i + window_size]
+         if len(window) > 0:
+             rms = np.sqrt(np.mean(window**2))
+             energies.append(float(rms))
+ 
+-    return {
+-        "sample_rate": sample_rate,
+-        "window_seconds": window_seconds,
+-        "total_seconds": len(energies) * window_seconds,
+-        "energies": energies,
+-        "stats": {
++    if len(energies) == 0:
++        stats = {"min": None, "max": None, "mean": None, "std": None}
++    else:
++        stats = {
+             "min": float(np.min(energies)),
+             "max": float(np.max(energies)),
+             "mean": float(np.mean(energies)),
+             "std": float(np.std(energies)),
+-        },
++        }
++
++    return {
++        "sample_rate": sample_rate,
++        "window_seconds": window_seconds,
++        "total_seconds": float(total_seconds),
++        "energies": energies,
++        "stats": stats,
+     }
+ 
+ 
+@@ -59,9 +77,12 @@
+     with open(args.output, "w") as f:
+         json.dump(result, f, indent=2)
+ 
+-    print(f"\nEnergy calculated for {result['total_seconds']}s of audio")
+-    print(f"Energy range: {result['stats']['min']:.1f} - {result['stats']['max']:.1f}")
+-    print(f"Mean energy: {result['stats']['mean']:.1f}")
++    print(f"\nEnergy calculated for {result['total_seconds']:.3f}s of audio")
++    if result.get("energies"):
++        print(f"Energy range: {result['stats']['min']:.1f} - {result['stats']['max']:.1f}")
++        print(f"Mean energy: {result['stats']['mean']:.1f}")
++    else:
++        print("No energy windows produced (empty/too-short audio).")
+     print(f"Results saved to: {args.output}")
+ 
+ 
+--- a/pause-detector/SKILL.md
++++ b/pause-detector/SKILL.md
+@@ -26,7 +26,7 @@
+ - `--energies`: Path to energy JSON file (from energy-calculator)
+ - `--output`: Path to output JSON file
+ - `--start-time`: Start analyzing from this second (default: 0)
+-- `--threshold-ratio`: Ratio of local average for low energy (default: 0.5)
++- `--threshold-ratio`: A second is marked low-energy when `energy < local_avg × threshold_ratio` (default: 0.5). Higher values (closer to 1.0) are more permissive/sensitive and flag more pauses; lower values are stricter and flag fewer pauses.
+ - `--min-duration`: Minimum pause duration in seconds (default: 2)
+ - `--window-size`: Local average window size (default: 30)
+ 
+@@ -47,13 +47,17 @@
+     "min_duration": 2
+   }
+ }
++
++
++
++Segments use half-open time ranges `[start, end)` in seconds relative to the original input timeline. For example, `{"start": 610, "end": 613}` covers seconds 610, 611, and 612 with duration 3 seconds.
+ ```
+ 
+ ## How It Works
+ 
+ 1. Load pre-computed energy data
+ 2. Calculate local average using sliding window
+-3. Mark seconds where energy < local_avg × threshold_ratio
++3. Mark seconds where `energy < local_avg × threshold_ratio`; increasing `threshold_ratio` causes more seconds to satisfy this condition
+ 4. Group consecutive low-energy seconds into segments
+ 5. Filter segments by minimum duration
+ 
+@@ -79,9 +83,17 @@
+ 
+ | Parameter | Lower Value | Higher Value |
+ |-----------|-------------|--------------|
+-| `threshold_ratio` | More aggressive | More conservative |
++| `threshold_ratio` | Stricter detection, fewer pauses flagged | More permissive/sensitive, more pauses flagged |
+ | `min_duration` | Shorter pauses | Longer pauses only |
+ | `window_size` | Local context | Broader context |
++
++
++
++Examples:
++- `threshold_ratio=0.3`: only very quiet dips relative to nearby audio are detected
++- `threshold_ratio=0.7`: moderate drops below the local average are also detected, producing more pause segments
++- Smaller `window_size` reacts quickly to short-term volume changes; larger values smooth over longer sections and reduce sensitivity to brief dips
++- `min_duration` is applied after consecutive low-energy seconds are grouped into segments, so increasing it removes short pauses even if they pass the threshold test
+ 
+ ## Notes
+ 
+--- a/report-generator/scripts/generate_report.py
++++ b/report-generator/scripts/generate_report.py
+@@ -9,13 +9,47 @@
+ 
+ 
+ def get_duration(video_path):
+-    """Get video duration using ffprobe."""
+-    result = subprocess.run(
+-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+-        capture_output=True,
+-        text=True,
+-    )
+-    return float(result.stdout.strip())
++    """Get video duration using ffprobe.
++
++    Raises:
++        RuntimeError: if ffprobe fails or returns an invalid/empty duration.
++    """
++    try:
++        result = subprocess.run(
++            [
++                "ffprobe",
++                "-v",
++                "error",
++                "-show_entries",
++                "format=duration",
++                "-of",
++                "default=noprint_wrappers=1:nokey=1",
++                video_path,
++            ],
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++    except FileNotFoundError as e:
++        raise RuntimeError("ffprobe not found. Please ensure ffmpeg/ffprobe is installed and on PATH.") from e
++
++    stdout = (result.stdout or "").strip()
++    if result.returncode != 0 or not stdout:
++        stderr = (result.stderr or "").strip()
++        raise RuntimeError(
++            f"ffprobe failed to get duration for '{video_path}'. "
++            f"returncode={result.returncode}, stdout='{stdout}', stderr='{stderr}'"
++        )
++
++    try:
++        duration = float(stdout)
++    except ValueError as e:
++        raise RuntimeError(f"Invalid duration returned by ffprobe for '{video_path}': '{stdout}'") from e
++
++    if duration <= 0:
++        raise RuntimeError(f"Non-positive duration returned by ffprobe for '{video_path}': {duration}")
++
++    return duration
+ 
+ 
+ def generate_report(original_path, compressed_path, segments_path=None):
+--- a/segment-combiner/scripts/combine_segments.py
++++ b/segment-combiner/scripts/combine_segments.py
+@@ -26,8 +26,23 @@
+             for seg in data["segments"]:
+                 try:
+                     start = float(seg["start"])
+-                    end = float(seg["end"])
+                 except (KeyError, TypeError, ValueError):
++                    continue
++
++                # Prefer explicit end; otherwise derive end from duration.
++                end = None
++                if "end" in seg and seg["end"] is not None:
++                    try:
++                        end = float(seg["end"])
++                    except (TypeError, ValueError):
++                        end = None
++                if end is None and "duration" in seg and seg["duration"] is not None:
++                    try:
++                        end = start + float(seg["duration"])
++                    except (TypeError, ValueError):
++                        end = None
++
++                if end is None:
+                     continue
+ 
+                 if media_duration is not None:
+@@ -44,9 +59,10 @@
+ 
+     merged_segments = []
+     for seg in segments:
++        # Half-open [start,end) semantics; merge adjacent segments too.
+         if not merged_segments or seg["start"] > merged_segments[-1]["end"]:
+             merged_segments.append({"start": seg["start"], "end": seg["end"]})
+-        else:
++        elif seg["start"] <= merged_segments[-1]["end"]:
+             merged_segments[-1]["end"] = max(merged_segments[-1]["end"], seg["end"])
+ 
+     normalized_segments = []
+@@ -60,11 +76,14 @@
+ 
+     total_duration = sum(s["duration"] for s in normalized_segments)
+ 
+-    return {
++    result = {
+         "segments": normalized_segments,
+         "total_segments": len(normalized_segments),
+         "total_duration_seconds": total_duration,
+     }
++    if media_duration is not None:
++        result["media_duration_seconds"] = float(media_duration)
++    return result
+ 
+ 
+ def main():
+--- a/silence-detector/scripts/detect_silence.py
++++ b/silence-detector/scripts/detect_silence.py
+@@ -10,31 +10,55 @@
+ import numpy as np
+ 
+ 
+-def detect_initial_silence(energies, threshold_multiplier=1.5, initial_window=60, smoothing_window=30):
+-    """Detect initial silence using energy threshold method."""
++def detect_initial_silence(
++    energies,
++    window_seconds,
++    threshold_multiplier=1.5,
++    initial_window=60,
++    smoothing_window=30,
++):
++    """Detect initial silence using energy threshold method.
+ 
+-    energies = np.array(energies)
++    Energy index k represents interval [k*window_seconds, (k+1)*window_seconds).
++    Window parameters are specified in seconds and converted to frame counts.
++    Uses causal smoothing to avoid look-ahead timestamp shifts.
++    """
++
++    energies = np.array(energies, dtype=float)
++
++    initial_frames = max(1, int(round(initial_window / window_seconds)))
++    smoothing_frames = max(1, int(round(smoothing_window / window_seconds)))
+ 
+     # Calculate initial average (baseline from silent period)
+-    initial_avg = np.mean(energies[: min(initial_window, len(energies))])
++    initial_avg = np.mean(energies[: min(initial_frames, len(energies))])
+ 
+     # Calculate threshold
+     threshold = initial_avg * threshold_multiplier
+ 
+-    # Apply moving average to smooth
+-    if len(energies) >= smoothing_window:
+-        smoothed = np.convolve(energies, np.ones(smoothing_window) / smoothing_window, mode="same")
++    # Apply causal moving average smoothing
++    if len(energies) >= smoothing_frames and smoothing_frames > 1:
++        kernel = np.ones(smoothing_frames, dtype=float) / smoothing_frames
++        smoothed = np.convolve(energies, kernel, mode="full")[: len(energies)]
+     else:
+         smoothed = energies
+ 
+-    # Find where smoothed energy exceeds threshold (end of silence)
+-    silence_end = 0
+-    for i in range(len(smoothed)):
+-        if smoothed[i] > threshold:
+-            silence_end = i
++    # Find first frame where energy exceeds threshold
++    silence_end_frame = len(smoothed)
++    for i, value in enumerate(smoothed):
++        if value > threshold:
++            silence_end_frame = i
+             break
+ 
+-    return silence_end, {"initial_avg": float(initial_avg), "threshold": float(threshold)}
++    silence_end_seconds = min(len(energies) * window_seconds, silence_end_frame * window_seconds)
++
++    return silence_end_seconds, {
++        "initial_avg": float(initial_avg),
++        "threshold": float(threshold),
++        "window_seconds": float(window_seconds),
++        "initial_frames": int(initial_frames),
++        "smoothing_frames": int(smoothing_frames),
++        "silence_end_frame": int(silence_end_frame),
++    }
+ 
+ 
+ def main():
+@@ -58,25 +82,36 @@
+     total_seconds = energy_data["total_seconds"]
+ 
+ 
++    window_seconds = energy_data.get("window_seconds")
++    if window_seconds is None:
++        if len(energies) == 0:
++            raise ValueError("Cannot infer window_seconds from empty energies")
++        window_seconds = total_seconds / len(energies)
++
+ 
+     if not isinstance(energies, list) or len(energies) == 0:
+         raise ValueError("Energy JSON must contain a non-empty 'energies' list")
+ 
+-    silence_end = min(total_seconds, len(energies))
+-
+     # Detect initial silence
+-    silence_end, analysis = detect_initial_silence(
++    silence_end_seconds, diagnostics = detect_initial_silence(
+         energies,
++        window_seconds,
+         args.threshold_multiplier,
+         args.initial_window,
+         args.smoothing_window,
+     )
+-    silence_end = min(int(silence_end), len(energies), int(total_seconds))
++    silence_end_seconds = max(0.0, min(float(silence_end_seconds), float(total_seconds)))
+ 
+     # Build segments list using half-open interval semantics: [start, end)
+     segments = []
+-    if silence_end > 0:
+-        segments.append({"start": 0, "end": silence_end, "duration": silence_end - 0})
++    if silence_end_seconds > 0:
++        segments.append(
++            {
++                "start": 0,
++                "end": silence_end_seconds,
++                "duration": silence_end_seconds,
++            }
++        )
+ 
+     # Save result
+     result = {
+@@ -88,14 +123,20 @@
+             "threshold_multiplier": args.threshold_multiplier,
+             "initial_window": args.initial_window,
+             "smoothing_window": args.smoothing_window,
++            "window_seconds": window_seconds,
+         },
+-        "analysis": analysis,
++        "diagnostics": {
++            **diagnostics,
++            "total_energy_frames": len(energies),
++            "all_silent": silence_end_seconds >= total_seconds,
++            "all_non_silent": silence_end_seconds == 0,
++        },
+     }
+ 
+     with open(args.output, "w") as f:
+         json.dump(result, f, indent=2)
+ 
+-    print(f"\nInitial silence detected: {silence_end}s ({silence_end/60:.2f} min)")
++    print(f"\nInitial silence detected: {silence_end_seconds:.2f}s ({silence_end_seconds/60:.2f} min)")
+     print(f"Results saved to: {args.output}")
+ 
+ 

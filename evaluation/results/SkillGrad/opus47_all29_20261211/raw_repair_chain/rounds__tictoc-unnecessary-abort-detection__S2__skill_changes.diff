@@ -1,0 +1,345 @@
+--- before/transaction-trace-analysis/SKILL.md
++++ after/transaction-trace-analysis/SKILL.md
+@@ -26,6 +26,7 @@
+ | Avoiding overclaims when the trace is incomplete | [evidence-quality-and-uncertainty.md](references/evidence-quality-and-uncertainty.md) |
+ | Emitting deduped/sorted ids and minimal justifications | [output-classification-patterns.md](references/output-classification-patterns.md) |
+ | Binding a class predicate to the columns and falsifying it before scaling | [predicate-derivation.md](references/predicate-derivation.md) |
++| Pinning "the version T read" to the field that names it | [read-version-identification.md](references/read-version-identification.md) |
+ 
+ ## Trace Ledger (what you build first)
+ 
+@@ -56,14 +57,16 @@
+ 
+ ## Workflow (operational)
+ 
+-1. **Schema normalization**: name every column; identify scope for each counter/timestamp.
+-2. **Per-txn reconstruction**: summarize each txn’s evidence and candidate serialization point fields.
+-3. **Per-key reconstruction**: build a timeline per key; validate what orders it (wts? counter?).
+-4. **Decision modeling**: re-express the protocol’s decision rule in terms of trace fields. Bind the rule to the dictionary from step 1: every field the rule reads cites the dictionary entry that licenses the comparison, and every column the rule does not read is marked *unused with a reason* or treated as an omission defect. Never let a join or per-key aggregate drop a field the rule cites.
+-5. **Classification**: prove “must abort” vs “could commit” vs “unknown from evidence.” State the entity-level fold from row evidence explicitly (causal / universal / existential) and justify it; then falsify the whole predicate against a rival before scaling it.
++1. **Schema normalization**: name every column; identify scope and, for each, whether it was sampled *before* the transaction's decision point or *at/after* it.
++2. **Pin derived quantities to the field that names them**: when a column's meaning *is* the value you need (the version read, the version written), use it directly and never reconstruct it from an event that happened later. Hand-derive one record's full timeline and check the derived value against the naming field before writing any rule.
++3. **Per-txn and per-key reconstruction**: summarize each txn's evidence; build a timeline per key and validate what orders it (version field? access counter?). Keep every field the decision cites in the aggregate.
++4. **Decision modeling**: re-express the protocol’s decision rule in terms of the dictionary. Every comparison cites the dictionary row that licenses it; every column the rule does not read is marked *unused with a reason*. State the dataset's invariants as sentences, then check each inequality against them — an inequality contradicting an invariant is a sign error, not a tolerance.
++5. **Classification**: prove “must abort” vs “could commit” vs “unknown from evidence.” State the entity-level fold explicitly (causal / universal / existential) and justify it; falsify the whole predicate against a rival before scaling it.
+ 6. **Output**: dedupe ids, sort if required, write exact format.
+ 
+ Read references/predicate-derivation.md when the label turns on an inequality over two or more columns and you are about to apply one predicate to every row. Skip when the label is a direct field lookup with no derived comparison.
++
++Read references/read-version-identification.md when the rule needs a quantity the transaction held before its decision point (the version it read, its local timestamp) and the trace also carries state sampled at or after abort. Skip when every field the rule reads is recorded by the transaction itself at its own decision point.
+ 
+ ## Common Pitfalls
+ 
+@@ -71,4 +74,5 @@
+ - **Using file row order as time order without justification.**
+ - **Calling something ‘unnecessary’ without exhibiting a safe order consistent with evidence.**
+ - **Writing the predicate from the task prose rather than the column dictionary**: the field the validator compares is often not the field the prompt names, and an unread column is an incomplete rule, not noise.
+-- **Verification that cannot fail**: auditing only items where your candidate rules agree, or reading back only format invariants and cardinality, says nothing about membership.
++- **Inverting a post-decision column to recover a pre-decision fact**: state sampled at abort or later reflects a world the conflict already changed, so it cannot witness what the transaction held; use the naming field, or label unknown.
++- **Verification that cannot fail**: auditing only items where your candidate rules agree, reading back only format invariants and cardinality, or asserting away a residual bucket of unclassified records — each says nothing about membership.
+--- before/transaction-trace-analysis/references/predicate-derivation.md
++++ after/transaction-trace-analysis/references/predicate-derivation.md
+@@ -9,10 +9,10 @@
+ For each column in each input file, record one line:
+ 
+ ```text
+-column | normalized meaning | scope | orders what | role in the predicate
++column | normalized meaning | scope | sampled_at | orders what | role in the predicate
+ ```
+ 
+-`role in the predicate` takes exactly one of three values:
++`sampled_at` is `pre-decision` when the transaction held that value at its own decision point, and `post-decision` when the value was recorded at or after the outcome was determined. `role in the predicate` takes exactly one of three values:
+ 
+ - `decision` — the predicate reads it; cite the comparison it gates
+ - `join` — used only to pair rows (txn id, key id)
+@@ -21,7 +21,7 @@
+ An `unused` entry without a reason is a defect. Default treatment of an unconsulted column is "the predicate is incomplete", not "the column is noise": the field a validator actually compares is frequently not the field the prose names.
+ 
+ ```python
+-columns = load_dictionary("dict.txt")        # column -> meaning/scope/orders
++columns = load_dictionary("dict.txt")        # column -> meaning/scope/sampled_at/orders
+ predicate_fields = {"version_ts", "reader_version", "commit_ts"}
+ audit = {c: ("decision" if c in predicate_fields else "unclassified") for c in columns}
+ unjudged = [c for c, role in audit.items() if role == "unclassified"]
+@@ -67,6 +67,8 @@
+ 
+ Rule: when the label is a claim about *real-time order* of a read against a write, the per-key access counter is the field that speaks to it; a window over version timestamps speaks about version validity. Pick the field whose scope and ordering semantics match the property being proven. See [timestamp-and-ordering-fields.md](timestamp-and-ordering-fields.md) for scope semantics and [object-version-history.md](object-version-history.md) for the version timeline.
+ 
++Counter fields sampled at abort are a trap in their own right: they carry the writer's increment, not the reader's view. See [read-version-identification.md](read-version-identification.md) before inverting any counter to recover a pre-decision value.
++
+ ## 3. Never let an aggregate drop a decision field
+ 
+ A `key -> scalar` index is only valid when the decision reads one scalar. If the decision is `key -> (version, counter_to_compare, install_order)`, the index must carry the tuple.
+@@ -88,7 +90,7 @@
+ 
+ ## 4. Falsify before you scale
+ 
+-A check is only evidence if it could have failed. Two rules:
++A check is only evidence if it could have failed. Four rules:
+ 
+ **Select separating instances, not easy ones.** Sample items where your candidate rules *disagree*, never the bulk where they agree. If the two candidates agree on the sampled id, the check proved nothing.
+ 
+@@ -107,6 +109,22 @@
+ ```
+ 
+ If `disagreement` is empty, the choice of predicate is not load-bearing on this data and either is safe to emit. Record the size of `disagreement` in the audit trail.
++
++**A self-contradicting diagnostic is a stop condition.** If a check prints any field value that disputes the rule's own premise — a named value disagreeing with a value your rule derived for the same record — that print is a verdict, not a data point. Halt and re-derive from the dictionary; do not patch the next branch condition and re-run.
++
++**An unclaimed residual bucket falsifies the predicate.** Compute the rows no branch of the predicate classifies. A non-empty bucket is not an exception to exclude, not "hard to decide", and not evidence the other rows are right: it is the cheapest available proof the rule is incomplete.
++
++```python
++residual = [r for r in rows if classify(r) == UNCLAIMED]
++if residual:
++    for r in residual[:3]:
++        print(full_field_dump(r))          # read them item by item
++    raise SystemExit(
++        f"{len(residual)} rows unclaimed by any branch — "
++        "inspect each before scaling; asserting them away carries the error to output")
++```
++
++**Iterate by diff, not by edit.** Successive variants of a predicate are a search, and a search that never compares its own steps cannot observe them. Every new variant must be diffed against its predecessor and the symmetric-difference size reported; a variant that changes thousands of rows is a new hypothesis, not a tweak. Before the first full-dataset run, hand-derive one record the rule *includes* and a different record it *excludes*, in full field values.
+ 
+ ## 5. Verification (post-write, prescriptive)
+ 
+--- before/transaction-trace-analysis/references/read-version-identification.md
++++ after/transaction-trace-analysis/references/read-version-identification.md
+@@ -0,0 +1,115 @@
++# Read Version Identification
++
++Use this chapter when a predicate needs the version a transaction *read*, and the trace
++offers both a field that names it and fields that record state at a later event. The failure
++it prevents: reconstructing "what T read" by inverting a field sampled at or after the
++conflict, then binding every branch of the predicate to that reconstruction.
++
++## 1. Classify every field by when it was sampled
++
++Before writing a branch, label each column `pre-decision` or `post-decision` relative to the
++event the label is about:
++
++```text
++column | meaning | scope | sampled_at: pre-decision | post-decision | unobserved
++```
++
++A `post-decision` column records state *at or after* the outcome was already determined. It
++answers "what was true when the record was written", not "what the transaction held". A
++`pre-decision` column records what the transaction itself knew at its decision point.
++
++```python
++PRE = {"local_wts", "ats_at_write"}      # held by the reader; names the version seen
++POST = {"current_wts", "ats_at_abort"}   # sampled when the conflict was already recorded
++# Runtime branch: no branch may invert a post-decision column into a pre-decision fact
++for branch_field in predicate_fields:
++    if branch_field in POST and PRE_WANTED_BY_BRANCH:
++        raise SystemExit(
++            f"{branch_field} was sampled at or after the decision point; "
++            "it cannot witness a pre-decision value. Use the field that names it.")
++```
++
++## 2. Prefer the field that names the value; never reconstruct it
++
++When the trace contains a column whose meaning *is* the read version, that column is the
++anchor. A reconstruction is only legitimate when no such column exists.
++
++Choose one of three branches, in this order:
++
++**Branch A — field-named (preferred).** Use the naming column directly. Validate once: the
++named version must appear in the per-key version timeline at a position consistent with the
++reader's other pre-decision fields.
++
++**Branch B — counter-reconstructed (degeneracy check mandatory).** If the read version must
++be recovered from an access counter, first verify the counter is `pre-decision`; a counter
++sampled at abort has already been ticked past the read, so "last write with
++`ats_at_write < ats_at_abort`" frequently returns the conflicting write itself. Then run the
++degeneracy check:
++
++```python
++reconstructed = reconstruct_read(row, writes_on_key)
++# Degenerate iff the "read" is almost always the very write that conflicted with it
++degenerate = reconstructed == next_write_after(row, reconstructed)
++if degenerate_share(rows) > DEGENERACY_TOLERANCE:      # small fraction, not a majority
++    raise SystemExit(
++        "reconstruction returns the conflicting write on most rows — "
++        "it is inverted, not tuned. Use the naming column or label unknown.")
++```
++
++A branch whose two sides collapse to the same record on most rows fires vacuously. That is
++not a threshold to adjust; it is proof the reconstruction is wrong.
++
++**Branch C — unobserved.** If neither a naming column nor a pre-decision counter exists, the
++read version is unobserved. Do not force `necessary`/`unnecessary`: label `unknown` and say
++which fact is missing. When the task text states that an event is *not recorded*, any branch
++that depends on it is answering a different question than the one asked — delete the branch.
++
++## 3. Reconcile the anchor against the predicate's other inequalities
++
++A correct anchor still produces a wrong rule if a gate is written in the opposite direction.
++State the dataset-wide invariants as sentences, then test every inequality against them:
++
++```python
++# Runtime branch: an inequality that contradicts a stated invariant is a sign error
++assert all(r.local_wts < r.current_wts for r in rows), "invariant does not hold — re-derive"
++# The gate below selects exactly the rows whose read was ALREADY invalidated — inverted
++suspect_gate = [r for r in rows if r.commit_ts <= r.local_wts]
++if len(suspect_gate) == len(rows):
++    raise SystemExit("gate selects every row — it inverts the invariant, fix the direction")
++```
++
++Also express the same policy two equivalent ways and require agreement on the full dataset;
++disagreement localises the misbound dictionary row faster than any single formula inspection.
++
++## 4. Hand-derive one record before any sweep
++
++Pick one record where the reconstruction and the naming column have a chance to differ.
++Write out, in full field values, the timeline: the named read version, every write installed
++on that key with its version field, and the decision point. Then check:
++
++- does the reconstructed value equal the named value?
++- is the conflicting writer's version inside the interval the rule treats as safe?
++
++If the reconstruction disagrees with the naming column even once, the reconstruction is wrong.
++The data is not "hard to decide" — the rule is. Records the rule cannot explain are a
++falsifier; size them and read them one by one before the next sweep.
++
++## Verification
++
++After the predicate runs, confirm the anchor held end to end:
++
++```python
++written = load_output(path)
++for i in sample(written, 5):
++    row = record(i)
++    if row.read_version_source != "field-named":
++        fail(f"{i} classified from a reconstructed read version — re-derive from the naming column")
++if residual_bucket:            # rows no branch claims
++    for r in residual_bucket:
++        print(full_field_dump(r))
++    raise SystemExit("unclaimed residual bucket — it falsifies the predicate, inspect before emitting")
++```
++
++On a failure here: return to step 1 for the field the failing id implicates, re-run branch
++selection (A before B before C), and regenerate the whole output. Do not widen a tolerance
++so the emitted set survives.
+--- before/transaction-trace-analysis/references/trace-schema-normalization.md
++++ after/transaction-trace-analysis/references/trace-schema-normalization.md
+@@ -10,8 +10,8 @@
+ file: writes.tsv
+   col1 txn_seq -> txn_id (scope: per-attempt) (join key)
+   col2 key_hash -> key_id (scope: object) (join key)
+-  col3 new_wts -> write_ts (scope: per-key logical time) (orders versions for key)
+-  col4 ats_at_write -> access_ctr (scope: per-key) (orders accesses for key)
++  col3 new_wts -> write_ts (scope: per-key logical time) (sampled_at: pre-decision) (orders versions for key)
++  col4 ats_at_write -> access_ctr (scope: per-key) (sampled_at: pre-decision) (orders accesses for key)
+ ```
+ 
+ Then do the same for every file. Do not start “joining” until this exists.
+@@ -31,10 +31,46 @@
+ Create a data dictionary:
+ 
+ ```text
+-source column -> normalized meaning -> scope -> ordering semantics
++source column -> normalized meaning -> scope -> sampled_at -> ordering semantics
+ ```
+ 
+ Scope matters. A counter may be per key, per thread, per partition, or global. A timestamp may be per object, per transaction, or assigned by a central clock.
++
++## Sampling time: what the value could possibly witness
++
++Scope answers "which rows may I compare". Sampling time answers "which moment does this value describe". Both are needed before a comparison is licensed.
++
++- `pre-decision` — the transaction held this value at its own decision point (the version it read, its local timestamp, the counter its own access took). It may be compared against other pre-decision values and used to anchor claims about what the transaction saw.
++- `post-decision` — the value was observed at or after the outcome was determined (state at abort, the key's current version, a counter the conflicting writer already incremented). It describes the world the conflict produced.
++- `unobserved` — the event happens but the trace does not record it.
++
++Two consequences:
++
++1. **No branch may invert a `post-decision` column to recover a `pre-decision` fact.** "The last write before the abort-time counter" is frequently the conflicting write itself, because that writer ticked the counter past the reader before the record was emitted.
++2. **If the needed `pre-decision` value is unobserved, delete the branch rather than approximate it.** When the task text says an event is not recorded, a branch depending on it is answering a different question than the one asked. Label the affected rows `unknown`.
++
++## Dataset Invariants (state them as sentences before any inequality)
++
++The cheapest defect to catch and the most expensive to miss: an inequality written in the opposite direction to an invariant that holds on every row. Extract the dataset-wide facts, write each as a sentence, then test every gate against them.
++
++```python
++# Runtime branch: state invariants, then test the gate you are about to rely on
++invariants = {
++    "reader_version_below_current": all(r.read_ver < r.current_ver for r in rows),
++    "commits_not_before_reads": all(r.commit_ts >= r.read_ts for r in rows),
++}
++for name, holds in invariants.items():
++    if not holds:
++        raise SystemExit(f"invariant {name} fails — revisit the dictionary's scopes before continuing")
++
++# A gate that selects (nearly) every row has not partitioned anything, and likely inverts one
++for gate in candidate_gates:
++    selected = sum(1 for r in rows if gate(r))
++    if selected in (0, len(rows)):
++        raise SystemExit(f"gate selects {selected}/{len(rows)} rows — check its direction against the invariants")
++```
++
++An inequality whose direction contradicts a stated invariant is a sign error, not a tuning knob.
+ 
+ ## Preserve Raw Values
+ 
+--- before/transaction-trace-analysis/references/validation-and-abort-records.md
++++ after/transaction-trace-analysis/references/validation-and-abort-records.md
+@@ -62,6 +62,15 @@
+ 
+ If trace evidence proves a valid order exists despite the failed condition, the abort is unnecessary for correctness. If evidence is incomplete, report uncertainty instead of overclaiming.
+ 
++## The two fields an abort record carries, and what each can prove
++
++An abort record typically carries a field naming *what the transaction held* (the version it read, its local timestamp) and a field naming *what the key looked like when the abort was written* (the current version, a counter sampled at abort). These are not two views of one fact:
++
++- the naming field is `pre-decision` — it is the transaction's own view, and it is the anchor for any claim about what the transaction read;
++- the "state at abort" field is `post-decision` — by the time the record exists, the conflicting writer has already moved it past the reader's view.
++
++So a comparison like "the writer's counter at abort is below the reader's counter at abort" cannot recover what the reader saw, and "the last write before the abort-time counter" is very often the conflicting write itself. Read [read-version-identification.md](read-version-identification.md) before constructing any such reconstruction; if the read version is named by a column, use that column.
++
+ ## Decision Tree: necessary vs conservative vs unknown
+ 
+ Use this quick tree for each aborted transaction:
+@@ -88,17 +97,20 @@
+ 
+ ## Worked Check (run before the full sweep)
+ 
++Anchor the read on the field that names it, then ask whether any write landed in the interval the transaction would have needed to survive:
++
+ ```python
+ def exhibit(abort_row, writes_on_key):
+     """Return a witness id or raise — never return silently for a claim you can't support."""
+-    superseding = [w for w in writes_on_key if w.version_ts > abort_row.read_version]
++    read_version = abort_row.local_wts          # the field that NAMES the read; do not reconstruct
++    superseding = [w for w in writes_on_key if w.version_ts > read_version]
+     if not superseding:
+         return "no_overwrite: read version was still current"
+     w = min(superseding, key=lambda w: w.version_ts)
+-    # Runtime branch: access order can contradict the version-window reading
+-    if w.access_ctr < abort_row.access_ctr:
+-        return "overwrite_installed_before_read: reader saw a newer version"
+-    return None   # overwrite genuinely followed the read -> abort is necessary
++    # Runtime branch: a write landed strictly inside the interval the reader needed
++    if read_version < w.version_ts < abort_row.commit_ts:
++        return None      # an intervening version exists -> abort was necessary
++    return "no_intervening_version: read version survived to the decision point"
+ 
+ witness = exhibit(abort_row, writes_on_key[key])
+ if witness is None and abort_row.optional_evidence:
+@@ -106,3 +118,17 @@
+ ```
+ 
+ Run it on the two aborts your candidate criteria disagree on. If it returns `None` for a row your rule called unnecessary (or a witness for a row your rule called necessary), the rule is wrong — return to the dictionary and re-derive before touching the full dataset.
++
++Two checks on this worked example, both mandatory:
++
++```python
++# (a) anchor check: the read version must be the named one, never recovered from an abort-time field
++assert abort_row.local_wts is not None, "read version unobserved — label unknown, do not reconstruct"
++
++# (b) sign check: state the dataset invariant, then test the gate you intend to write
++assert all(r.local_wts < r.current_wts for r in rows)   # if this holds on every row...
++# ...then a gate like `commit_ts <= local_wts => unnecessary` selects the ALREADY-invalidated rows,
++# i.e. it is inverted. Add the invariant as a sentence before writing any inequality.
++```
++
++If (b) fails to hold, re-read the dictionary: the fields' scopes are not what you assumed.

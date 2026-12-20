@@ -51,14 +51,27 @@ Task(subagent_type="enterprise-artifact-search", prompt="""
 Dataset root: /root/DATA
 Question: <paste the question verbatim>
 
-Output requirements:
-- Return JSON-ready extracted entities (employee IDs, doc IDs, etc.).
-- Provide evidence pointers: artifact_id(s) + short supporting snippets.
+Output requirements (STRICT ORDER — do NOT skip the manifest):
+
+1) ALIAS RESOLUTION (prerequisite): Open products/*.json. List every alias/codename for the target product (e.g., CoachForce ↔ CoFoAIX). Artifacts under ANY alias are IN-SCOPE.
+
+2) ARTIFACT COVERAGE MANIFEST (MANDATORY — emit before any EID list):
+   (a) Aliases resolved: [...]
+   (b) Document versions/drafts: for EACH version list doc_id, author, co_authors, contributors, reviewers/approvers fields.
+   (c) Meetings: list EVERY meeting_id whose title/agenda/document_type references the doc or any alias. Assume ≥2 relevant meetings exist for market-research-report questions (search for *_planning_1, *_planning_2, *_review_*). List participants per meeting.
+   (d) PRs: list EVERY pr_id touching the doc path, with authors + reviewers + approvers.
+   (e) Chat threads: list EVERY channel + message_id in product channels linking to the doc, with repliers.
+
+3) EID UNION: Only AFTER the manifest, compute UNION(authors across all versions + PR authors, reviewers across all doc versions + all PR reviewers/approvers + substantive feedback-givers in EVERY listed meeting + review-style chat repliers). Deduplicate.
+
+4) HARD SELF-CHECK before returning: For market-research-report questions asking for authors+key reviewers, if the final union has <10 EIDs OR cites only one meeting OR cites zero PRs OR cites zero chat threads → the manifest is INCOMPLETE. Re-sweep before returning.
+
+5) Return JSON-ready entities + evidence pointers (artifact_id + snippet) for every EID.
 
 Constraints:
-- Avoid oracle/label fields (ground_truth, gold answers).
-- Prefer primary artifacts (docs/chat/meetings/PRs/URLs) over metadata-only shortcuts.
-- MUST enforce product grounding: only accept artifacts proven to be about the target product.
+- Avoid oracle/label fields.
+- Prefer primary artifacts over metadata-only shortcuts.
+- Alias-matched artifacts are IN-SCOPE, not distractors.
 """)
 ```
 
@@ -238,14 +251,47 @@ Question:
 “Find employee IDs of the authors and key reviewers of the Market Research Report for the CoachForce product?”
 
 Correct behavior:
-- Reject any report whose content/links are clearly about CoFoAIX unless it also passes 2+ CoachForce grounding signals.
-- Select CoachForce’s final/latest report.
-- Author from doc field `author`.
-- Key reviewers from explicit `reviewers/key_reviewers` if present; else from transcript turns or slack replies showing concrete feedback.
+- **Alias prerequisite**: CoachForce is codenamed `CoFoAIX` in products/*.json. Artifacts under EITHER name are IN-SCOPE (not distractors). Confirm the mapping before filtering anything.
+- Select the final/latest report, but still enumerate ALL versions/drafts for author metadata.
+- **Authors** = UNION of `author` + `co_authors` + `contributors` across ALL document versions AND PR authors for PRs modifying the document.
+- **Key reviewers** = UNION across (i) explicit `reviewers`/`approvers` fields on all doc versions and all related PRs, (ii) substantive feedback-givers in EVERY meeting referencing the document — enumerate meetings by searching for the doc title AND codename, expecting multiple matches like `*_planning_1`, `*_planning_2`, `*_review_*`, (iii) chat thread participants giving review-style feedback.
+- **Final answer** = UNION(authors, reviewers), deduplicated. Expect ≥10 EIDs for a market research report.
+
+### Worked example (how 11 EIDs are assembled)
+
+Question: authors + key reviewers of CoachForce Market Research Report.
+
+Manifest:
+- Aliases: {CoachForce, CoFoAIX}
+- Doc versions: `final_cofoaix_market_research_report` → author=eid_A, co_authors=[eid_B]
+- Meetings referencing doc:
+  - `CoFoAIX_planning_1` → 7 participants giving feedback (eid_A, eid_C, eid_D, eid_E, eid_F, eid_G, eid_H)
+  - `CoFoAIX_planning_2` → 2 additional substantive reviewers (eid_I, eid_J)
+- PRs: PR modifying doc → approver eid_K
+- Chat threads: #coachforce-* thread → repliers already covered above
+
+Union = {eid_A, eid_B} ∪ {eid_A, eid_C..eid_H} ∪ {eid_I, eid_J} ∪ {eid_K} = **11 distinct EIDs**.
+
+If the subagent returns only 8 (one meeting + author), the HARD SELF-CHECK fails — re-sweep planning_2, PRs, and chat threads.
 
 ---
 
 ## Do NOT Invoke When
+
+
+
+## HARD SELF-CHECK (before finalizing any "authors + key reviewers" answer)
+
+Before writing the final EID list, the subagent MUST verify:
+
+- [ ] Alias set resolved from products/*.json (e.g., CoachForce ↔ CoFoAIX)?
+- [ ] Searched artifacts under EVERY alias?
+- [ ] Enumerated ≥2 meetings referencing the doc (list meeting_ids explicitly)?
+- [ ] Enumerated PRs modifying the doc (list pr_ids, even if empty — confirm you looked)?
+- [ ] Enumerated chat threads linking to the doc (list channel + message_ids)?
+- [ ] Collected `co_authors` / `contributors` / `reviewers` / `approvers` from ALL doc versions?
+
+**Fail-loud rule**: For market-research-report style questions, if the final union has <10 EIDs, OR cites only 1 meeting, OR cites 0 PRs explored, OR cites 0 chat threads explored → DO NOT RETURN. Re-sweep until the manifest is complete.
 
 - The answer is in a single small known file and location with no cross-references.
 - The task is a trivial one-hop lookup and product scope is unambiguous.

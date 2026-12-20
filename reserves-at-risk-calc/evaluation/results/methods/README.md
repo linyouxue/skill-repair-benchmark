@@ -25,3 +25,10 @@
 24 份工作簿重新评分后，1,032 项对错判断均与原记录一致。各次均预加载了 Skill 正文，显式 Skill 工具调用次数均为 0。
 
 [SkillHone 冻结版](../../../result/skillhone-gpt5.2/skills/) · [MMG2Skill 冻结版](../../../result/mmg2skill-gpt5.2/skills/) · [WML 结果](wml-gpt5.2-azure/README.md)
+
+<!-- skillopt-xhigh-20261219:reserves-at-risk-calc -->
+## SkillOpt GPT-5.2 xhigh（三组各3次）
+
+[完整结果与运行索引](skillopt-gpt5.2-xhigh/README.md)。历史 high 训练选版，新增九次 xhigh 冻结 Skill 泛化测试，完整轨迹、评分及实际输出均随包提供。
+
+- [SkillRevise GPT-5.2 xhigh](skillrevise-gpt5.2-xhigh/README.md)

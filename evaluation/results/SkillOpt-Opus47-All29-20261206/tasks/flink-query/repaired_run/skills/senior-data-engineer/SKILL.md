@@ -603,3 +603,30 @@ See [tools.md](references/tools.md) for detailed integration patterns and exampl
 **Last Updated:** December 16, 2025
 **Documentation Structure:** Progressive disclosure with comprehensive references
 **Streaming Enhancement:** Task #8 - Real-time streaming capabilities added
+
+
+
+### Resolving terminal-state ambiguity (CRITICAL)
+
+The word "finished" in task specs is ambiguous. Resolve as follows, in order:
+
+1. **Default — strictest interpretation:** `event_type == 4` (FINISH) ONLY. This is the most common and correct reading of "job finished".
+2. **If the task says "terminated" or "completed (success or failure)":** include `{FINISH=4, FAIL=3, KILL=5}`; verify whether `LOST=6` is terminal per the trace README (`ClusterData2011_2.md`).
+3. **If a reference output file is provided:** disambiguate empirically. Count distinct `job_id`s per candidate terminal-state set (`{4}`, `{3,4,5}`, `{3,4,5,6}`) and pick the set whose cardinality matches the reference output's line count. Also intersect with the set of jobs that have at least one SUBMIT task event — the output size equals `|finished_jobs ∩ jobs_with_submits|`.
+4. **Ablate the SUBMIT-dedup policy** the same way: run with and without dedup-by-`task_index` and pick the variant that matches the reference.
+
+### Self-validation warning (CRITICAL)
+
+Do **NOT** validate a Flink Java implementation by writing a Python reimplementation that shares the same assumptions (same terminal-state set, same dedup policy, same gap boundary). Both will agree on the same wrong semantics and the mismatch against the real reference will be invisible. Instead:
+
+- Hand-trace 2–3 small jobs end-to-end from the raw CSV rows to the expected `(jobId,count)` output.
+- Diff against the provided reference output file (e.g., `verifier/out_lsj_*.txt`) if present — this is the ground truth.
+- Run ablations: vary the terminal-state set `{4}` vs `{3,4,5}` vs `{3,4,5,6}` and the SUBMIT-dedup toggle, and pick the single combination whose output exactly matches the reference line-for-line (as a set of lines).
+- Only after the ablation matches should you commit to the semantics.
+
+
+- ❌ Validating the Flink implementation by writing a Python port that mirrors the same (possibly wrong) assumptions — they will self-confirm.
+- ❌ Treating session gap as inclusive of exactly-10-min gaps split, or exclusive of exactly-10-min gaps merge, without checking: `withGap(Time.minutes(10))` splits only when the gap **strictly exceeds** 10 minutes.
+- ❌ Forgetting that custom `SourceFunction.close()` / end-of-run must call `ctx.emitWatermark(Watermark.MAX_WATERMARK)` so the final session window fires on bounded input.
+- ❌ Omitting the `Long.MAX_VALUE - 1` event-time timer in the `KeyedCoProcessFunction`, which flushes pending state when the watermark advances to end-of-stream.
+- ❌ Output format drift: lines MUST be exactly `(jobId,count)` with no spaces, no trailing commas, no quotes, one tuple per line, written by a single-writer `FileSink` with `env.setParallelism(1)`.

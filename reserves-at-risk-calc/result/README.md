@@ -9,5 +9,11 @@
 | MMG2Skill | [第 5 轮冻结 Skill、五轮修复和训练证据](mmg2skill-gpt5.2/README.md) | [测试原件](../evaluation/results/methods/mmg2skill-gpt5.2/README.md) |
 | 人工修复 | [冻结 Skill、修复说明和训练证据](manual/README.md) | [测试原件](../evaluation/results/manual/README.md) |
 | WML（GPT-5.2 Azure 默认配置） | [冻结 Skill、修复与训练证据](wml-gpt5.2-azure/README.md) | [三组测试与审计](../evaluation/results/methods/wml-gpt5.2-azure/README.md) |
+| WML（GPT-5.2 AIHUBMIX，xhigh） | [冻结 Skill、修复与训练证据](wml-gpt5.2-aihubmix-xhigh/README.md) | [三组测试与审计](../evaluation/results/methods/wml-gpt5.2-aihubmix-xhigh/README.md) |
 
 [完整成绩与运行索引](../evaluation/results/README.md)
+
+<!-- skillopt-xhigh-20261219:reserves-at-risk-calc -->
+## SkillOpt GPT-5.2 xhigh（三组各3次）
+
+[完整结果与运行索引](skillopt-gpt5.2-xhigh/README.md)。历史 high 训练选版，新增九次 xhigh 冻结 Skill 泛化测试，完整轨迹、评分及实际输出均随包提供。

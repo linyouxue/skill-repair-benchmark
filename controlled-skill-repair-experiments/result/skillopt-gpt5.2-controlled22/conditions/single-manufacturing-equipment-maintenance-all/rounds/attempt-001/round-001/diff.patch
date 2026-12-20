@@ -1,0 +1,185 @@
+--- a/reflow-profile-compliance-toolkit/SKILL.md
++++ b/reflow-profile-compliance-toolkit/SKILL.md
+@@ -93,6 +93,15 @@
+ 
+ ### 3. Time above threshold with linear interpolation
+ 
++
++
++For Q02 TAL reporting:
++- First compute `tal_s` independently for every TC in the run using the interpolation method above.
++- Then apply the representative/worst-case TC selection rule from Section 4.
++- Report exactly one TC per run in `q02.json`.
++- The reported `status` must be derived from the selected TC's `tal_s` compared against handbook `tal_min_s` and `tal_max_s`.
++- Do not average TAL across TCs unless the handbook explicitly requires averaging.
++
+ For wetting/TAL-type metrics, compute time above a threshold `thr` using segment interpolation:
+ 
+ ```python
+@@ -124,18 +133,29 @@
+ 
+ ### 4. Deterministic sensor selection (tie-breaks)
+ 
+-When reducing multiple thermocouples to one run-level result, use these stable rules:
+-
+-- If selecting maximum metric (e.g., ramp): choose `(max_value, smallest_tc_id)`.
+-- If selecting minimum metric (e.g., “coldest” TAL or peak): choose `(min_value, smallest_tc_id)`.
+-
+-Examples:
+-
+-```python
+-# max metric
+-best = max(items, key=lambda x: (x.value, -lex(x.tc_id)))  # or sort then take first
+-# min metric
+-best = min(items, key=lambda x: (x.value, x.tc_id))
++Always separate:
++1. per-TC metric computation, from
++2. the single representative TC reported at run level.
++
++Compute metrics independently for every TC first. Then select the handbook-defined representative/worst-case/cold-spot thermocouple for the run.
++
++Representative TC selection rules:
++- If the handbook explicitly defines a representative sensor, cold spot, worst-case location, or required TC placement, follow that rule exactly.
++- If the handbook is silent, use a deterministic metric-based fallback aligned to the question:
++  - Q01 ramp: choose the TC with maximum preheat ramp.
++  - Q02 TAL: choose the TC with the worst-case TAL behavior required by the handbook. If no explicit definition exists, select the TC with maximum TAL above the liquidus threshold. If TAL ties, choose the TC with the higher peak temperature; if still tied, choose the lexicographically smallest `tc_id`.
++  - Q03 peak requirement: choose the coldest/worst-case TC with minimum peak temperature.
++
++Use the selected TC consistently for both the reported metric value and the compliance status.
++
++Deterministic examples:
++
++```python
++# maximum-style selection
++best = sorted(items, key=lambda x: (-x.value, x.tc_id), kind="mergesort")[0]
++
++# minimum-style selection
++best = sorted(items, key=lambda x: (x.value, x.tc_id), kind="mergesort")[0]
+ ```
+ 
+ ### 5. Peak and margin
+@@ -167,6 +187,110 @@
+ 
+ ## Output construction guardrails
+ 
++
++
++### Required deliverables and completion gates
++
++The task is incomplete unless ALL required artifacts are written:
++- `/app/output/q01.json`
++- `/app/output/q02.json`
++- `/app/output/q03.json`
++- `/app/output/q04.json`
++- `/app/output/q05.json`
++
++Required schemas and constraints:
++
++`q01.json`
++```json
++{
++  "ramp_rate_limit_c_per_s": 0.0,
++  "violating_runs": ["R0000"],
++  "max_ramp_by_run": {
++    "R0000": {
++      "tc_id": "TC1",
++      "max_preheat_ramp_c_per_s": 0.0
++    }
++  }
++}
++```
++- `violating_runs` sorted lexicographically.
++- `max_ramp_by_run` emitted in sorted `run_id` order.
++- `tc_id` is the selected representative TC for the run.
++- If no valid preheat segments exist: `tc_id=null`, metric=`null`, and do not mark compliant.
++
++`q02.json`
++```json
++[
++  {
++    "run_id": "R0000",
++    "tc_id": "TC1",
++    "tal_s": 0.0,
++    "required_min_tal_s": 0.0,
++    "required_max_tal_s": 0.0,
++    "status": "compliant"
++  }
++]
++```
++- Array sorted by `run_id` ascending.
++- Exactly one output object per run.
++- `tc_id` must be the deterministically selected representative/worst-case TC for the run.
++- `status` must be `"compliant"` or `"non-compliant"`.
++- If TAL cannot be computed: `tc_id=null`, `tal_s=null`, `status="non-compliant"`.
++
++`q03.json`
++```json
++{
++  "failing_runs": ["R0000"],
++  "min_peak_by_run": {
++    "R0000": {
++      "tc_id": "TC1",
++      "peak_temp_c": 0.0,
++      "required_min_peak_c": 0.0
++    }
++  }
++}
++```
++- `failing_runs` sorted lexicographically.
++- `min_peak_by_run` emitted in sorted `run_id` order.
++- If a run has no thermocouple data, it is failing and numeric outputs are `null`.
++
++`q04.json`
++```json
++[
++  {
++    "run_id": "R0000",
++    "required_min_speed_cm_min": 0.0,
++    "actual_speed_cm_min": 0.0,
++    "meets": true
++  }
++]
++```
++- Array sorted by `run_id` ascending.
++- If feasibility cannot be computed because handbook or MES inputs are missing: `required_min_speed_cm_min=null`, `meets=false`.
++
++`q05.json`
++```json
++[
++  {
++    "board_family": "BF1",
++    "best_run_id": "R0000",
++    "runner_up_run_ids": ["R0001"]
++  }
++]
++```
++- Array sorted by `board_family` ascending.
++- `runner_up_run_ids` sorted lexicographically.
++- Use deterministic tie-breaks when ranking runs (stable sort then lexicographic `run_id`).
++
++Before task completion, validate:
++- all 5 files exist;
++- all JSON is parseable;
++- schemas and field names exactly match the task statement;
++- all arrays/dicts are correctly sorted;
++- all floats rounded to 2 decimals;
++- all missing/invalid numeric values are `null` (never NaN/Inf);
++- every run requested by the task appears in the corresponding output.
++
+ ### 1. Sorting
+ - Lists: sort by primary ID (run_id / board_family) lexicographically.
+ - Dicts keyed by ID: emit in sorted key order.
+@@ -188,6 +312,13 @@
+ 
+ If a run has no TC records (or no valid segments for a metric), set numeric outputs to `null`, and avoid claiming “pass” unless explicitly allowed.
+ 
++
++
++Additional deterministic fallback behavior:
++- If handbook thresholds or MES fields required for a computation are missing, output the affected numeric fields as `null` and mark the compliance/result field as failing or `false`.
++- Never infer handbook limits that are not explicitly retrievable.
++- When interpolation cannot be performed because fewer than 2 valid time samples exist for a TC, the metric for that TC is `null`.
++- Runs with partial TC availability must still appear in outputs if the task expects per-run reporting.
+ ## Minimal end-to-end scaffold
+ 
+ ```python

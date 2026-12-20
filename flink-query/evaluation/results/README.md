@@ -32,3 +32,16 @@ SkillHone 的 `scale` 第 3 次采用[本地离线 Maven 缓存补测](methods/s
 | 三组等权均值 | — | 80.17% | 单次有效运行 |
 
 `repair` 的 attempt、逐次运行证据、Skill、参考验收和审计说明见 [WML 结果交付](../../result/wml-gpt5.2/README.md)。本次成绩不属于现有三次重复测量的均值。
+
+## SkillRevise GPT-5.2 xhigh (PR130)
+
+[Run index and evidence](methods/skillrevise-gpt5.2-xhigh/README.md) · [frozen Skill and training receipt](../../result/skillrevise-gpt5.2-xhigh/README.md).
+Three held-out repeats per group; training is separate (previously selected frozen bundle, no explicit training effort). Gateway-configured xhigh, upstream actual effort unverified. All nine passed native trajectory validator.
+
+| Group | Scores | Mean ± sample SD |
+|---|---|---|
+| scale | 95.69%, 99.70%, 99.85% | 98.41% ± 2.36% |
+| stages | 0.00%, 82.55%, 99.85% | 60.80% ± 53.36% |
+| combined | 0.00%, 0.00%, 78.89% | 26.30% ± 45.55% |
+
+Equal-weight held-out mean: 61.84%.

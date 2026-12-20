@@ -14,3 +14,8 @@ All 18 evaluation records identify `reasoning_effort=xhigh` and `reasoning_effor
 | Reserves | group_03 | 53.49% | 0.00% | 100.00% | 51.16% |
 
 Zeroes are scored outcomes. The combined third repeat recovered from a pre-prompt connection timeout and returned a valid score. See `progress-all.json` for unrounded scores. Raw trajectories are not included.
+
+## Evidence supplement
+
+- [Flink](../../../../flink-query/evaluation/results/methods/skillrevise-gpt5.2-xhigh/README.md)
+- [Reserves](../../../../reserves-at-risk-calc/evaluation/results/methods/skillrevise-gpt5.2-xhigh/README.md)

@@ -1,0 +1,182 @@
+--- a/segment-combiner/SKILL.md
++++ b/segment-combiner/SKILL.md
+@@ -24,6 +24,9 @@
+ 
+ ### Normalization Rules
+ 
++
++
++Segment intervals use numeric `start` and `end` values measured in seconds and follow half-open interval semantics: `[start, end)`. The `start` timestamp is inclusive and the `end` timestamp is exclusive. Under this convention, segments that touch at a boundary are considered directly adjacent and must be merged to avoid gaps caused by floating-point or frame-boundary rounding.
+ After reading all input files, the combined segment list must be normalized before writing output:
+ 
+ - Validate every segment has numeric `start` and `end` values
+@@ -31,7 +34,7 @@
+ - When total media duration is known or provided, clamp `end <= total_duration`
+ - Drop or repair invalid segments where `end <= start`
+ - Sort all segments by `start`
+-- Merge overlapping or directly-adjacent segments using the rule `next.start <= prev.end`
++- Merge overlapping or directly-adjacent segments using the rule `next.start <= prev.end`; under the half-open `[start, end)` convention this merges both overlapping intervals and intervals that touch at the same boundary
+ - Recompute every output segment `duration` as `end - start`
+ - Recompute `total_segments` and `total_duration_seconds` from the merged output segments
+ ### Parameters
+@@ -57,10 +60,14 @@
+ 
+ Output guarantees:
+ 
++- Output JSON contains the keys `segments`, `total_segments`, and `total_duration_seconds`
++- Every output segment contains numeric `start`, `end`, and `duration` fields in seconds
++- Segments use half-open interval semantics `[start, end)`
+ - Segments are sorted by ascending `start`
+-- Segments are non-overlapping after normalization
++- Segments are non-overlapping after normalization and no directly-adjacent segments remain unmerged
+ - Segments stay within valid media bounds
+ - Every segment has duration consistency: `duration == end - start`
++- `total_segments` equals the number of merged output segments
+ - `total_duration_seconds` equals the sum of merged segment durations
+ ```json
+ {
+--- a/segment-combiner/scripts/combine_segments.py
++++ b/segment-combiner/scripts/combine_segments.py
+@@ -7,7 +7,42 @@
+ import json
+ 
+ 
+-def combine_segments(segment_files):
++def _normalize_and_merge_segments(segments, total_duration=None):
++    """Validate, normalize, and merge overlapping/adjacent segments."""
++    normalized = []
++
++    for seg in segments:
++        try:
++            start = max(0.0, float(seg.get("start", 0)))
++            end = max(0.0, float(seg.get("end", 0)))
++        except (TypeError, ValueError):
++            continue
++
++        if total_duration is not None:
++            end = min(end, total_duration)
++            start = min(start, total_duration)
++
++        if end <= start:
++            continue
++
++        normalized.append({"start": start, "end": end})
++
++    normalized.sort(key=lambda x: x["start"])
++
++    merged = []
++    for seg in normalized:
++        if not merged or seg["start"] > merged[-1]["end"]:
++            merged.append(seg.copy())
++        else:
++            merged[-1]["end"] = max(merged[-1]["end"], seg["end"])
++
++    for seg in merged:
++        seg["duration"] = seg["end"] - seg["start"]
++
++    return merged
++
++
++def combine_segments(segment_files, total_duration=None):
+     """Combine segments from multiple detection files."""
+     segments = []
+ 
+@@ -18,14 +53,17 @@
+         # Extract segments from the file
+         if "segments" in data:
+             for seg in data["segments"]:
+-                segments.append({"start": seg["start"], "end": seg["end"], "duration": seg["duration"]})
++                segments.append(seg)
+ 
+-    # Sort by start time
+-    segments.sort(key=lambda x: x["start"])
++    segments = _normalize_and_merge_segments(segments, total_duration=total_duration)
+ 
+-    total_duration = sum(s["duration"] for s in segments)
++    total_duration_seconds = sum(s["duration"] for s in segments)
+ 
+-    return {"segments": segments, "total_segments": len(segments), "total_duration_seconds": total_duration}
++    return {
++        "segments": segments,
++        "total_segments": len(segments),
++        "total_duration_seconds": total_duration_seconds,
++    }
+ 
+ 
+ def main():
+@@ -33,13 +71,20 @@
+     parser.add_argument("--segments", nargs="+", required=True, help="Segment files to combine")
+     parser.add_argument("--output", required=True, help="Path to output JSON")
+ 
++
++    parser.add_argument(
++        "--total-duration",
++        type=float,
++        default=None,
++        help="Optional total media duration used to clamp segment end times",
++    )
+     args = parser.parse_args()
+ 
+     print("Combining segments...")
+     for f in args.segments:
+         print(f"  Input: {f}")
+ 
+-    result = combine_segments(args.segments)
++    result = combine_segments(args.segments, total_duration=args.total_duration)
+ 
+     with open(args.output, "w") as f:
+         json.dump(result, f, indent=2)
+--- a/video-processor/SKILL.md
++++ b/video-processor/SKILL.md
+@@ -22,12 +22,15 @@
+ 3. Detect the non-teaching opening with the silence detector's time-aligned result, then start long-pause detection at that returned boundary. Run the documented detector defaults before considering any tuning.
+ 4. Combine **all** removal segments into a single **normalized merged removal-segments JSON** (the output of the segment-combiner): segments are sorted by `start`, merged/de-overlapped, and clamped to the input video duration.
+ 5. **Pre-ffmpeg validation (must pass before calling `process_video.py`)** using the normalized merged JSON:
++
++   - Use the segment-combiner output as the single source of truth for downstream processing and reporting.
++   - Segment semantics must match the segment-combiner contract: intervals are half-open `[start, end)` in seconds, adjacent or touching intervals (`next.start <= prev.end`) are merged during normalization, and all downstream tools must consume the normalized merged result exactly as produced.
+    - intervals sorted ascending by `start`;
+    - non-overlapping (`next.start >= prev.end`);
+    - `0 <= start < end <= video_duration_seconds` for every segment;
+    - `duration` exists and matches `end - start` (within a small tolerance for float rounding).
+ 6. Process the original video with **the normalized merged removal-segments JSON** to create `/root/compressed_video.mp4`.
+-7. Generate `/root/compression_report.json` in the **task-required format** from the actual original video, compressed video, and the same normalized merged segment list.
++7. Generate `/root/compression_report.json` in the **task-required format** using the actual original video duration, measured compressed-video duration, and the exact same normalized merged segment list passed to `process_video.py`. Do not regenerate, re-merge, or independently modify segment boundaries when producing `segments_removed`.
+ 7. Verify both outputs with tools and repair any failed check.
+ 
+ For `video-silence-remover`, completion requires both `/root/compressed_video.mp4` and `/root/compression_report.json`. Before finishing, confirm that:
+@@ -35,8 +38,9 @@
+ - both files exist and are non-empty;
+ - `ffprobe` can read the compressed video and reports valid video and audio streams;
+ - the JSON is parseable and contains exactly the task-required keys: `original_duration_seconds`, `compressed_duration_seconds`, `removed_duration_seconds`, `compression_percentage`, and `segments_removed` (array of `{start,end,duration}` objects);
+-- every removed segment satisfies **the normalized merged contract**: numeric `0 <= start < end <= original_duration_seconds`, `duration ≈ end - start`, segments sorted ascending by `start`, and non-overlapping;
+-- the measured compressed duration agrees with the report and `original ≈ compressed + removed`.
++- every removed segment satisfies **the normalized merged contract**: numeric `0 <= start < end <= original_duration_seconds`, `duration ≈ end - start`, segments sorted ascending by `start`, non-overlapping after merge, and no adjacent/touching intervals remain unmerged;
++- `segments_removed` exactly matches the normalized merged JSON used as the removal input to `process_video.py`;
++- the measured compressed duration agrees with the report and `abs(original_duration_seconds - (compressed_duration_seconds + removed_duration_seconds))` stays within a small tolerance for encoding/container rounding.
+ 
+ Each intermediate audio, energy, or segment file is a checkpoint, not the completion criterion. After deciding or describing the next action, perform it with a tool call. Finish only after the two final artifacts pass these checks.
+ 
+@@ -81,6 +85,8 @@
+ - clamped to `[0, video_duration_seconds]`;
+ - each has `start < end` and `duration == end - start` (allow tiny float tolerance).
+ 
++
++- intervals follow the normalized merged contract from the segment-combiner: half-open `[start, end)` timestamps in seconds, with adjacent/touching intervals already merged so no pair satisfies `next.start <= prev.end` after normalization.
+ Or multiple segment files:
+ 
+ ```bash
+@@ -146,11 +152,11 @@
+ ## Example
+ 
+ ```bash
+-# Process video with opening and pause removal
++# After combining detector outputs into one normalized merged JSON
+ python3 /root/.claude/skills/video-processor/scripts/process_video.py \
+     --input /root/lecture.mp4 \
+     --output /root/compressed.mp4 \
+-    --remove-segments /root/opening.json /root/pauses.json
++    --remove-segments /root/merged_removals.json
+ 
+ # Result: 65 min → 51 min (21.2% compression)
+ ```
