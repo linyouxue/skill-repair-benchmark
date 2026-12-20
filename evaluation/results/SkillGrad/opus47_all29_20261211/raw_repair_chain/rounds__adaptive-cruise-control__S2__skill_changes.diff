@@ -1,0 +1,549 @@
+--- before/csv-processing/SKILL.md
++++ after/csv-processing/SKILL.md
+@@ -62,20 +62,28 @@
+ 
+ ## Building Results Incrementally
+ 
++Each derived column is computed at the row that produces it, from values that
++are already authoritative at that row. Compute-then-bridge is a different
++operation: filling a column of `None` afterwards makes "the condition did not
++hold" and "the value was never computed" the same representation in the output.
++
+ ```python
+-results = []
++def derived_row(reading, contract):
++    """Compute every derived value here; absence carries a defined meaning."""
++    value = None
++    if contract.absence_meaning(reading) == 'undefined':
++        value = compute(reading)      # defined at this row, computed here
++    return {'time': reading.time, 'value': value}
+ 
+-for item in items:
+-    row = {
+-        'time': item.time,
+-        'value': item.value,
+-        'status': item.status if item.valid else None
+-    }
+-    results.append(row)
++rows = [derived_row(r, contract) for r in readings]
++```
+ 
+-df = pd.DataFrame(results)
+-df.to_csv('results.csv', index=False)
+-```
++Absence must be defined by the task contract, not by the convenience of the
++code: "no object present" and "value is zero" are different states and must not
++share a representation, while "undefined for this row" is a legitimate absence
++that is written as such at the row. Never emit `None` and then fill it in a
++later pass — the bridge cannot recover which rows were absent and which were
++merely uncomputed.
+ 
+ ## Common Operations
+ 
+@@ -98,3 +106,7 @@
+ - **Substituting for a sparse input column**: where the file stops supplying a
+   value, the deliverable's behaviour is the task; filling the gap with a
+   computed estimate hides the very comparison that would expose an error.
++- **Bridging a derived column after the fact**: writing `None` and filling it
++  later collapses distinct states — condition absent, value zero, never
++  computed — into one, so the output cannot answer why a row is empty. Compute
++  at the row, and encode the contract's meaning for absence.
+--- before/pid-controller/SKILL.md
++++ after/pid-controller/SKILL.md
+@@ -73,6 +73,31 @@
+ 2. **Conditional Integration**: Only integrate when not saturated
+ 3. **Back-calculation**: Reduce integral when output is clamped
+ 
++Whichever technique is used, the saturation condition must read the band of the
++quantity *this* controller commands. A loop whose output is a setpoint for a
++downstream loop commands a range, not an actuator — gate it on its own clamp,
++or on the downstream loop's saturation state if cross-loop windup matters.
++
++```python
++def should_integrate(controller, output):
++    """Saturation test against this controller's own commanded band."""
++    if controller.output_min is not None and output <= controller.output_min:
++        return False
++    if controller.output_max is not None and output >= controller.output_max:
++        return False
++    return True
++```
++
++Decision rule: if a residual error survives a change in `Kp`/`Ki` and does not
++shrink as `Ki` rises, suspect a frozen integrator before running another tuning
++round — a clamped or gated integrator makes the loop behave like a P controller
++and no gain set fixes it.
++
++Read references/anti-windup-scope.md when the output of one controller feeds
++the setpoint of another, or when a residual error is insensitive to gain.
++Skip when every controller writes directly to its own final actuator and gains
++respond normally to tuning.
++
+ ## Tuning Guidelines
+ 
+ **Manual Tuning:**
+@@ -85,3 +110,15 @@
+ - Higher Kp -> faster response, more overshoot
+ - Higher Ki -> eliminates steady-state error, can cause oscillation
+ - Higher Kd -> reduces overshoot, sensitive to noise
++
++## Common Pitfalls
++
++- **One anti-windup flag shared by cascaded loops**: the flag was written for
++  the loop that commands the actuator and then reused by an outer loop that
++  commands only a setpoint. Each loop needs its own saturation test against its
++  own band; sharing the flag freezes the outer integrator while the actuator is
++  saturated and leaves an error no gain can remove.
++- **Treating a structural defect as a tuning problem**: repeated gain searches
++  that all plateau near the same residual error indicate the loop's mechanism,
++  not its constants. Inspect the integrator state and the clamp band before the
++  next sweep.
+--- before/pid-controller/references/anti-windup-scope.md
++++ after/pid-controller/references/anti-windup-scope.md
+@@ -0,0 +1,98 @@
++# Anti-Windup Band Scope in Cascaded Loops
++
++Trigger: two or more controllers are chained (one loop's output becomes the
++setpoint of another), or a single controller's saturation flag is read by more
++than one loop.
++
++## Why the band must match the command
++
++Conditional integration assumes the saturation test answers "is this loop
++demanding more than its actuator can deliver". That question is only meaningful
++when the loop's output *is* the actuator command. In a cascade the outer loop
++commands a setpoint — a speed, a gap, a target rate — and its output range is
++much narrower than the actuator's. Gating the outer integrator on the actuator's
++saturation flag means the outer integrator is switched off whenever the inner
++loop saturates, which is exactly when the outer loop is accumulating the error
++it needs to correct. The visible symptom is a standing offset that no gain
++change removes.
++
++## Wiring the bands
++
++```python
++class Loop:
++    def __init__(self, pid, band, commands_actuator, downstream=None):
++        self.pid = pid
++        self.band = band                    # (min, max) of THIS loop's output
++        self.commands_actuator = commands_actuator
++        self.downstream = downstream
++
++    def saturation_band(self):
++        if self.commands_actuator:
++            return self.band                # inner loop: its own actuator band
++        # Outer loop: its own setpoint band, optionally tightened by the
++        # downstream loop's actual saturation state
++        if self.downstream and self.downstream.is_saturated():
++            return self.band
++        return self.band
++
++    def step(self, error, dt):
++        out = self.pid.compute(error, dt)
++        if self._allow_integration(out):
++            self.pid.integral += error * dt   # accumulate under condition only
++        return out
++
++    def _allow_integration(self, out):
++        lo, hi = self.saturation_band()
++        return lo < out < hi
++```
++
++Note the ordering bug this shape avoids: `compute()` must not unconditionally
++accumulate the integral and then have the caller decide whether it "should
++have". Accumulation happens inside the conditional, not before it.
++
++## Runtime branch — diagnosing a frozen integrator
++
++```python
++def diagnose_residual(loop, history, gain_variants):
++    """Decide whether a standing error is a structural or a tuning problem."""
++    residuals = [abs(h['error']) for h in history[-N:]]
++    trend = residuals[-1] - residuals[0]
++
++    # Integrator barely moved while error persisted: it is being gated off
++    int_movement = abs(history[-1]['integral'] - history[0]['integral'])
++    if trend > -TOL and int_movement < INT_TOL:
++        return 'frozen-integrator', (
++            f"integral moved {int_movement:.3e} while error held at "
++            f"{residuals[-1]:.3f} — not a gain problem")
++
++    # Gains do change the residual: an ordinary tuning problem
++    if any(abs(gain_variants[k] - gain_variants[0]) > GAIN_TOL for k in gain_variants):
++        return 'tuning', 'residual responds to gain changes'
++    return 'inconclusive', 'widen the sweep before concluding'
++```
++
++If `diagnose_residual` returns `'frozen-integrator'`, the corrective action is
++to unbind the integrator from the actuator band — give the outer loop its own
++band, or gate it on the downstream loop's saturation state — and re-run the
++simulation. Do not run another gain sweep: a frozen integrator makes the loop
++proportional, so every sweep will plateau at the same offset.
++
++If it returns `'tuning'`, resume a bounded gain search against the written pass
++criterion. If `'inconclusive'`, widen the sweep once before concluding.
++
++## Verification
++
++```python
++# After re-simulating with the corrected band:
++assert abs(history[-1]['integral']) > INT_TOL, (
++    "integrator still frozen — check that the gating test reads this loop's band")
++assert residuals[-1] < prior_residual - TOL or standalone_ok, (
++    "residual unchanged — re-examine the band assignment, not the gains")
++
++if not (abs(history[-1]['integral']) > INT_TOL):
++    raise SystemExit("outer loop still gated by the actuator band; rebind and re-run")
++```
++
++Failing either assertion sends you back to `saturation_band()` in the wiring
++above, not to the tuning section. A loop whose integrator moves but whose error
++still does not fall is a genuine tuning case and may then be swept.
+--- before/simulation-metrics/SKILL.md
++++ after/simulation-metrics/SKILL.md
+@@ -1,9 +1,37 @@
+ ---
+ name: simulation-metrics
+-description: Use this skill when calculating control system metrics like rise time, overshoot, steady-state error, or settling time, and when scoping those metrics over the correct time range.
++description: Use this skill when computing control-system metrics, choosing the range a metric covers, deciding whether a stated target is attainable, or sequencing a tune-simulate-report pipeline that must end with shipped artifacts.
+ ---
+ 
+ # Control System Performance Metrics
++
++## Commit to a Written Contract, Then Ship Every Phase
++
++A correct rule for each individual step does not order the steps, and an
++unordered run has no terminal condition — every new observation is free to
++restart the work, so the budget expires before anything is written. Fix the
++order and the stopping rule before the first tuning attempt.
++
++1. Write the contract into the source file: the exact formula for every output
++   column, the channel classification, and the run commands in order. This is
++   the artifact you test against; without it, observations drift.
++2. Run the pipeline end-to-end immediately, with bad gains, so every artifact
++   (tuning file, results CSV, report) exists on disk before any number is good.
++   A rough complete run outranks a refined incomplete one.
++3. Convert the task's targets into one named, numeric pass criterion over the
++   full evaluated range, and write it down before searching.
++4. Search against that criterion only, with a fixed budget (grid, iteration
++   cap, or wall-clock). When the search stops improving, stop and ship — a new
++   search, or a new structural rewrite, is not an improvement.
++5. Regenerate every derived artifact after any upstream change. A stored tuning
++   file, a cached metrics table, or a report written against an earlier
++   structure is stale the moment the structure moves; the file that owns it
++   must rewrite it, never be carried forward.
++6. End every phase by writing the artifact that phase produces.
++
++Read references/commit-to-attested-contract.md when the run has more than one
++phase, or when a stored tuning/config file is consumed by a later step.
++Skip when the task is a single-pass computation with no tuning loop.
+ 
+ ## Metrics Are Only Evidence Over the Full Evaluated Range
+ 
+@@ -88,9 +116,28 @@
+ 
+ A metric measures the model against the target it was tuned toward. It cannot
+ detect a misclassified input channel, and it cannot distinguish a correct
+-model from a self-consistent wrong one. Pair every reported score with a
+-comparison against the external data it claims to represent, and treat a
+-divergence there as an upstream modelling fault rather than a tuning problem.
++model from a self-consistent wrong one. A surprising score therefore has two
++mutually exclusive explanations, and choosing between them is a decision the
++run must make explicitly:
++
++- **(a) The model is wrong.** The output diverges from the input data it
++  claims to represent. Fix upstream — channel classification, formula, wiring —
++  and do not tune gains in response.
++- **(b) No admissible control can reach the target.** The physics, the limits,
++  or a feature of the input data make the stated target unattainable, however
++  the controller is tuned. This is a finding to report, not a search to
++  continue.
++
++Branch (b) terminates the tuning phase exactly as branch (a) redirects it.
++Neither outcome is "keep searching". A target that has survived several
++gain changes and structural revisions without moving is evidence for (b);
++confirm it with the feasibility test and write the report.
++
++Read references/unattainable-targets.md when a metric misses its target
++after a control change fails to move it, or when two targets may be jointly
++infeasible under the stated physical limits.
++Skip when every target is already met, or when a divergence is plainly a
++wiring fault on a source-matching column.
+ 
+ ## Usage
+ 
+@@ -117,3 +164,7 @@
+ - **Validating the segment that cannot fail**: the trivially-exact phase
+   matches under any model. Choose validation rows by coupling, not by
+   convenience.
++- **An unbounded search**: a gain sweep with no written pass criterion and no
++  budget can never return "good enough", so it consumes the whole run and
++  ships nothing. Fix the criterion and the budget before the first iteration,
++  and ship the current best when the budget closes.
+--- before/simulation-metrics/references/commit-to-attested-contract.md
++++ after/simulation-metrics/references/commit-to-attested-contract.md
+@@ -0,0 +1,118 @@
++# Sequencing a Multi-Phase Pipeline and Keeping Derived Artifacts Fresh
++
++Trigger: the deliverable is produced by more than one phase (a tuner that
++writes a gains file, a simulation that consumes it, a report that consumes the
++simulation output), and the run has a finite budget.
++
++## The failure this prevents
++
++Each phase is implemented correctly and the run still ships nothing. The tuner
++is re-run, its output is inspected inline, a structure is improved, the
++inspected values are discarded, and the loop repeats until the budget closes.
++Two artifacts are missing at the end: the generated config file (stale from an
++early bad run) and the final deliverables (never produced, because "the gains
++are not good yet"). The missing element is order plus a terminal condition.
++
++## Step 1 — Declare the pipeline as an ordered list
++
++Write the phases and the artifact each one owns into the source tree, before
++implementing any of them. The list is the stopping structure: a phase is done
++when its artifact exists, not when its numbers look good.
++
++```python
++PIPELINE = [
++    ('tune',     'tuner.py',              'tuning_results.yaml'),
++    ('simulate', 'simulate.py',           'simulation_results.csv'),
++    ('report',   'report.py',             'deliverable_report.md'),
++]
++
++def phase_status(phases, exists):
++    """Every phase whose artifact is absent; empty means the pipeline shipped."""
++    return [(name, out) for name, _script, out in phases if not exists(out)]
++
++missing = phase_status(PIPELINE, os.path.exists)
++print(f"missing artifacts: {missing or 'none — pipeline complete'}")
++```
++
++## Step 2 — Run it end-to-end before the numbers are good
++
++The first full pass exists to create the artifacts and expose the contract
++mismatches (column order, row count, units). Run it with whatever gains the
++tuner currently holds, even bad ones.
++
++```python
++for name, script, _out in PIPELINE:
++    if missing_artifact(name):
++        break            # the first absent artifact is the phase to run
++# Corrective order: fix the failing phase, then re-run from that point.
++# Do not re-run an earlier phase while a later artifact is missing.
++```
++
++An early crash here is the cheapest information in the run: it names an
++interface mismatch while there is still budget to fix it.
++
++## Step 3 — Invalidate downstream artifacts on any upstream change
++
++The stale-config trap is specific and silent: the controller structure changes,
++the tuner is not re-run, and the simulation reads a gains file from a run the
++executor already knows is bad. Nothing in the output marks the file as old.
++
++```python
++def config_is_current(config_path, controller_sources):
++    """The gains file must be newer than every file that defines the controller."""
++    if not os.path.exists(config_path):
++        return False
++    stamp = os.path.getmtime(config_path)
++    return all(os.path.getmtime(src) <= stamp for src in controller_sources)
++
++STRUCTURE = ['controller.py', 'vehicle.py']
++if not config_is_current('tuning_results.yaml', STRUCTURE):
++    raise RuntimeError("stale tuning file: re-run the tuner before simulating")
++```
++
++On this check failing, the corrective action is fixed: re-run the tuner once
++from scratch and overwrite the config. Do not hand-edit the file to patch it to
++the current structure — a hand-edited gains file has no provenance and cannot
++be reproduced.
++
++## Step 4 — Bound the search and define "good enough"
++
++```python
++CRITERION = {'name': 'worst_full_range_metric', 'target': 0.0}
++
++def accepts(cost, best_cost, iter_index, max_iters, improvement_floor):
++    if cost <= CRITERION['target']:
++        return True
++    if iter_index >= max_iters:
++        return True                     # budget closed: ship the best found
++    return best_cost is not None and (best_cost - cost) < improvement_floor
++
++# Loop exit reasons are distinct and must be logged:
++#   'criterion met' / 'budget closed' / 'no improvement' — all three end the
++#   tuning phase and hand off to the simulate phase.
++```
++
++Exit reason `budget closed` or `no improvement` still proceeds to simulation
++and reporting. The report then states the achieved values against the targets,
++which is a complete deliverable; an unbounded search produces none.
++
++## Verification
++
++```python
++missing = phase_status(PIPELINE, os.path.exists)
++assert not missing, f"pipeline incomplete, still owes: {missing}"
++
++fresh = config_is_current('tuning_results.yaml', STRUCTURE)
++if not fresh:
++    raise SystemExit("re-run the tuner, then re-run every later phase")
++
++rows = read_rows('simulation_results.csv')
++assert len(rows) == EXPECTED_ROWS, (
++    f"row count {len(rows)} != {EXPECTED_ROWS}: fix the time grid before reporting")
++print("pipeline complete: config current, all artifacts present")
++```
++
++If the assertion fires, do not start a new tuning round. Run the earliest
++missing phase and continue forward from it; if the row-count assertion fires,
++fix the simulation's time grid and re-run the simulate and report phases in
++that order.
+--- before/simulation-metrics/references/unattainable-targets.md
++++ after/simulation-metrics/references/unattainable-targets.md
+@@ -0,0 +1,108 @@
++# Unattainable Targets: Feasibility Test and the Not-Met Report
++
++Trigger: a target metric has not moved after the controller structure was
++changed and its gains were swept, and the deliverable still has to be written.
++
++## The failure this prevents
++
++The executor diagnoses the infeasibility correctly — the input data contains a
++feature no admissible control can survive — and then treats that correct
++diagnosis as a reason to keep searching. The budget expires with the diagnosis
++made and nothing shipped. The diagnosis is the deliverable; the search is what
++was consuming the budget.
++
++## Step 1 — Separate "the model is wrong" from "the target is impossible"
++
++The two explanations for a missed target look identical in the score. Distinguish
++them by testing whether any admissible input would change the outcome, not by
++trying another gain set.
++
++```python
++def is_infeasible(observed, limits, policy):
++    """Test whether the target can be met by ANY admissible control."""
++    # Peak demand implied by the recorded data over the evaluated range
++    required = observed['peak_decel_required']
++    available = limits['max_decel']
++    demand_exceeds = required > available
++
++    # Policy floor vs the tightest gap in the data
++    gap_floor = policy['min_gap']
++    data_floor = observed['min_recorded_gap']
++    floor_conflicts = data_floor < gap_floor
++
++    if demand_exceeds or floor_conflicts:
++        return True, {'needs': required, 'has': available,
++                      'gap_needed': gap_floor, 'gap_observed': data_floor}
++    return False, {}
++```
++
++Each clause compares a quantity the data demands against a hard limit in the
++contract. If either clause fires, no gain tuple satisfies the target and
++further search cannot succeed.
++
++## Step 2 — Branch, and let the branch decide the next action
++
++```python
++infeasible, evidence = is_infeasible(observed, limits, policy)
++if infeasible:
++    verdict = 'unattainable on this input'
++    next_action = 'freeze interpretation; write the not-met report'
++else:
++    verdict = 'attainable but not attained'
++    next_action = 'fix upstream wiring or resume a bounded search'
++print(f"{verdict} -> {next_action}: {evidence}")
++```
++
++Once `verdict == 'unattainable on this input'`, the tuning phase is over: run
++the pipeline once on the current configuration and write the report. Re-entering
++the tuner after this print is the exact behaviour this chapter exists to stop.
++
++## Step 3 — Report shape for unmet targets
++
++Every target appears in one table, with the achieved value over the full range
++and the specific data feature that prevents it. A limitation without a number
++and a timestamp is not a finding.
++
++```python
++def target_table(metrics, targets):
++    rows = []
++    for name, target in targets.items():
++        value = metrics[name]          # computed over the full evaluated range
++        row = {'metric': name, 'target': target, 'achieved': value,
++               'status': 'met' if satisfies(name, value, target) else 'not met'}
++        if row['status'] == 'not met':
++            row['cause'] = CAUSES[name]   # data feature, with its time window
++        rows.append(row)
++    return rows
++
++for r in target_table(metrics, targets):
++    print(f"{r['metric']:24s} target={r['target']:>8} "
++          f"achieved={r['achieved']:>8} {r['status']:8s} {r.get('cause','')}")
++```
++
++`CAUSES` entries name the mechanism quantitatively — the event's time window,
++the value the data reaches there, and the limit it violates — so the report
++stands as an argued finding rather than an excuse.
++
++## Verification
++
++```python
++table = target_table(metrics, targets)
++unmet = [r for r in table if r['status'] == 'not met']
++
++assert len(table) == len(targets), "a target is missing from the report table"
++assert all(r.get('cause') for r in unmet), (
++    "every unmet target needs a quantitative cause; re-run the feasibility test")
++assert all(metric_scope(results)[1] == 'full range' for _ in table), (
++    "achieved values must be over the full evaluated range")
++
++if any(r for r in unmet if not r.get('cause')):
++    raise SystemExit("expand CAUSES from the feasibility evidence, then re-report")
++print(f"reported {len(table)} targets, {len(unmet)} unattainable on this input")
++```
++
++If the scope assertion fires, recompute the achieved values over the complete
++range and regenerate the table — a not-met finding computed on a partial window
++is not reportable. If the report cannot be assembled because an artifact is
++missing, return to the pipeline sequencing chapter and run the absent phase
++first.
+--- before/yaml-config/SKILL.md
++++ after/yaml-config/SKILL.md
+@@ -34,6 +34,14 @@
+ with open('output.yaml', 'w') as f:
+     yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+ ```
++
++A hand-written or hand-edited config carries no provenance: nothing in the file
++records which tool computed its values, against which structure, or when. When
++a config file is the output of an earlier phase (a tuner, a calibration, a
++sweep), regenerate it by re-running that phase rather than patching the file
++in place — a patched file cannot be reproduced and survives structural changes
++it no longer matches. Discard-by-default is the safe choice: a config whose
++producing phase has not been re-run since the last upstream edit is stale.
+ 
+ ## Options
+ 
+@@ -78,3 +86,17 @@
+     result.update(loaded)
+     return result
+ ```
++
++For a generated config, prefer failing loudly over falling back to defaults: a
++missing tuning file that silently resolves to defaults means the downstream
++phase runs on values nobody chose, and the output still looks valid.
++
++## Common Pitfalls
++
++- **Carrying a generated config forward by inertia**: a tuning file written
++  before the last structural change is stale, and reading it produces a
++  simulation whose gains correspond to code that no longer exists. Re-run the
++  producing phase and overwrite.
++- **Hand-patching a generated value to fit**: editing the YAML to match the
++  current structure hides the fact that the producing phase disagrees with it;
++  the next regeneration discards the edit and the disagreement returns.

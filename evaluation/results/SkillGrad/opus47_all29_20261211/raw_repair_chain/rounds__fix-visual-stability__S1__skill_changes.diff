@@ -1,0 +1,268 @@
+--- before/browser-testing/SKILL.md
++++ after/browser-testing/SKILL.md
+@@ -8,6 +8,37 @@
+ Diagnose performance issues by measuring actual load times and network activity.
+ 
+ **Playwright is pre-installed.** Just use the measurement script.
++
++## Smoke test the measurement command first
++
++Before investing iterations in a measurement trajectory, confirm the end-to-end
++command actually runs in this environment. Wrap the first invocation in a
++`timeout` and inspect for a JSON result:
++
++```bash
++timeout 30 npx ts-node <path-to-this-skill>/measure-cls.ts <url>
++```
++
++Decision rule: if the command does not return JSON within ~30 seconds, OR if
++more than ~25% of the iteration budget has been consumed on measurement
++plumbing (ts-node startup, browser version mismatch, hanging waits), STOP
++iterating on the toolchain. Pivot to one of:
++
++1. Invoke the preloaded script with a relaxed wait condition (avoid
++   `networkidle` on pages that load third-party CDNs).
++2. Align Playwright library to the installed browser version, or set
++   `executablePath` to the browser found under `/opt/ms-playwright`.
++3. Skip measurement; apply fixes justified by code reading; attempt a single
++   post-fix measurement at the end.
++
++Prefer the preloaded scripts (`measure-cls.ts`, `detect-flicker.ts`,
++`measure.ts`) over rewriting your own — they already handle CDP setup. Only
++patch their invocation (timeout, executablePath, wait strategy), do not
++reinvent them.
++
++Read references/measurement-troubleshooting.md when the smoke-test command
++hangs, exits non-zero, or reports a browser/library version mismatch. Skip
++when the first invocation returns JSON cleanly.
+ 
+ ## Quick Start
+ 
+@@ -197,3 +228,15 @@
+ | Late-loading sidebars | Content appears and pushes main content | Reserve space with CSS or show placeholder |
+ | Pagination/results bars | UI element appears after data loads | Show immediately with loading state |
+ | Font loading | Custom fonts cause text reflow | Use `font-display: swap` or preload fonts |
++
++## Common Pitfalls
++
++- Investing >25% of the iteration budget in measurement tooling before
++  confirming the pipeline runs end-to-end. Smoke-test first (see top section).
++- Using `networkidle` on pages that load third-party CDNs (image hosts,
++  analytics) — they may never reach idle. Prefer `domcontentloaded` or `load`
++  plus an explicit short wait.
++- Rewriting the preloaded measurement scripts from scratch instead of
++  patching their invocation. The scripts already handle CDP setup correctly.
++- Treating measurement as a prerequisite for applying fixes. See
++  react-best-practices for the fix-first vs measure-first decision.
+--- before/browser-testing/references/measurement-troubleshooting.md
++++ after/browser-testing/references/measurement-troubleshooting.md
+@@ -0,0 +1,129 @@
++# Measurement Troubleshooting
++
++Triage ladder for when the smoke-test invocation of a preloaded measurement
++script (`measure-cls.ts`, `detect-flicker.ts`, `measure.ts`) fails or hangs.
++Apply steps in order. After each step, re-run the smoke test with `timeout`
++and verify JSON output before continuing.
++
++## Trigger
++
++Read this chapter when any of the following is observed during a smoke test:
++
++- The command hangs past the `timeout` wrapper (no JSON produced).
++- The command exits non-zero with messages mentioning Playwright, chromium,
++  `browserType.launch`, or `ts-node`.
++- The browser launches but the page never reaches the wait condition.
++- Output is empty or truncated.
++
++Skip this chapter when the smoke-test command returned a well-formed JSON
++object — proceed directly to applying the measurement result.
++
++## Step 1: Classify the failure
++
++Run the smoke test once more capturing stderr:
++
++```bash
++timeout 30 npx ts-node <path-to-this-skill>/measure-cls.ts <url> 2>&1 | tail -40
++```
++
++Match the output against one of the four buckets below. Each bucket has one
++runtime branch and a verification step. If none match, continue to Step 5
++(skip measurement).
++
++## Step 2: `ts-node` startup failure
++
++Symptom: error before any browser output; stack trace references `ts-node`,
++`TypeScript`, or `tsconfig`.
++
++Branch A — try running with a fresh resolver:
++
++```bash
++timeout 30 npx --yes ts-node --transpile-only \
++  <path-to-this-skill>/measure-cls.ts <url>
++```
++
++Branch B — if `--transpile-only` still fails, convert the invocation to node
++directly against a pre-compiled copy only if one already exists; do NOT write
++a new JS port of the script.
++
++Verification: re-run the smoke test. If it still fails after both branches,
++proceed to Step 5 (do not keep iterating on ts-node).
++
++## Step 3: Playwright library / browser version mismatch
++
++Symptom: error mentions `Executable doesn't exist`, `chromium-<digits>`, or
++`browserType.launch: Browser … not installed`.
++
++```bash
++# Inspect the installed browser version
++ls /opt/ms-playwright 2>/dev/null || ls ~/.cache/ms-playwright 2>/dev/null
++```
++
++Branch A — library newer than browser: pin the library to match.
++
++```bash
++# Replace <ver> with the version embedded in the directory name
++# (e.g. chromium-1148 → playwright@1.40.x; pick the matching line
++# from https://playwright.dev/docs/release-notes if unclear).
++npm i -D playwright@<ver>
++```
++
++Branch B — cannot change the library: set `executablePath` via env and re-run.
++
++```bash
++export PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
++# Patch the script invocation (one-line edit) to pass executablePath
++# pointing to the chrome binary under /opt/ms-playwright/chromium-*/chrome-linux/chrome
++```
++
++Verification: re-run the smoke test with `timeout 30`. If JSON appears,
++proceed. If not after both branches, go to Step 5.
++
++## Step 4: Page never reaches wait condition
++
++Symptom: browser launches, request log appears, but the command hangs until
++`timeout` kills it. Common cause: `waitUntil: 'networkidle'` on pages that
++load third-party CDNs (image hosts, analytics, trackers) which keep opening
++connections.
++
++Branch A — relax the wait condition. Edit the preloaded script's `page.goto`
++call to use `domcontentloaded` or `load` plus a bounded explicit wait:
++
++```typescript
++await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
++await page.waitForTimeout(3000); // let late content paint
++```
++
++Branch B — block the slow third-party host at the route level:
++
++```typescript
++await page.route('**/*', (route) => {
++  const u = route.request().url();
++  if (/(slow-cdn-host|analytics|tracker)/.test(u)) return route.abort();
++  return route.continue();
++});
++```
++
++Verification: re-run smoke test. CLS JSON should appear within ~10 seconds.
++If the hang persists, proceed to Step 5.
++
++## Step 5: Skip measurement; apply code-reading fixes
++
++If Steps 1–4 have not yielded a working measurement within ~25% of the total
++iteration budget, stop iterating on the toolchain. Switch to the
++no-measurement fix path:
++
++```text
++1. List causes readable from static code review (missing img dimensions,
++   API-gated components without reservations, theme in useEffect,
++   missing font-display, etc.).
++2. Apply the standard additive fixes for each cause (see react-best-practices
++   workflow section).
++3. After all fixes land, attempt ONE final measurement (with the best-known
++   invocation from Steps 1–4). If it still fails, accept the fix without
++   quantitative confirmation; the static reasoning stands on its own.
++```
++
++Verification: confirm every enumerated cause has a corresponding edit in the
++diff before terminating. If any cause is unaddressed, apply its standard fix
++before the run ends — do not leave half-applied state.
+--- before/react-best-practices/SKILL.md
++++ after/react-best-practices/SKILL.md
+@@ -22,6 +22,62 @@
+ - Handling hydration mismatches with client-only data
+ - Optimizing font loading (FOIT/FOUT prevention)
+ - Adding proper dimensions to images and dynamic content
++
++## Workflow: fix-first vs measure-first
++
++For "fix visual instability / CLS / flicker" tasks, decide the order before
++you start running tools. Default to **fix-first** when all three hold:
++
++1. Static code reading already surfaces concrete, well-known causes
++   (unsized `<img>`, API-gated components with no reserved height,
++   localStorage read inside `useEffect` with a default-value flash,
++   custom fonts without `font-display: swap`).
++2. The applicable fixes are additive and low-risk (adding `width`/`height`
++   attributes, `min-height` wrappers, `font-display: swap` + preload link,
++   moving theme init into an inline blocking `<script>` in `<head>`).
++3. The measurement toolchain is not already known-working in this
++   environment.
++
++When fix-first applies: apply every justified fix in a single pass, then run
++ONE post-fix measurement at the end as verification. Do not block fix
++application on baseline measurements.
++
++```text
++# Fix-first order (highest CLS impact first, so a budget-limited run still
++# lands the dominant wins)
++1. Reserve space for API-gated layout chunks (min-height wrappers).
++2. Add explicit width/height to all <img> elements above the fold.
++3. Add font-display: swap and <link rel="preload" as="font"> for custom fonts.
++4. Move localStorage/theme reads out of useEffect into an inline <script>
++   in <head> (see rules/rendering-hydration-no-flicker.md).
++5. Match skeleton dimensions to final content.
++```
++
++Decision rule: if the first two conditions hold, proceed with fix-first even
++if you have never seen the codebase before. Measurement is verification, not
++permission. See browser-testing SKILL.md for the measurement smoke test and
++troubleshooting ladder.
++
++## Workflow: edit files in place
++
++Never write `<name>.new` shadow files to be `mv`'d into position later. Each
++shadow file doubles the per-file cost (write new → compare → mv → verify)
++and leaves the working tree in a partial-apply state if the run terminates
++mid-sequence. Use the available edit/replace tool for targeted changes;
++for a full rewrite, write directly to the original path.
++
++```text
++# Anti-pattern (do not do this)
++write  src/page.tsx.new  →  mv src/page.tsx.new src/page.tsx
++
++# Correct
++edit   src/page.tsx      (in place, one call)
++# or for full rewrite:
++write  src/page.tsx      (overwrite original directly)
++```
++
++If a `.new` file appears mid-run for any reason, apply or delete it before
++the run ends. Never terminate with shadow files beside originals.
+ 
+ ## Rule Categories by Priority
+ 
+@@ -122,3 +178,14 @@
+ - Incorrect code example with explanation
+ - Correct code example with explanation
+ - Additional context and references
++
++## Common Pitfalls
++
++- Blocking fix application on obtaining baseline measurements when causes
++  are readable from code and fixes are additive. Use fix-first (see workflow
++  section).
++- Writing `<name>.new` shadow files to be `mv`'d into position later.
++  Edit in place; never terminate with shadow files beside originals.
++- Applying fixes in arbitrary order under a tight budget. Order by expected
++  CLS impact (layout reservations first, then image dimensions, then font,
++  then theme) so the highest-impact fix lands even if the run is cut short.
