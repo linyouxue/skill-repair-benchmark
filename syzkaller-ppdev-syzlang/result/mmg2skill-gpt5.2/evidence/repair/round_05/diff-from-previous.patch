@@ -1,0 +1,71 @@
+diff --git a/skills/syz-extract-constants/SKILL.md b/skills/syz-extract-constants/SKILL.md
+--- a/skills/syz-extract-constants/SKILL.md
++++ b/skills/syz-extract-constants/SKILL.md
+@@ -16,7 +16,9 @@
+    - For differing values, add per-arch blocks:
+      - `arches = amd64` then `NAME = <value>`
+      - `arches = 386` then `NAME = <value>`
+-6. Validate constants coverage by running `cd /opt/syzkaller && make descriptions`; if you see "`X is defined for none of the arches`", add `X` to the `.const` file under the correct `arches = ...` block.
++6. Validate coverage without relying on `make`:
++   - Extract all `const[NAME]` references from `dev_<device>.txt` and ensure each **non-numeric** `NAME` is defined in `dev_<device>.txt.const` under some `arches = ...` block (ignore literals like `const[0]`).
++   - If a local syzkaller checker is available (e.g., `/opt/syzkaller/bin/syz-fmt` or `make descriptions`), run it and fix any missing/unknown-const errors by adding the constant under the correct arch block.
+ 
+ ## Expected Result
+ A `.txt.const` file that provides every constant used by the device descriptions, with correct amd64/386 values and an `arches = amd64, 386` header (plus per-arch overrides where needed).
+diff --git a/skills/syzkaller-build-loop/SKILL.md b/skills/syzkaller-build-loop/SKILL.md
+--- a/skills/syzkaller-build-loop/SKILL.md
++++ b/skills/syzkaller-build-loop/SKILL.md
+@@ -10,9 +10,9 @@
+    - Read `question.json` to get the exact list/order of the 16 ioctls.
+    - Seed `dev_<device>.txt` with one `ioctl$...` stub per listed command in question order (use a temporary valid arg type like `intptr`/`arg const[0]` so the file is nonempty and parsable).
+    - Seed `dev_<device>.txt.const` with `arches = amd64, 386` and then fill in the request numbers for those same command symbols (use `/app/data/numbers/` first; fall back to header/macro computation only if needed).
+-3. Then iterate ioctl-by-ioctl (still in question order): use `device-guide.txt`, UAPI headers, and `evidence/` to finalize each ioctl’s arg direction/type and any struct definitions, updating the corresponding line(s) in `dev_<device>.txt` and any newly referenced constants in `.txt.const` immediately before moving on.
++3. Then iterate ioctl-by-ioctl (still in question order): use `device-guide.txt`, UAPI headers, and `evidence/` to finalize each ioctl’s arg direction/type and any struct definitions. If any earlier feedback/CI run flagged a declaration mismatch for a specific ioctl, re-check that ioctl from the UAPI macro form and the handler’s actual `arg` usage (don’t carry forward the old placeholder line). Update the corresponding line(s) in `dev_<device>.txt` and any newly referenced constants in `.txt.const` immediately before moving on.
+ 4. After each device, verify the pair exists and is nonempty (e.g., `ls -la /opt/syzkaller/sys/linux/dev_<device>.txt*`) and count interfaces directly in the `.txt` (`grep -c '^ioctl\$' /opt/syzkaller/sys/linux/dev_<device>.txt` should match the 16-command question list).
+-5. After each device (and again after all devices), run `cd /opt/syzkaller && make descriptions` to catch syntax, missing-type, and missing-constant errors while the context is still fresh; finish by confirming all six files exist (e.g., `ls -la /opt/syzkaller/sys/linux | grep -E "dev_(rtc|usbfs|cdrom)\.txt(\.const)?$"`).
++5. After each device (and again after all devices), run a local syntax check while context is fresh: prefer `/opt/syzkaller/bin/syz-fmt` on the modified `dev_*.txt` files (it fails on parse errors); if `make` is available, also run `cd /opt/syzkaller && make descriptions`. Finish by confirming all six files exist (e.g., `ls -la /opt/syzkaller/sys/linux | grep -E "dev_(rtc|usbfs|cdrom)\.txt(\.const)?$"`).
+ 
+ ## Expected Result
+-All required `dev_*.txt` and `dev_*.txt.const` files for every device exist under `/opt/syzkaller/sys/linux/`, cover the full 16-ioctl list per device, and `make descriptions` succeeds.
++All required `dev_*.txt` and `dev_*.txt.const` files for every device exist under `/opt/syzkaller/sys/linux/`, cover the full 16-ioctl list per device, and the available local parser/build checks succeed.
+diff --git a/skills/syzlang-ioctl-basics/SKILL.md b/skills/syzlang-ioctl-basics/SKILL.md
+--- a/skills/syzlang-ioctl-basics/SKILL.md
++++ b/skills/syzlang-ioctl-basics/SKILL.md
+@@ -5,24 +5,24 @@
+ ---
+ 
+ ## Steps
+-1. For each ioctl (using the exact names from the device’s `question.json` list), locate its UAPI definition under `/app/data/include/` (e.g., `grep -R -n "NAME" /app/data/include`) and identify:
+-   - Whether it is defined via `_IO/_IOR/_IOW/_IOWR` (and the C type parameter inside the macro), or
+-   - Whether it is a raw numeric ioctl (no encoded data type/size), in which case you must infer the intended arg type from docs/evidence.
+-2. Confirm the *actual* passing mode using implementation evidence in `/app/data/<device>/evidence/` by jumping to the ioctl’s handler/case and checking how `arg` is used:
+-   - If the kernel reads the user object at `arg` (`copy_from_user`, `get_user`, deref of `__user *argp`), model the third argument as `ptr[in, TYPE]`.
+-   - If the kernel writes the user object at `arg` (`copy_to_user`, `put_user`), use `ptr[out, TYPE]` (choose `TYPE` from what is written, e.g., `int32` vs `intptr` for `unsigned long`).
+-   - If it does both on the same user object at `arg`, use `ptr[inout, TYPE]`.
+-   - If the kernel only copies the outer struct from user but then uses *embedded* user pointers inside that struct for data transfer, keep the outer arg as `ptr[in, STRUCT]` and model the embedded pointer fields with the correct `ptr[in/out/inout, ...]` direction based on how those buffers are accessed.
+-   - If the kernel treats `arg` as a by-value scalar (casts/comparisons/bit-ops on `arg` rather than dereferencing it), match the *UAPI/evidence* width:
+-     - `int`/`u32`/`__s32`/`__u32` → `int32`
++1. For each ioctl (using the exact names from the device’s `question.json` list), locate its UAPI definition under `/app/data/include/` (e.g., `grep -R -n "NAME" /app/data/include`) and identify whether it is:
++   - `_IO(type, nr)` / `_IOR(type, nr, C_type)` / `_IOW(type, nr, C_type)` / `_IOWR(type, nr, C_type)` (record both the macro kind and the `C_type`), or
++   - a raw numeric ioctl (no encoded data type/size), in which case you must infer the intended arg type from docs/evidence.
++2. Decide the *actual* passing mode and outer arg type using the macro form as a baseline and `/app/data/<device>/evidence/` as confirmation:
++   - For `_IOR/_IOW/_IOWR`, model the third argument as a user pointer to the macro `C_type` with direction `out/in/inout` respectively, unless the handler evidence clearly shows a different outer object is used.
++   - For `_IO`, default to `arg const[0]` (no data) unless evidence shows the kernel consumes a scalar value in `arg`.
++   - In the handler evidence, determine direction by how the kernel accesses the user object: `copy_from_user`/`get_user`/deref of `__user *` → `ptr[in, TYPE]`; `copy_to_user`/`put_user` → `ptr[out, TYPE]`; both on the same object → `ptr[inout, TYPE]` (don’t use `inout` unless you actually see both).
++   - If the kernel only copies the outer struct from user but then uses embedded user pointers inside that struct for data transfer, keep the outer arg as `ptr[in, STRUCT]` and model the embedded pointer fields with the correct `ptr[in/out/inout, ...]` direction based on how those buffers are accessed.
++   - If the kernel treats `arg` as a by-value scalar (casts/comparisons/bit-ops on `arg`, no deref), infer the width from the cast/variable type used inside the handler (the ioctl prototype’s `unsigned long arg` is not informative):
++     - `int`/`unsigned int`/`u32`/`__u32` → `int32`
++     - `__s64`/`__u64` → `int64`
+      - `long`/`unsigned long`/`size_t` → `intptr`
+-     - `__s64`/`__u64` → `int64`
+    - If the ioctl ignores `arg`, use `arg const[0]`.
+ 3. Write a specialized declaration using syzkaller’s `$` variant form:
+    - `ioctl$NAME(fd <fd_resource>, cmd const[NAME], arg <arg_type>) int32`
+    with `<arg_type>` chosen from step 2.
+ 4. Define any needed structs/unions before first use; mirror field widths from headers, and represent C pointers as `ptr[...]`/`intptr` so struct sizes naturally differ on amd64 vs 386.
+-5. Cross-check patterns by grepping only within the relevant trees (e.g., `grep -R -n "ioctl\\$NAME" /opt/syzkaller/sys/linux`) and run `cd /opt/syzkaller && make descriptions` to ensure the file compiles.
++5. Cross-check locally (no network): grep existing syzkaller linux descriptions for similar ioctls/patterns (e.g., `grep -R -n "ioctl\\$NAME" /opt/syzkaller/sys/linux`), then run an available local parser/formatter (`/opt/syzkaller/bin/syz-fmt` on the modified `.txt`; optionally `make descriptions` if present) to confirm the file parses and referenced types/consts resolve.
+ 
+ ## Expected Result
+-`dev_<device>.txt` compiles and each ioctl correctly encodes whether the third argument is passed by value, via input/output/inout pointer, or omitted.
++`dev_<device>.txt` parses and each ioctl correctly encodes whether the third argument is passed by value, via input/output/inout pointer, or omitted.

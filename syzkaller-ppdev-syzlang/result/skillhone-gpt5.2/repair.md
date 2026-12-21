@@ -37,9 +37,9 @@
 
 ## 冻结后的正式结果
 
-冻结版在四组各独立联跑 3 次，其中训练组 `group_00` 三次为 84、84、83（均值 79.68%，样本标准差 0.55 个百分点）。三个泛化组等权平均 **75.16%**，正式修订 Baseline 为 72.61%，平均增益 **+2.55 个百分点**；三组并计 **813/1089（74.66%）**，正式 Baseline 为 795/1089（73.00%）。
+冻结版在四组各独立联跑 3 次，其中训练组 `group_00` 三次为 84、84、83（均值 79.68%，样本标准差 0.55 个百分点）。三个泛化组等权平均 **75.16%**，Baseline 为 72.61%，平均增益 **+2.55 个百分点**；三组并计 **813/1089（74.66%）**，Baseline 为 795/1089（73.00%）。
 
-历史 2026-12-10 原始 Baseline 等权 61.58%、SkillHone 历史 75.16%、差值 +13.58 pp 仅保留作历史对照；正式增益从修订后的原始分数重新计算，见 [corrected baseline](../../evaluation/results/joint/corrected-20261221/README.md)。[训练组汇总](README.md) · [逐次泛化结果](../../evaluation/results/methods/skillhone-gpt5.2/README.md)
+Baseline 三次正确数与泛化指标见 [三设备联跑 Baseline](../../evaluation/results/joint/README.md)。[训练组汇总](README.md) · [逐次泛化结果](../../evaluation/results/methods/skillhone-gpt5.2/README.md)
 
 ## 证据核验
 

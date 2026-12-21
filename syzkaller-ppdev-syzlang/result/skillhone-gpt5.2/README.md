@@ -20,10 +20,8 @@
 - 两条原始异常尝试（原 `group_01` 第 2 次只预告下一步后结束、原 `group_03` 第 2 次输出纯文本工具调用后结束）已单独归档，保留原身份、轨迹、0 分原件、隔离原因与替换映射，不计入最终 12 次统计：[隔离证据](evidence/isolated_attempts/README.md)、[机读索引](evidence/isolated_attempts/index.json)。
 - 五轮训练与冻结终评共 16 条独立原生 `results.jsonl`（训练第 1 轮即冻结版 `group_00` 第 1 次，只计一次）均已补齐并无损 XZ 压缩；12 次冻结终评 + 4 条未入选训练轮的 `results.jsonl.xz` 与原始轨迹、答案、官方评分一并保留。
 
-## 冻结后的正式结果（相对修订 Baseline）
+## 冻结后的正式结果
 
-冻结版四组各三次联跑共 **12/12 次有效**。三个泛化组等权平均 **75.16%**；正式修订 Baseline 为 **72.61%**，平均增益 **+2.55 个百分点**。三组并计 **813/1089（74.66%）**，正式 Baseline 为 795/1089（73.00%），并计增益 **+1.65 个百分点**。
+冻结版四组各三次联跑共 **12/12 次有效**。三个泛化组等权平均 **75.16%**；Baseline 为 **72.61%**，平均增益 **+2.55 个百分点**。三组并计 **813/1089（74.66%）**，Baseline 为 795/1089（73.00%），并计增益 **+1.65 个百分点**。
 
-> 历史对照：2026-12-10 历史 Baseline 的等权分数 61.58%、SkillHone 历史结果 75.16% 与差值 +13.58 pp 仅保留作历史对照；正式增益以修订后的 [Baseline 索引](../../evaluation/results/joint/corrected-20261221/README.md) 重新计算。历史原件与旧 ID、0 分记录永久保留在 [joint 历史档案](../../evaluation/results/joint/README.md)。
-
-[四组成绩对照](../../evaluation/results/README.md) · [逐次索引](../../evaluation/results/methods/skillhone-gpt5.2/runs.csv) · [轨迹核验表](../../evaluation/results/methods/skillhone-gpt5.2/audit.csv)
+[四组成绩对照](../../evaluation/results/README.md) · [三设备联跑 Baseline](../../evaluation/results/joint/README.md) · [逐次索引](../../evaluation/results/methods/skillhone-gpt5.2/runs.csv) · [轨迹核验表](../../evaluation/results/methods/skillhone-gpt5.2/audit.csv)
