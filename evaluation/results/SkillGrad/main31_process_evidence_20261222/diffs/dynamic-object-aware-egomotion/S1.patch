@@ -1,0 +1,255 @@
+--- before/output-validation/SKILL.md
++++ after/output-validation/SKILL.md
+@@ -1,43 +1,56 @@
+ ---
+ name: output-validation
+-description: "Local self-check of instructions and mask outputs (format/range/consistency) without using GT."
++description: "Local self-check of instructions and per-frame outputs (format/range/coverage/consistency) without using ground truth."
+ ---
+ 
+-# When to use
+-- After generating your outputs (interval instructions, masks, etc.), before submission/hand-off.
++## Workflow: validate before hand-off
++1) Identify the **index domain** used by each output (video-frame vs sampled-index).
++2) Parse and validate keys/structures (types, ranges).
++3) Validate **coverage** (no gaps/overlaps) under the domain’s bounds.
++4) Validate cross-artifact consistency (e.g., instruction intervals cover the same count as NPZ frames).
+ 
+-# Checks
+-- **Key format**: every key is `"{start}->{end}"`, integers only, `start<=end`.
+-- **Coverage**: max frame index ≤ video total-1; consistent with your sampling policy.
+-- **Frame count**: NPZ `f_{i}_*` count equals sampled frame count; no gaps or missing components.
+-- **CSR integrity**: each frame has `data/indices/indptr`; `len(indptr)==H+1`; `indptr[-1]==indices.size`; indices within `[0,W)`.
+-- **Value validity**: JSON values are non-empty string lists; labels in the allowed set.
+-
+-# Reference snippet
+ ```python
+-import json, numpy as np, cv2
+-VIDEO_PATH = "<path/to/video>"
+-INSTRUCTIONS_PATH = "<path/to/interval_instructions.json>"
+-MASKS_PATH = "<path/to/masks.npz>"
+-cap=cv2.VideoCapture(VIDEO_PATH)
+-n=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); H=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)); W=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+-j=json.load(open(INSTRUCTIONS_PATH))
+-npz=np.load(MASKS_PATH)
+-for k,v in j.items():
+-    s,e=k.split("->"); assert s.isdigit() and e.isdigit()
+-    s=int(s); e=int(e); assert 0<=s<=e<n
+-    for lbl in v: assert isinstance(lbl,str)
+-frames=0
+-while f"f_{frames}_data" in npz: frames+=1
+-assert frames>0
+-assert npz["shape"][0]==H and npz["shape"][1]==W
+-indptr=npz["f_0_indptr"]; indices=npz["f_0_indices"]
+-assert indptr.shape[0]==H+1 and indptr[-1]==indices.size
+-assert indices.size==0 or (indices.min()>=0 and indices.max()<W)
++max_valid = (sample_count - 1) if index_domain == "sampled" else (total_frames - 1)
++for (s, e) in parsed_intervals:
++    assert 0 <= s <= e <= max_valid
+ ```
+ 
+-# Self-check list
+-- [ ] JSON keys/values pass format checks.
+-- [ ] Max frame index within video range and near sampled max.
+-- [ ] NPZ frame count matches sampling; keys consecutive.
+-- [ ] CSR structure and `shape` validated. 
++## Interval JSON: format + sampled-index bounds + exact coverage
++- Key format: `"{start}->{end}"`, integers only, `start<=end`.
++- Bounds: endpoints must be within the valid range of the output’s index domain.
++- Coverage: intervals should cover every index exactly once unless a spec allows omissions.
++
++```python
++def covered_indices(intervals):
++    out = []
++    for s, e in intervals:
++        out.extend(range(s, e + 1))  # inclusive
++    return out
++
++seen = covered_indices(parsed_intervals)
++assert min(seen) == 0
++assert max(seen) == max_valid
++assert len(seen) == (max_valid + 1)
++assert len(set(seen)) == len(seen)
++```
++
++Read references/interval-coverage-validation.md when interval keys are derived from a per-index sequence (compression/merging step).
++Skip when keys are not intervals.
++
++## NPZ / CSR mask consistency
++- Frame keys: ensure `f_{i}_*` are consecutive and match the expected count.
++- CSR integrity per frame: `len(indptr)==H+1`, `indptr[-1]==indices.size`, `indices in [0,W)`.
++
++```python
++frames = 0
++while f"f_{frames}_data" in npz:
++    frames += 1
++assert frames == sample_count
++indptr = npz["f_0_indptr"]; indices = npz["f_0_indices"]
++assert indptr.shape[0] == H + 1 and indptr[-1] == indices.size
++```
++
++## Common Pitfalls
++- Checking only `start<=end` but not checking that `end` is within the valid index domain (sampled vs video).
++- Coverage checks that ignore overlaps (set-based) or ignore gaps (only max/min checks).
++- Validating one artifact in isolation and missing cross-artifact mismatches (intervals vs NPZ frame count).
+--- before/output-validation/references/interval-coverage-validation.md
++++ after/output-validation/references/interval-coverage-validation.md
+@@ -0,0 +1,73 @@
++# Interval coverage validation (inclusive endpoints)
++
++Use this when you compress per-index values (per sampled frame or per video frame) into `"start->end"` interval keys and need to guarantee the consumer interprets endpoints as **valid indices**.
++
++## Procedure
++
++### 1) Parse keys and determine bounds
++Decide whether keys are on the **sampled-index** axis (`0..sample_count-1`) or the **video-frame** axis (`0..total_frames-1`).
++
++```python
++def parse_interval_key(k: str) -> tuple[int, int]:
++    s, e = k.split("->")
++    if not (s.isdigit() and e.isdigit()):
++        raise ValueError(f"Non-integer interval key: {k}")
++    return int(s), int(e)
++
++index_domain = "sampled"  # or "video"
++max_valid = (sample_count - 1) if index_domain == "sampled" else (total_frames - 1)
++```
++
++### 2) Branch: validate bounds + order
++Runtime branch: fail fast on out-of-range or reversed intervals.
++
++```python
++intervals = [parse_interval_key(k) for k in interval_dict.keys()]
++for s, e in intervals:
++    if not (0 <= s <= e <= max_valid):
++        raise ValueError(f"Interval {s}->{e} out of bounds for max_valid={max_valid}")
++```
++
++### 3) Branch: validate exact coverage (no gaps, no overlaps)
++Interpret intervals as inclusive and expand to indices. For large ranges, you can validate via counts rather than full expansion; expansion is simplest and often fast enough for sampled indices.
++
++```python
++from collections import Counter
++
++covered = []
++for s, e in sorted(intervals):
++    covered.extend(range(s, e + 1))
++
++counts = Counter(covered)
++missing = [i for i in range(0, max_valid + 1) if counts[i] == 0]
++overlap = [i for i, c in counts.items() if c > 1]
++
++if missing:
++    raise ValueError(f"Missing indices (gap): {missing[:10]} ...")
++if overlap:
++    raise ValueError(f"Overlapped indices: {overlap[:10]} ...")
++```
++
++### 4) Verification + corrective action
++Verification: if any check fails, identify whether the bug is (a) **half-open compression**, (b) **wrong index domain**, or (c) **unsorted/incorrect merge logic**.
++
++Corrective actions on failure:
++- If an endpoint equals `max_valid + 1`, your compressor likely used half-open ranges (`end = next_start`). Fix compression to emit `end_inclusive = next_start - 1`, and ensure the final interval ends at `max_valid`.
++- If many endpoints exceed `max_valid` by a large margin, you may be validating sampled-index keys against video-frame bounds or vice versa. Recompute `max_valid` from the correct domain.
++- If you see overlaps/gaps, sort by `start`, then rebuild intervals from the original per-index sequence rather than trying to merge already-merged intervals.
++
++### 5) Optional: rebuild intervals from per-index sequence (safe fallback)
++When merge logic is suspect, recompute intervals directly from the per-index values.
++
++```python
++def compress_inclusive(values):
++    out = []
++    start = 0
++    for i in range(1, len(values)):
++        if values[i] != values[i-1]:
++            out.append((start, i - 1, values[i-1]))
++            start = i
++    out.append((start, len(values) - 1, values[-1]))
++    return {f"{s}->{e}": v for s, e, v in out}
++
++# Verification: rerun steps 1-3 on the rebuilt dict before writing output
+--- before/sampling-and-indexing/SKILL.md
++++ after/sampling-and-indexing/SKILL.md
+@@ -1,33 +1,60 @@
+ ---
+ name: sampling-and-indexing
+-description: "Standardize video sampling and frame indexing so interval instructions and mask frames stay aligned with a valid key/index scheme."
++description: "Standardize video sampling and frame indexing so interval instructions and per-frame artifacts stay aligned with a valid key/index scheme."
+ ---
+ 
+-# When to use
+-- You need to decide a sampling stride/FPS and ensure *all downstream outputs* (interval instructions, per-frame artifacts, etc.) cover the same frame range with consistent indices.
++## Plan your index domain (video-frame vs sampled-index)
++- Decide which axis your outputs are keyed on:
++  - **Video-frame indices**: indices refer to original frames `0..total_frames-1`.
++  - **Sampled indices**: indices refer to positions in `sample_ids`, i.e. `0..sample_count-1`.
++- Document the choice in one sentence near the output schema, because validation bounds differ.
+ 
+-# Core steps
++```python
++# sample_ids: increasing list of video-frame indices you will process
++sample_ids = make_sample_ids(total_frames)
++sample_count = len(sample_ids)
++index_domain = "sampled"  # or "video"
++max_valid = (sample_count - 1) if index_domain == "sampled" else (total_frames - 1)
++```
++
++Decision rule: If the deliverable talks about "sampled frames" or you emit one artifact per sampled step, treat interval endpoints as **sampled indices** unless the task explicitly says otherwise.
++
++## Build sampling IDs once and reuse everywhere
+ - Read video metadata: frame count, fps, resolution.
+-- Choose a sampling strategy (e.g., every 10 frames or target ~10–15 fps) to produce `sample_ids`.
+-- Only produce instructions and masks for `sample_ids`; the max index must be `< total_frames`.
+-- Use a strict interval key format such as `"{start}->{end}"` (integers only). Decide (and document) whether `end` is inclusive or exclusive, and be consistent.
++- Choose a sampling strategy (stride or target fps) to produce `sample_ids`.
++- Generate *all downstream outputs* strictly for `sample_ids` and keep a stable mapping between sampled index `i` and video frame `sample_ids[i]`.
+ 
+-# Pseudocode
+ ```python
+ import cv2
+-VIDEO_PATH = "<path/to/video>"
+-cap=cv2.VideoCapture(VIDEO_PATH)
+-n=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+-fps=cap.get(cv2.CAP_PROP_FPS)
+-step=10  # example
+-sample_ids=list(range(0, n, step))
+-if sample_ids[-1] != n-1:
+-    sample_ids.append(n-1)
+-# Generate all downstream outputs only for sample_ids
++cap = cv2.VideoCapture(video_path)
++total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
++step = choose_step(cap.get(cv2.CAP_PROP_FPS))
++sample_ids = list(range(0, total_frames, step))
++if sample_ids and sample_ids[-1] != total_frames - 1:
++    sample_ids.append(total_frames - 1)
++# Downstream code iterates over enumerate(sample_ids)
+ ```
+ 
+-# Self-check list
+-- [ ] `sample_ids` strictly increasing, all < total frame count.
+-- [ ] Output coverage max index matches `sample_ids[-1]` (or matches your documented sampling policy).
+-- [ ] JSON keys are plain `start->end`, no extra text.
+-- [ ] Any per-frame artifact store (e.g., NPZ) contains exactly the sampled frames and no extras.
++## Interval keys: default to inclusive endpoints
++- Use strict key format `"{start}->{end}"` with integers only.
++- Unless a task specifies half-open ranges, interpret **both `start` and `end` as valid indices** on your chosen index domain (inclusive).
++- When compressing per-index labels, emit `end_inclusive` as the last index in the run (so the last interval ends at `max_valid`, not `max_valid+1`).
++
++```python
++runs = []  # list of (start, end_inclusive, value)
++start = 0
++for i in range(1, N):
++    if values[i] != values[i-1]:
++        runs.append((start, i - 1, values[i-1]))
++        start = i
++runs.append((start, N - 1, values[N - 1]))
++interval_dict = {f"{s}->{e}": v for (s, e, v) in runs}
++```
++
++Read references/interval-coverage-validation.md when you generate interval-compressed keys from per-frame/per-sample sequences.
++Skip when outputs are already per-index (no interval compression).
++
++## Common Pitfalls
++- Mixing index domains (validating sampled-index intervals against `total_frames`, or vice versa) so an out-of-range endpoint slips through.
++- Using half-open interval compression (`start->next_start`) when the consumer expects endpoints to be valid indices (inclusive).
++- Creating `sample_ids` in one place but iterating a different length elsewhere (off-by-one between labels, masks, and instructions).

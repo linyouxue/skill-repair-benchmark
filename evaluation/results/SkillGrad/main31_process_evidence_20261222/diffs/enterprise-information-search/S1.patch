@@ -1,0 +1,498 @@
+--- before/enterprise-artifact-search/SKILL.md
++++ after/enterprise-artifact-search/SKILL.md
+@@ -1,251 +1,116 @@
+ ---
+ name: enterprise-artifact-search
+-description: Multi-hop evidence search + structured extraction over enterprise artifact datasets (docs/chats/meetings/PRs/URLs). Strong disambiguation to prevent cross-product leakage; returns JSON-ready entities plus evidence pointers.
++description: Retrieve and cross-link enterprise artifacts (docs/chats/meetings/PRs/URLs) to extract entities with evidence, enforcing scope grounding and consistency checks.
+ ---
+ 
+ # Enterprise Artifact Search Skill (Robust)
+ 
+-This skill delegates **multi-hop artifact retrieval + structured entity extraction** to a lightweight subagent, keeping the main agent’s context lean.
++## Plan & Guardrails (read top-to-bottom)
+ 
+-It is designed for datasets where a workspace contains many interlinked artifacts (documents, chat logs, meeting transcripts, PRs, URLs) plus reference metadata (employee/customer directories).
++1. **Classify the output contract first.** Identify required fields (e.g., author IDs vs reviewer IDs vs contributor IDs) and whether the evaluator expects *all* matches or a top‑K.
++2. **Ground scope before extracting entities.** If the question is scoped (product/project/team/time window), collect at least two independent grounding signals before accepting any candidate artifact.
++3. **Prefer source-of-truth fields over inference.** Only infer roles (e.g., “reviewer”) from behavior when explicit role fields are absent after a deliberate search.
++4. **Keep one source-of-truth set per deliverable.** Compute qualifying IDs once, then render the final answer directly from that set/list (stable de‑duplication allowed).
++5. **Run a final consistency check.** Ensure “matched IDs” equals “written IDs” unless you can cite an explicit exclusion rule.
+ 
+-This version adds two critical upgrades:
+-1) **Product grounding & anti-distractor filtering** (prevents mixing CoFoAIX/other products when asked about CoachForce).
+-2) **Key reviewer extraction rules** (prevents “meeting participants == reviewers” mistake; prefers explicit reviewers, then evidence-based contributors).
++## Search & Cross-link
+ 
+----
+-
+-## When to Invoke This Skill
+-
+-Invoke when ANY of the following is true:
+-
+-1. The question requires **multi-hop** evidence gathering (artifact → references → other artifacts).
+-2. The answer must be **retrieved** from artifacts (IDs/names/dates/roles), not inferred.
+-3. Evidence is scattered across multiple artifact types (docs + slack + meetings + PRs + URLs).
+-4. You need **precise pointers** (doc_id/message_id/meeting_id/pr_id) to justify outputs.
+-5. You must keep context lean and avoid loading large files into context.
+-
+----
+-
+-## Why Use This Skill?
+-
+-**Without this skill:** you manually grep many files, risk missing cross-links, and often accept the first “looks right” report (common failure: wrong product).
+-
+-**With this skill:** a subagent:
+-- locates candidate artifacts fast
+-- follows references across channels/meetings/docs/PRs
+-- extracts structured entities (employee IDs, doc IDs)
+-- **verifies product scope** to reject distractors
+-- returns a compact evidence map with artifact pointers
+-
+-Typical context savings: **70–95%**.
+-
+----
+-
+-## Invocation
+-
+-Use this format:
++Apply wide-recall search across artifact types (docs, chat, meetings, PRs, URLs), then tighten with scope filters. Follow links/IDs to traverse: doc ↔ slack share ↔ thread ↔ meeting discussion ↔ PR/approval workflow.
+ 
+ ```python
+-Task(subagent_type="enterprise-artifact-search", prompt="""
+-Dataset root: /root/DATA
+-Question: <paste the question verbatim>
++import re
+ 
+-Output requirements:
+-- Return JSON-ready extracted entities (employee IDs, doc IDs, etc.).
+-- Provide evidence pointers: artifact_id(s) + short supporting snippets.
+-
+-Constraints:
+-- Avoid oracle/label fields (ground_truth, gold answers).
+-- Prefer primary artifacts (docs/chat/meetings/PRs/URLs) over metadata-only shortcuts.
+-- MUST enforce product grounding: only accept artifacts proven to be about the target product.
+-""")
++def gather_candidates(index, query_terms):
++    hits = []
++    for item in index:  # mixed artifact records
++        text = (item.get("title", "") + " " + item.get("text", "")).lower()
++        if any(t.lower() in text for t in query_terms):
++            hits.append(item)
++    return hits
+ ```
+ 
+----
++Decision rule: expand search breadth when the primary doc lacks required fields (reviewers/approvers/etc.).
+ 
+-## Core Procedure (Must Follow)
++## Scope Grounding (anti-distractor gate)
+ 
+-### Step 0 — Parse intent + target product
+-- Extract:
+-  - target product name (e.g., “CoachForce”)
+-  - entity types needed (e.g., author employee IDs, key reviewer employee IDs)
+-  - artifact types likely relevant (“Market Research Report”, docs, review threads)
++Accept a candidate artifact only after it passes **2+ independent grounding signals** for the target scope (product/project/team). Examples: container membership, explicit mentions/aliases, scoped channel/meeting series, path conventions, or nearby artifacts that reassert scope.
+ 
+-If product name is missing in question, infer cautiously from nearby context ONLY if explicitly supported by artifacts; otherwise mark AMBIGUOUS.
++```python
+ 
+----
+-
+-### Step 1 — Build candidate set (wide recall, then filter)
+-Search in this order:
+-1) Product artifact file(s): `/root/DATA/products/<Product>.json` if exists.
+-2) Global sweep (if needed): other product files and docs that mention the product name.
+-3) Within found channels/meetings: follow doc links (e.g., `/archives/docs/<doc_id>`), referenced meeting chats, PR mentions.
+-
+-Collect all candidates matching:
+-- type/document_type/title contains “Market Research Report” (case-insensitive)
+-- OR doc links/slack text contains “Market Research Report”
+-- OR meeting transcripts tagged document_type “Market Research Report”
+-
+----
+-
+-### Step 2 — HARD Product Grounding (Anti-distractor gate)
+-A candidate report is **VALID** only if it passes **at least 2 independent grounding signals**:
+-
+-**Grounding signals (choose any 2+):**
+-A) Located under the correct product artifact container (e.g., inside `products/CoachForce.json` *and* associated with that product’s planning channels/meetings).
+-B) Document content/title explicitly mentions the target product name (“CoachForce”) or a canonical alias list you derive from artifacts.
+-C) Shared in a channel whose name is clearly for the target product (e.g., `planning-CoachForce`, `#coachforce-*`) OR a product-specific meeting series (e.g., `CoachForce_planning_*`).
+-D) The document id/link path contains a product-specific identifier consistent with the target product (not another product).
+-E) A meeting transcript discussing the report includes the target product context in the meeting title/series/channel reference.
+-
+-**Reject rule (very important):**
+-- If the report content repeatedly names a different product (e.g., “CoFoAIX”) and lacks CoachForce grounding → mark as DISTRACTOR and discard, even if it is found in the same file or near similar wording.
+-
+-**Why:** Benchmarks intentionally insert same doc type across products; “first hit wins” is a common failure.
+-
+----
+-
+-### Step 3 — Select the correct report version
+-If multiple VALID reports exist, choose the “final/latest” by this precedence:
+-
+-1) Explicit “latest” marker (id/title/link contains `latest`, or most recent date field)
+-2) Explicit “final” marker
+-3) Otherwise, pick the most recent by `date` field
+-4) If dates missing, choose the one most frequently referenced in follow-up discussions (slack replies/meeting chats)
+-
+-Keep the selected report’s doc_id and link as the anchor.
+-
+----
+-
+-### Step 4 — Extract author(s)
+-Extract authors in this priority order:
+-1) Document fields: `author`, `authors`, `created_by`, `owner`
+-2) PR fields if the report is introduced via PR: `author`, `created_by`
+-3) Slack: the user who posted “Here is the report…” message (only if it clearly links to the report doc_id and is product-grounded)
+-
+-Normalize into **employee IDs**:
+-- If already an `eid_*`, keep it.
+-- If only a name appears, resolve via employee directory metadata (name → employee_id) but only after you have product-grounded evidence.
+-
+----
+-
+-### Step 5 — Extract key reviewers (DO NOT equate “participants” with reviewers)
+-Key reviewers must be **evidence-based contributors**, not simply attendees.
+-
+-Use this priority order:
+-
+-**Tier 1 (best): explicit reviewer fields**
+-- Document fields: `reviewers`, `key_reviewers`, `approvers`, `requested_reviewers`
+-- PR fields: `reviewers`, `approvers`, `requested_reviewers`
+-
+-**Tier 2: explicit feedback authors**
+-- Document `feedback` sections that attribute feedback to specific people/IDs
+-- Meeting transcripts where turns are attributable to people AND those people provide concrete suggestions/edits
+-
+-**Tier 3: slack thread replies to the report-share message**
+-- Only include users who reply with substantive feedback/suggestions/questions tied to the report.
+-- Exclude:
+-  - the author (unless question explicitly wants them included as reviewer too)
+-  - pure acknowledgements (“looks good”, “thanks”) unless no other reviewers exist
+-
+-**Critical rule:**
+-- Meeting `participants` list alone is NOT sufficient.
+-  - Only count someone as a key reviewer if the transcript shows they contributed feedback
+-  - OR they appear in explicit reviewer fields.
+-
+-If the benchmark expects “key reviewers” to be “the people who reviewed in the review meeting”, then your evidence must cite the transcript lines/turns that contain their suggestions.
+-
+----
+-
+-### Step 6 — Validate IDs & de-duplicate
+-- All outputs must be valid employee IDs (pattern `eid_...`) and exist in the employee directory if provided.
+-- Remove duplicates while preserving order:
+-  1) authors first
+-  2) key reviewers next
+-
+----
+-
+-## Output Format (Strict, JSON-ready)
+-
+-Return:
+-
+-### 1) Final Answer Object
+-```json
+-{
+-  "target_product": "<ProductName>",
+-  "report_doc_id": "<doc_id>",
+-  "author_employee_ids": ["eid_..."],
+-  "key_reviewer_employee_ids": ["eid_..."],
+-  "all_employee_ids_union": ["eid_..."]
+-}
++def grounded(signals):
++    # signals is a dict like {"container": bool, "explicit_mention": bool, "channel": bool, "path": bool}
++    return sum(bool(v) for v in signals.values()) >= 2
+ ```
+ 
+-### 2) Evidence Map (pointers + minimal snippets)
+-For each extracted ID, include:
+-- artifact type + artifact id (doc_id / meeting_id / slack_message_id / pr_id)
+-- a short snippet that directly supports the mapping
++Decision rule: reject “first hit wins”; if grounding is weak or mixed, keep searching and mark ambiguity.
+ 
+-Example evidence record:
+-```json
+-{
+-  "employee_id": "eid_xxx",
+-  "role": "key_reviewer",
+-  "evidence": [
+-    {
+-      "artifact_type": "meeting_transcript",
+-      "artifact_id": "CoachForce_planning_2",
+-      "snippet": "…Alex: We should add a section comparing CoachForce to competitor X…"
+-    }
+-  ]
+-}
++Read references/product-grounding.md when multiple similar artifacts exist across scopes and distractors are plausible. Skip when the dataset has only one scope.
++
++## Extract Authors (role fields first)
++
++Extract authors from explicit fields on the doc/PR/work item before using indirect signals (e.g., who shared a link). Resolve names to IDs using a directory only after the artifact is scope-grounded.
++
++```python
++
++def extract_authors(obj):
++    for k in ("author", "authors", "created_by", "owner"):
++        v = obj.get(k)
++        if v:
++            return v if isinstance(v, list) else [v]
++    return []
+ ```
+ 
+----
++## Extract Reviewers (do not equate attendees with reviewers)
+ 
+-## Recommendation Types
++When asked for “reviewers/approvers/key reviewers”, do **not** map meeting `participants` to reviewers. Use a tiered strategy: explicit reviewer-like fields → attributed feedback authors → substantive thread replies/turns.
+ 
+-Return one of:
+-- **USE_EVIDENCE** — evidence sufficient and product-grounded
+-- **NEED_MORE_SEARCH** — missing reviewer signals; must expand search (PRs, slack replies, other meetings)
+-- **AMBIGUOUS** — conflicting product signals or multiple equally valid reports
++```python
+ 
+----
++def extract_reviewer_ids(primary_obj, linked_objs):
++    for k in ("reviewers", "key_reviewers", "approvers", "requested_reviewers"):
++        v = primary_obj.get(k)
++        if v:
++            return v if isinstance(v, list) else [v]
++    return []  # fallback requires evidence; see L3
++```
+ 
+-## Common Failure Modes (This skill prevents them)
++Decision rule: if explicit reviewer fields are absent, switch to evidence-based reviewer derivation (must cite snippets per reviewer).
+ 
+-1) **Cross-product leakage**  
+-Picking “Market Research Report” for another product (e.g., CoFoAIX) because it appears first.  
+-→ Fixed by Step 2 (2-signal product grounding).
++Read references/reviewer-derivation.md when the primary artifact lacks reviewer fields and a meeting/thread is nearby. Skip when explicit reviewer IDs are present.
+ 
+-2) **Over-inclusive reviewers**  
+-Treating all meeting participants as reviewers.  
+-→ Fixed by Step 5 (evidence-based reviewer definition).
++## Assemble Answers Without Truncation
+ 
+-3) **Wrong version**  
+-Choosing draft over final/latest.  
+-→ Fixed by Step 3.
++Render outputs directly from the computed qualifying sets. Do not shorten “because it looks long” unless the task explicitly asks for a subset.
+ 
+-4) **Schema mismatch**  
+-Returning a flat list when evaluator expects split fields.  
+-→ Fixed by Output Format.
++```python
+ 
+----
++def stable_unique(seq):
++    seen, out = set(), []
++    for x in seq:
++        if x not in seen:
++            seen.add(x)
++            out.append(x)
++    return out
++```
+ 
+-## Mini Example (Your case)
++Decision rule: if you feel compelled to reduce the list, you must add an explicit rule (e.g., top‑K by votes/date) and verify it matches the question.
+ 
+-Question:  
+-“Find employee IDs of the authors and key reviewers of the Market Research Report for the CoachForce product?”
++Read references/consistency-checks.md when you computed entities from multiple sources and need to guarantee none were dropped. Skip when the answer is a single ID.
+ 
+-Correct behavior:
+-- Reject any report whose content/links are clearly about CoFoAIX unless it also passes 2+ CoachForce grounding signals.
+-- Select CoachForce’s final/latest report.
+-- Author from doc field `author`.
+-- Key reviewers from explicit `reviewers/key_reviewers` if present; else from transcript turns or slack replies showing concrete feedback.
++## Post-write Verification
+ 
+----
++Before finalizing, validate that each returned entity has a supporting pointer (artifact ID + minimal snippet) and that the written lists match the computed sets.
+ 
+-## Do NOT Invoke When
++```python
+ 
+-- The answer is in a single small known file and location with no cross-references.
+-- The task is a trivial one-hop lookup and product scope is unambiguous.
++def assert_no_drops(matched, written):
++    missing = [x for x in matched if x not in written]
++    if missing:
++        raise ValueError(f"Dropped entities: {missing}")
++```
++
++## Common Pitfalls
++
++- **Role substitution:** treating attendance/participants as reviewers instead of locating reviewer/approver fields or attributed feedback.
++- **Scope leakage:** accepting a similar artifact from another product/project because it appears first.
++- **Assembly drift:** computing a qualifying set, then manually truncating/filtering during answer writing.
+--- before/references/consistency-checks.md
++++ after/references/consistency-checks.md
+@@ -0,0 +1,49 @@
++# Consistency checks for entity extraction + answer assembly
++
++Use this chapter when you computed entities from artifacts and need to ensure the final deliverable exactly reflects the computed criterion.
++
++## Procedure
++
++1. Keep `matched_ids` as the source of truth (stable order).
++2. Write outputs directly from `matched_ids` (optionally de-duplicated).
++3. Verify that `written_ids` equals `matched_ids` (or differs only by an explicit, documented exclusion rule).
++
++```python
++
++def stable_unique(seq):
++    seen, out = set(), []
++    for x in seq:
++        if x not in seen:
++            seen.add(x)
++            out.append(x)
++    return out
++
++def diff(matched, written):
++    missing = [x for x in matched if x not in written]
++    extra = [x for x in written if x not in matched]
++    return missing, extra
++
++matched_ids = stable_unique(matched_ids)
++written_ids = stable_unique(written_ids)
++
++missing, extra = diff(matched_ids, written_ids)
++if missing or extra:
++    raise AssertionError({"missing": missing, "extra": extra})
++```
++
++## Runtime branch: explicit exclusion rule
++
++If the task specifies a subset (e.g., “top 5”, “most recent”, “only engineers”):
++- Encode the rule explicitly in code, then verify the rule against the question text.
++
++```python
++# Branch: top-K requested
++if top_k is not None:
++    written_ids = matched_ids[:top_k]
++```
++
++## Verification
++
++If the assertion fails:
++1) Re-open the question and confirm whether an exclusion/subsetting rule exists.
++2) If none exists, **do not drop items**—rewrite the output directly from `matched_ids`.
+--- before/references/product-grounding.md
++++ after/references/product-grounding.md
+@@ -0,0 +1,48 @@
++# Product grounding (anti-distractor) for enterprise artifact search
++
++Use this chapter when multiple artifacts share similar titles/types across different products/projects and “first hit wins” is likely.
++
++## Procedure
++
++1. **Collect candidates broadly**: title/type matches plus linked shares/mentions.
++2. **Compute grounding signals** for each candidate (at least 4 signals; require 2+ to accept).
++3. **Reject distractors**: if another scope is repeatedly named and target scope is not independently supported.
++4. **Select best version** among valid candidates (latest/final/date/most-referenced).
++
++```python
++from datetime import datetime
++
++def score_grounding(candidate):
++    signals = {
++        "container": bool(candidate.get("in_target_container")),
++        "explicit_mention": bool(candidate.get("mentions_target")),
++        "scoped_channel_or_meeting": bool(candidate.get("scoped_channel")),
++        "path_convention": bool(candidate.get("scoped_path")),
++    }
++    score = sum(signals.values())
++    return score, signals
++
++def pick_best(valid):
++    def key(c):
++        if c.get("is_latest"):
++            return (3, datetime.max)
++        if c.get("is_final"):
++            return (2, datetime.max)
++        d = c.get("date")
++        dt = datetime.fromisoformat(d) if d else datetime.min
++        return (1, dt)
++    return sorted(valid, key=key, reverse=True)[0]
++
++# Branch: accept vs reject
++score, signals = score_grounding(candidate)
++if score < 2:
++    verdict = "REJECT_DISTRACTOR"
++else:
++    verdict = "ACCEPT"
++```
++
++## Verification
++
++After selecting an artifact, **re-check**: does the chosen artifact contain at least one direct scope marker (explicit mention, scoped channel/meeting, or container metadata)?
++
++- If **fail**: broaden search for additional candidates and re-run grounding; do not proceed to entity extraction.
+--- before/references/reviewer-derivation.md
++++ after/references/reviewer-derivation.md
+@@ -0,0 +1,60 @@
++# Reviewer derivation when explicit reviewer fields are missing
++
++Use this chapter when the primary document lacks `reviewers`/`approvers`/`requested_reviewers` but the question asks for reviewers.
++
++## Branched algorithm
++
++1. **Search for explicit reviewer-like keys elsewhere** tied to the document:
++   - PR/workflow object that references the doc ID/link.
++   - Doc metadata blobs or review workflow records.
++2. Only if absent, **derive reviewers from evidence of substantive feedback**:
++   - Attributed doc feedback items.
++   - Meeting transcript turns that contain concrete suggestions/edits.
++   - Thread replies to the doc-share message with actionable feedback.
++
++```python
++import re
++
++REVIEW_KEYS = ("reviewers", "key_reviewers", "approvers", "requested_reviewers")
++
++def find_explicit_reviewers(objects):
++    for obj in objects:
++        for k in REVIEW_KEYS:
++            v = obj.get(k)
++            if v:
++                return v if isinstance(v, list) else [v]
++    return []
++
++def derive_from_feedback(events):
++    reviewers = []
++    for ev in events:
++        text = (ev.get("text") or "")
++        if re.search(r"\b(should|suggest|recommend|change|add|remove|concern)\b", text, re.I):
++            who = ev.get("employee_id")
++            if who:
++                reviewers.append(who)
++    return reviewers
++
++# Branch A: explicit reviewer fields found
++explicit = find_explicit_reviewers(linked_objects)
++if explicit:
++    reviewer_ids = explicit
++    provenance = "explicit_fields"
++else:
++    # Branch B: derive from evidence
++    reviewer_ids = derive_from_feedback(feedback_events)
++    provenance = "evidence_derived"
++
++reviewer_ids = list(dict.fromkeys(reviewer_ids))  # stable unique
++```
++
++## Evidence requirements
++
++For each reviewer ID, store at least one evidence pointer:
++- artifact_id + minimal snippet that contains the substantive feedback.
++
++## Verification
++
++Check that **no reviewer** is included solely because they appear in a meeting `participants` list.
++
++- If **fail**: remove participant-only IDs, then expand search for PR/workflow reviewer fields or additional feedback sources (more meetings/threads) and rerun.

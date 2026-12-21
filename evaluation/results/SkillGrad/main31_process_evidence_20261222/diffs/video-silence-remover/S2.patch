@@ -1,0 +1,150 @@
+--- before/references/opening-cut-verification.md
++++ after/references/opening-cut-verification.md
+@@ -0,0 +1,60 @@
++# Opening cut verification (energy-based detector)
++
++Use this procedure when an energy/RMS-based “initial silence” detector proposes removing a large segment starting at t=0, or when you suspect quiet speech could be misclassified as silence.
++
++## Goal
++
++Confirm that the proposed opening segment contains no teaching content before committing removal.
++
++## Procedure (with runtime branches)
++
++```python
++import json
++import subprocess
++from pathlib import Path
++
++# Inputs
++video_path = Path(video_path_str)
++segment = {"start": int(start_s), "end": int(end_s)}  # proposed opening cut
++workdir = Path(workdir_str)
++workdir.mkdir(parents=True, exist_ok=True)
++
++# Tunables
++cap_s = 60
++snippet_len_s = 3
++
++# Branch A: short / plausible opening
++if (segment["end"] - segment["start"]) <= cap_s:
++    sample_times = [max(0, segment["end"] - 5), segment["end"] + 1]
++
++# Branch B: long / suspicious opening (require multiple spot checks)
++else:
++    # probe inside the segment and around its end; includes early/mid/late samples
++    sample_times = [30, 60, 120, max(0, segment["end"] - 5), segment["end"] + 1]
++
++# Extract short audio snippets for quick listening
++snippet_paths = []
++for t in sample_times:
++    out_wav = workdir / f"probe_{t}s.wav"
++    cmd = [
++        "ffmpeg", "-y", "-ss", str(t), "-t", str(snippet_len_s),
++        "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", str(out_wav)
++    ]
++    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    snippet_paths.append(str(out_wav))
++
++print(json.dumps({"probe_times": sample_times, "snippets": snippet_paths}, indent=2))
++```
++
++### Verification
++
++1. **Listen** to the extracted snippets (or inspect waveform/spectrogram) and answer:
++   - Are there clear speech/teaching cues *anywhere* inside the proposed opening?
++   - Is there a clear transition into sustained speech *near the proposed end*?
++2. Accept the opening cut only if the snippets within the segment are consistently non-content *and* the snippet just after the boundary shows sustained content.
++
++### Corrective action on failure
++
++- If any snippet inside the segment contains speech/teaching cues: **do not remove** the full opening; set the opening segment to empty or shorten it to the latest confirmed non-content time.
++- If the transition is ambiguous (quiet speech / gradual ramp): **shorten to the conservative cap** (e.g., ≤60s) and rely on later pause detection for further compression.
++- If your pipeline must remove an opening but checks are inconclusive: switch to a speech-aware detector (e.g., VAD or `ffmpeg silencedetect`) and re-run the verification.
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -1,17 +1,17 @@
+ ---
+ name: silence-detector
+-description: Detect initial silence segments in audio/video using energy-based analysis. Use when you need to find low-energy periods at the start of recordings (title slides, setup time, pre-roll silence).
++description: Detect initial low-audio segments near the start of recordings using energy-based analysis and require plausibility checks before accepting large removals.
+ ---
+ 
+ # Silence Detector
+ 
+-Detects initial silence segments by analyzing pre-computed energy data. Finds the transition point from low-energy silence to higher-energy content.
++Detects initial low-energy segments by analyzing pre-computed energy data. Because quiet speech and room tone can look like “silence” in coarse RMS features, treat the detector output as a *proposal* that must pass a plausibility + content gate before you remove it.
+ 
+ ## Use Cases
+ 
+-- Finding initial silence in recordings
+-- Detecting pre-roll silence before content
+-- Identifying setup/title card periods
++- Finding short pre-roll silence or setup time at the start
++- Detecting title-card / waiting-to-start periods
++- Proposing an opening cut point before pause detection runs later
+ 
+ ## Usage
+ 
+@@ -47,29 +47,38 @@
+ }
+ ```
+ 
++## Opening removal acceptance gate (do this before cutting)
++
++Use the energy-threshold segment as a candidate opening cut only if it passes both checks below.
++
++```python
++# segments: list[dict] with {start,end} in seconds
++segment = next((s for s in segments if s.get("start") == 0), None)
++max_default_opening = 60  # conservative; require stronger evidence above this
++
++suspicious = (segment is not None) and ((segment["end"] - segment["start"]) > max_default_opening)
++if suspicious:
++    decision = "VERIFY_CONTENT"  # do not accept opening cut based on energy alone
++else:
++    decision = "OK_TO_TRY"  # still verify quickly if feasible
++print(decision)
++```
++
++Decision rule: if the proposed opening removal starting at t=0 is longer than a conservative cap (≈30–60s), *assume it is wrong until proven otherwise*.
++
++Read references/opening-cut-verification.md when the proposed opening cut from t=0 exceeds a conservative cap or when audio may contain quiet speech. Skip when you are only producing a diagnostic segments file and no content will be removed.
++
+ ## How It Works
+ 
+ 1. Load pre-computed energy data
+-2. Calculate baseline from first N seconds (likely silent)
++2. Calculate baseline from first N seconds (assumed lower energy)
+ 3. Apply smoothing with moving average
+-4. Find where smoothed energy exceeds baseline x multiplier
++4. Find where smoothed energy exceeds baseline × multiplier
+ 
+ ## Dependencies
+ 
+ - Python 3.11+
+ - numpy
+-
+-## Example
+-
+-```bash
+-# Detect initial silence from energy data
+-python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
+-    --energies energies.json \
+-    --threshold-multiplier 1.5 \
+-    --output silence.json
+-
+-# Result: Initial silence detected and saved to silence.json
+-```
+ 
+ ## Parameters Tuning
+ 
+@@ -82,6 +91,6 @@
+ ## Notes
+ 
+ - Requires energy data from energy-calculator skill
+-- Works best when initial period has distinctly lower energy
+-- Returns empty segments list if no clear transition found
++- Works best when the initial period has distinctly lower energy than speech
++- Returns empty segments list if no clear transition is found
+ - Output format compatible with segment-combiner

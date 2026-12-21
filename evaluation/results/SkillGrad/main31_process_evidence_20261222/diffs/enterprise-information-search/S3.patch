@@ -1,0 +1,286 @@
+--- before/enterprise-artifact-search/SKILL.md
++++ after/enterprise-artifact-search/SKILL.md
+@@ -7,10 +7,10 @@
+ 
+ ## Plan & Guardrails (read top-to-bottom)
+ 
+-1. **Classify the output contract first.** Identify required fields (e.g., author IDs vs reviewer IDs vs contributor IDs), whether the evaluator expects *all* matches or a top‑K, and what counts as valid evidence.
+-2. **Pick a source-of-truth path before any heuristics.** For each question, list (a) the target entity definition, (b) the best artifact types/fields that encode it, and (c) the linking key that ties evidence to the correct target (doc ID, URL, message thread root, artifact reference). Only then permit heuristic text rules as a fallback, and bind them to that linking key.
++1. **Classify the output contract first.** For each subquestion: rewrite the target concept as *(verb → provenance → entity)* (e.g., “shared → message/turn evidence → URL”, “reviewed → review artifact/feedback → person”), then list required fields, whether the evaluator expects *all* matches or a top‑K, and what counts as valid evidence.
++2. **Pick a source-of-truth path before any heuristics.** Enumerate (a) candidate structured fields/artifact types that encode the concept, and (b) the linking key that ties evidence to the correct target (doc ID, URL, message thread root, artifact reference). Use heuristics only as a fallback, and bind them to that linking key; treat static catalogs (e.g., a URL directory) as validation/enrichment, not provenance.
+ 3. **Ground scope before extracting entities.** If the question is scoped (product/project/team/time window), collect at least two independent grounding signals before accepting any candidate artifact.
+-4. **Prefer source-of-truth fields over inference.** Only infer roles (e.g., “reviewer”) from behavior when explicit role fields are absent after a deliberate search.
++4. **Prefer source-of-truth fields over inference.** Only infer roles (e.g., “reviewer”, “insights provider”) from behavior when explicit role/metadata fields are absent after a deliberate search.
+ 5. **Keep one source-of-truth set per deliverable.** Compute qualifying IDs once, then render the final answer directly from that set/list (stable de‑duplication allowed).
+ 6. **Token accounting: use authoritative runtime counts.** If the environment provides token usage metadata, record it exactly; if it does not, state tokens are unavailable (optionally add a clearly labeled estimate, but never present an estimate as “consumed tokens”).
+ 7. **Run a final consistency check.** Ensure “matched IDs” equals “written IDs” unless you can cite an explicit exclusion rule.
+@@ -64,7 +64,7 @@
+ 
+ ## Extract Reviewers (do not equate attendees with reviewers)
+ 
+-When asked for “reviewers/approvers/key reviewers”, do **not** map meeting `participants` to reviewers. Use a tiered strategy: explicit reviewer-like fields → attributed feedback authors → substantive thread replies/turns.
++When asked for “reviewers/approvers/key reviewers”, do **not** map meeting `participants` (invited/attending) to reviewers. Use a tiered strategy: explicit reviewer-like fields → attributed feedback authors → substantive thread replies/turns tied to the target artifact.
+ 
+ ```python
+ 
+@@ -79,6 +79,39 @@
+ Decision rule: if explicit reviewer fields are absent, switch to evidence-based reviewer derivation tied to the target artifact (must cite pointers/snippets per reviewer).
+ 
+ Read references/reviewer-derivation.md when the primary artifact lacks reviewer fields and a meeting/thread is nearby. Skip when explicit reviewer IDs are present.
++
++## Derive “Insights” Authors (evaluative, not acknowledgement)
++
++For questions about who “provided insights” on strengths/weaknesses, separate *topic mention* from *evaluative contribution*. Count an author only when their message/turn contains an evaluative claim (pros/cons, better/worse, strength/weakness) tied to the target topic.
++
++```python
++import re
++
++def is_evaluative(text: str) -> bool:
++    t = text.lower()
++    cues = [r"\bstrengths?\b", r"\bweakness(es)?\b", r"\bpros?\b", r"\bcons?\b",
++            r"\bbetter\b", r"\bworse\b", r"\badvantage\b", r"\bdisadvantage\b"]
++    return any(re.search(p, t) for p in cues)
++```
++
++Decision rule: if the rule is “competitor mention + broad keywords”, you are still at the *recall* stage; add an evaluative classifier and require a supporting snippet for each included author.
++
++Read references/insight-classification.md when “insights/strengths/weaknesses” must exclude acknowledgements and logistics. Skip when the dataset has explicit labeled fields for insights.
++
++## Extract URLs With Provenance (shared/posted/sent)
++
++When the verb implies provenance (“shared/posted/sent/linked in chat”), extract URLs from communication artifacts (Slack messages, thread replies, meeting chat/transcript turns) and attribute each URL to a person + pointer. Use static URL catalogs only to validate that a found URL is in-scope (e.g., a demo link), not to originate the answer.
++
++```python
++import re
++
++def urls_in_text(text: str):
++    return re.findall(r"https?://[^\s)\]}>\"']+", text or "")
++```
++
++Decision rule: if no communication artifact contains the URL, report none found rather than backfilling from a catalog.
++
++Read references/url-provenance.md when questions ask who shared links or which links were shared. Skip when the question is “which URLs exist” (catalog semantics).
+ 
+ ## Assemble Answers Without Truncation
+ 
+--- before/references/insight-classification.md
++++ after/references/insight-classification.md
+@@ -0,0 +1,55 @@
++# Classify evaluative “insights” vs acknowledgements/logistics
++
++Use this when asked who “provided insights” about strengths/weaknesses and the dataset contains only raw messages/transcript turns.
++
++## Procedure
++
++1. Define the target topic anchor (competitor/product name, feature set, or doc key) and filter to messages/turns that mention it.
++2. Classify each candidate message as **evaluative insight** only if it contains a judgment (strength/weakness/pro/con/better/worse) or a concrete comparative claim.
++3. Exclude acknowledgements (“thanks”, “+1”), pure questions without an answer, and logistics (“can you share”, scheduling).
++4. Keep a snippet per included author.
++
++## Runnable Python sketch
++
++```python
++import re
++
++EVAL_RE = re.compile(r"\b(strengths?|weakness(es)?|pros?|cons?|better|worse|advantage|disadvantage)\b", re.I)
++ACK_RE  = re.compile(r"^(\s)*(thanks|thank you|\+1|sgtm)\b", re.I)
++LOG_RE  = re.compile(r"\b(meeting|schedule|sync|calendar|share the doc|link\?)\b", re.I)
++
++def classify_message(text: str) -> str:
++    t = (text or "").strip()
++    if not t:
++        return "empty"
++    if ACK_RE.search(t):
++        return "ack"
++    if LOG_RE.search(t) and not EVAL_RE.search(t):
++        return "logistics"
++    if EVAL_RE.search(t):
++        return "evaluative"
++    return "other"
++
++def insight_authors(messages, topic_re: re.Pattern):
++    out = {}
++    for m in messages:
++        text = m.get("text", "")
++        if not topic_re.search(text or ""):
++            continue
++        cls = classify_message(text)
++        if cls == "evaluative":
++            uid = m.get("user_id")
++            out.setdefault(uid, []).append((m.get("id"), text[:180]))
++    return out
++```
++
++## Runtime branch
++
++- If **too few** messages classify as evaluative, widen the topic filter (aliases, related features) but **keep** the evaluative gate.
++- If **too many** messages classify as evaluative, tighten by requiring explicit “strength/weakness/pro/con” terms and manually spot-check borderline cases.
++
++## Verification
++
++Random-sample a few included snippets: each must contain an explicit evaluative claim.
++
++- If a sampled snippet is not evaluative: tighten `EVAL_RE` / add exclusions and re-run; do **not** add an author without a snippet that satisfies the gate.
+--- before/references/reviewer-derivation.md
++++ after/references/reviewer-derivation.md
+@@ -1,60 +1,61 @@
+-# Reviewer derivation when explicit reviewer fields are missing
++# Reviewer derivation when explicit fields are missing
+ 
+-Use this chapter when the primary document lacks `reviewers`/`approvers`/`requested_reviewers` but the question asks for reviewers.
++Use this when the question asks for reviewers/approvers/key reviewers but the primary artifact has no explicit reviewer-like fields.
+ 
+-## Branched algorithm
++## Procedure (tie everything to the target artifact)
+ 
+-1. **Search for explicit reviewer-like keys elsewhere** tied to the document:
+-   - PR/workflow object that references the doc ID/link.
+-   - Doc metadata blobs or review workflow records.
+-2. Only if absent, **derive reviewers from evidence of substantive feedback**:
+-   - Attributed doc feedback items.
+-   - Meeting transcript turns that contain concrete suggestions/edits.
+-   - Thread replies to the doc-share message with actionable feedback.
++1. Identify the target artifact’s stable key (doc/report/PR ID, or canonical URL).
++2. Collect linked artifacts that can carry review activity: PR reviews, document feedback objects, Slack share messages and their threads, meeting transcripts that reference the doc/report.
++3. Extract *candidate reviewers* only from attributable review evidence (feedback authors, thread repliers, transcript speakers who give critique/suggestions).
++4. Exclude non-evidence roles: invited participants/attendees, FYI forwards, and people who only acknowledge (“+1”, “thanks”).
++5. For each included reviewer, store an evidence pointer: `{artifact_id, location, snippet}`.
++
++## Runnable Python sketch
+ 
+ ```python
+ import re
++from collections import defaultdict
+ 
+-REVIEW_KEYS = ("reviewers", "key_reviewers", "approvers", "requested_reviewers")
++ACK_RE = re.compile(r"^(\s)*(thanks|thank you|\+1|sgtm|looks good)\b", re.I)
+ 
+-def find_explicit_reviewers(objects):
+-    for obj in objects:
+-        for k in REVIEW_KEYS:
+-            v = obj.get(k)
+-            if v:
+-                return v if isinstance(v, list) else [v]
+-    return []
++def substantive(text: str) -> bool:
++    if not text:
++        return False
++    if ACK_RE.search(text.strip()):
++        return False
++    # Generic “substantive” cue: contains a suggestion/critique marker.
++    return bool(re.search(r"\b(should|could|recommend|concern|risk|issue|improve|missing)\b", text, re.I))
+ 
+-def derive_from_feedback(events):
+-    reviewers = []
+-    for ev in events:
+-        text = (ev.get("text") or "")
+-        if re.search(r"\b(should|suggest|recommend|change|add|remove|concern)\b", text, re.I):
+-            who = ev.get("employee_id")
+-            if who:
+-                reviewers.append(who)
+-    return reviewers
++def derive_reviewers(doc_key, slack_msgs, transcript_turns, feedback_items):
++    evidence = defaultdict(list)
+ 
+-# Branch A: explicit reviewer fields found
+-explicit = find_explicit_reviewers(linked_objects)
+-if explicit:
+-    reviewer_ids = explicit
+-    provenance = "explicit_fields"
+-else:
+-    # Branch B: derive from evidence
+-    reviewer_ids = derive_from_feedback(feedback_events)
+-    provenance = "evidence_derived"
++    # Branch A: structured feedback objects exist
++    if feedback_items:
++        for fb in feedback_items:
++            if fb.get("doc_key") != doc_key:
++                continue
++            uid = fb.get("author_id")
++            if uid and substantive(fb.get("text", "")):
++                evidence[uid].append((fb.get("id"), "feedback", fb.get("text", "")[:160]))
+ 
+-reviewer_ids = list(dict.fromkeys(reviewer_ids))  # stable unique
++    # Branch B: use doc-share message threads / transcript turns
++    else:
++        for m in slack_msgs:
++            if m.get("doc_key") != doc_key:
++                continue
++            if substantive(m.get("text", "")):
++                evidence[m.get("user_id")].append((m.get("id"), "slack", m.get("text", "")[:160]))
++        for t in transcript_turns:
++            if t.get("doc_key") != doc_key:
++                continue
++            if substantive(t.get("text", "")):
++                evidence[t.get("speaker_id")].append((t.get("meeting_id"), "meeting", t.get("text", "")[:160]))
++
++    reviewers = [uid for uid, evs in evidence.items() if evs]
++    return reviewers, evidence
+ ```
+ 
+-## Evidence requirements
++## Verification (must pass before writing final IDs)
+ 
+-For each reviewer ID, store at least one evidence pointer:
+-- artifact_id + minimal snippet that contains the substantive feedback.
+-
+-## Verification
+-
+-Check that **no reviewer** is included solely because they appear in a meeting `participants` list.
+-
+-- If **fail**: remove participant-only IDs, then expand search for PR/workflow reviewer fields or additional feedback sources (more meetings/threads) and rerun.
++- Check that **every returned reviewer** has **≥1 evidence pointer** and that each pointer’s `doc_key` matches the target artifact.
++- If verification fails: **do not broaden** to participants/attendees; instead expand linkage search (find the correct Slack share root, additional meetings, or missing feedback objects) and re-run derivation.
+--- before/references/url-provenance.md
++++ after/references/url-provenance.md
+@@ -0,0 +1,50 @@
++# URL provenance extraction for “shared/posted/sent” questions
++
++Use this when the question requires evidence that a person shared a URL (not merely that the URL exists).
++
++## Procedure
++
++1. Decide the communication sources to scan: Slack messages + thread replies, meeting chat/transcript turns, email-like artifacts.
++2. Extract URLs from text and attach provenance: `{url, author_id, artifact_id, timestamp, snippet}`.
++3. If the question is restricted to a URL type (e.g., “demo links”), filter by domain/path patterns or by cross-checking against a catalog **after** extraction.
++4. De-duplicate by canonical URL form (strip trailing punctuation; optionally normalize tracking params).
++
++## Runnable Python sketch
++
++```python
++import re
++from urllib.parse import urlsplit, urlunsplit
++
++URL_RE = re.compile(r"https?://[^\s)\]}>\"']+")
++
++def canonicalize(url: str) -> str:
++    parts = urlsplit(url)
++    # Drop fragment; keep query by default (can be adjusted per dataset)
++    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip('/'), parts.query, ""))
++
++def extract_url_events(records):
++    events = []
++    for r in records:
++        text = r.get("text") or ""
++        for raw in URL_RE.findall(text):
++            url = canonicalize(raw.rstrip(".,;:)"]"))
++            events.append({
++                "url": url,
++                "author_id": r.get("user_id") or r.get("speaker_id"),
++                "artifact_id": r.get("id") or r.get("meeting_id"),
++                "timestamp": r.get("timestamp"),
++                "snippet": text[:200],
++            })
++    return events
++```
++
++## Runtime branch
++
++- If **no URLs found** in communications: return an empty result and report “none evidenced in messages/transcripts”; do not backfill from a URL catalog.
++- If **too many URLs found**: apply a post-filter (domain allowlist, “demo” path markers, or catalog cross-check) and keep provenance for those retained.
++
++## Verification
++
++For each returned URL, confirm there is at least one event with a non-null `author_id` and a snippet containing the URL.
++
++- If verification fails: expand the communications scope (threads, adjacent meetings, other relevant channels) and re-run extraction; do not infer the sharer from unrelated metadata.

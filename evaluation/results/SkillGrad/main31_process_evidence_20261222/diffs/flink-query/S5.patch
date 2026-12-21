@@ -1,0 +1,202 @@
+--- before/references/SKILL.md
++++ after/references/SKILL.md
+@@ -1,5 +1,5 @@
+ ---
+-description: Build correct and debuggable Flink DataStream event-time pipelines by selecting safe watermark/lateness strategies, managing state and timers under out-of-order data, and validating outputs with streaming invariants.
++description: Build correct and debuggable Flink DataStream event-time pipelines by selecting safe watermark/lateness strategies, defining the output population, managing state and timers under out-of-order data, and validating outputs with streaming invariants.
+ ---
+ 
+ # Flink DataStream Event-Time Querying
+@@ -8,26 +8,28 @@
+ 
+ 1. **Prove or reject ordering assumptions.** If you cannot justify monotone timestamps *per partition/key after `keyBy`*, treat input as out-of-order and design for lateness.
+ 2. **Write down time semantics:** processing time vs event time; for event time, specify watermark strategy *and* allowed lateness/grace.
+-3. **Define what “final” means.** Prefer “watermark passed close_time” over “I saw a terminal record” or “timer at end time”.
+-4. **Translate domain rules into closure mechanisms.** If the spec says “ends after X of inactivity”, you need an event-time timer (or session window) to close the last session; “gap between consecutive records” logic alone cannot close the final session.
+-5. **Pick output mode intentionally:** updates/retractions vs final-once; final-once requires a closure time that is robust to late events.
++3. **Define output population (universe of keys).** Write one sentence: “emit exactly one record for every `<key>` satisfying `<predicate>`”, and decide what happens when optional/aux streams are missing.
++4. **Define what “final” means.** Prefer “watermark passed close_time” over “I saw a terminal record” or “timer at end time”.
++5. **Translate domain rules into closure mechanisms.** If the spec says “ends after X of inactivity”, you need an event-time timer (or session window) to close the last session; “gap between consecutive records” logic alone cannot close the final session.
++6. **Pick output mode intentionally:** updates/retractions vs final-once; final-once requires a closure time that is robust to late events.
+ 
+ ```python
+-# Pseudocode for selecting event-time parameters
++# Pseudocode for selecting event-time parameters and the output universe
+ ordering_proven = False
+ max_out_of_order = "duration"      # based on data SLA
+-a_lateness = "duration"            # grace for late-but-valid events
++allowed_lateness = "duration"      # grace for late-but-valid events
+ 
++universe_rule = "one record per key satisfying predicate"  # define keys to include
+ watermark_strategy = (
+     "monotone" if ordering_proven else "bounded_out_of_orderness"
+ )
+ 
+-close_rule = "emit when watermark > close_time"
++final_rule = "emit when watermark > close_time"
+ ```
+ 
+ ## Workflow: Streaming Invariant Sanity Checks
+ 
+-After producing output, run 2–5 cheap checks that quickly expose semantic bugs (impossible zeros, negative counts, unstable results under reordering). If any check fails, debug event-time completeness/watermark assumptions before optimizing.
++After producing output, run 2–5 cheap checks that quickly expose semantic bugs (impossible zeros, negative counts, unstable results under reordering, missing/extra keys). If any check fails, debug event-time completeness and population definition before optimizing.
+ 
+ ```python
+ # Generic invariant checks over produced (key, metric) results
+@@ -44,6 +46,31 @@
+ ```
+ 
+ **Decision rule:** if the metric is derived from event existence, add at least one invariant of the form “if any relevant event exists for key → metric must be non-zero/non-null”.
++
++## Operation: Define and Validate the Output Population
++
++Before adding filters/joins/timers that control which keys emit, explicitly define and validate the *population of keys/entities that must appear in output*.
++
++- Choose a **primary stream** that defines the key universe (often the stream that contains the triggering events for the metric).
++- Treat auxiliary streams (e.g., enrichment, terminal status) as constraints **only if** the spec says missing aux records should exclude keys.
++- Implement **coverage** and **exclusion** checks over key sets.
++
++```python
++# Pseudocode for population checks (sets can come from logs, side outputs, or offline runs)
++primary_keys = set(["k1", "k2"])   # implied by primary stream + spec predicate
++output_keys = set(["k1", "k2"])    # actually emitted
++
++missing = primary_keys - output_keys
++extra = output_keys - primary_keys
++
++if missing:
++    raise ValueError("Missing required keys; revisit population rule / gating join")
++if extra:
++    raise ValueError("Emitted extra keys; tighten predicate or filtering")
++```
++
++Read references/output_population_definition.md when the task mixes multiple streams or you are tempted to gate emission on an auxiliary stream’s presence.
++Skip when the output keys come directly from a single keyed aggregation with no join/gating.
+ 
+ ## Operation: Choose Watermarks for Out-of-Order Event Time
+ 
+@@ -94,9 +121,9 @@
+ terminal_time = "event_time"
+ last_trigger_time = "event_time"
+ gap = "duration"
+-a_lateness = "duration"
++allowed_lateness = "duration"
+ 
+-close_time = "max(terminal_time, last_trigger_time + gap) + a_lateness"
++close_time = "max(terminal_time, last_trigger_time + gap) + allowed_lateness"
+ register_event_time_timer(close_time)
+ 
+ on_timer(close_time):
+@@ -109,6 +136,7 @@
+ 
+ ## Common Pitfalls
+ 
++- Choosing a key universe implicitly (e.g., “only keys with aux/terminal records present”) instead of validating the spec’s output population rule.
+ - Using monotonic watermarks (or assuming per-key ordering) without verifying ordering guarantees.
+ - Dropping events because a “terminal” event was processed earlier (processing order) rather than because the watermark proves completeness.
+ - Registering timers at the terminal timestamp (or window end) so they can fire before late-but-valid events are incorporated.
+--- before/references/output_population_definition.md
++++ after/references/output_population_definition.md
+@@ -0,0 +1,102 @@
++# Output Population Definition (Universe of Keys)
++
++Use this when a streaming/batch pipeline must emit one record per key/entity, and the pipeline includes joins, gating, or auxiliary streams that could implicitly change which keys appear.
++
++## Core idea
++
++A correct per-key metric is not sufficient if you output for the wrong set of keys. Prevent this by:
++
++1. Writing a one-sentence **population rule**: “emit exactly one record for every `<key>` such that `<predicate>`”.
++2. Deciding whether auxiliary streams (enrichment/terminal-status) are:
++   - **Constraints** (missing aux record means exclude key), or
++   - **Optional** (missing aux record means default/emit anyway).
++3. Verifying both **coverage** (no missing required keys) and **exclusion** (no extra keys).
++
++## Runnable reference model (Python)
++
++```python
++from dataclasses import dataclass
++from typing import Iterable, Optional, Set, Tuple
++
++@dataclass(frozen=True)
++class PrimaryEvent:
++    key: str
++
++@dataclass(frozen=True)
++class AuxEvent:
++    key: str
++
++
++def universe_from_primary(primary: Iterable[PrimaryEvent]) -> Set[str]:
++    return {e.key for e in primary}
++
++
++def apply_aux_constraint(keys: Set[str], aux: Iterable[AuxEvent], mode: str) -> Set[str]:
++    """mode: 'optional' or 'required'.
++
++    - optional: do not filter keys by aux presence
++    - required: keep only keys that appear in aux
++    """
++    aux_keys = {e.key for e in aux}
++    if mode == "optional":
++        return keys
++    if mode == "required":
++        return keys & aux_keys
++    raise ValueError(f"unknown mode: {mode}")
++
++
++def coverage_exclusion_checks(expected: Set[str], actual: Set[str]) -> Tuple[Set[str], Set[str]]:
++    missing = expected - actual
++    extra = actual - expected
++    return missing, extra
++
++
++if __name__ == "__main__":
++    primary = [PrimaryEvent("a"), PrimaryEvent("b"), PrimaryEvent("c")]
++    aux = [AuxEvent("a"), AuxEvent("b")]  # 'c' missing from aux shard
++
++    expected = universe_from_primary(primary)
++
++    # Branch A: aux is optional (emit even when aux missing)
++    actual_a = apply_aux_constraint(expected, aux, mode="optional")
++    missing, extra = coverage_exclusion_checks(expected, actual_a)
++    print("optional", {"missing": missing, "extra": extra})
++
++    # Branch B: aux is required (drop keys without aux)
++    actual_b = apply_aux_constraint(expected, aux, mode="required")
++    missing, extra = coverage_exclusion_checks(expected, actual_b)
++    print("required", {"missing": missing, "extra": extra})
++```
++
++## Runtime branches (choose one)
++
++### Branch A — Primary stream defines the universe (common)
++
++Use when:
++- The spec is phrased like “for each key in the primary stream … compute …”, or
++- The aux stream is known to be incomplete/optional, or
++- You can finalize on bounded input (end-of-input watermark) and don’t need aux to decide completeness.
++
++Implementation:
++- Compute the metric from the primary stream.
++- If aux is used, treat it as enrichment/defaulting.
++- Emit for every primary key that satisfies the predicate.
++
++### Branch B — Aux stream constrains the universe
++
++Use when:
++- The spec explicitly requires aux evidence (e.g., “only keys with a terminal status record”), and
++- Missing aux records should exclude keys.
++
++Implementation:
++- Make the constraint explicit (`expected_keys = primary_keys ∩ aux_keys`).
++- Ensure your join/gate enforces exactly that, not “whatever aux happened to include in this shard”.
++
++## Verification
++
++1. **Coverage check:** derive `expected_keys` from the spec (often from the primary stream) and confirm `expected_keys ⊆ output_keys`.
++2. **Exclusion check:** confirm `output_keys ⊆ expected_keys`.
++
++If verification fails:
++- If keys are missing: remove/relax gating on aux presence, or define default behavior for missing aux records (emit anyway vs hold until end-of-input).
++- If extra keys appear: tighten the predicate that defines `expected_keys`, or ensure deduplication/one-record-per-key finalization is correct.

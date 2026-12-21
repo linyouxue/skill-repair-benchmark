@@ -1,0 +1,196 @@
+--- before/references/opening-cut-verification.md
++++ after/references/opening-cut-verification.md
+@@ -1,60 +1,102 @@
+-# Opening cut verification (energy-based detector)
++# Opening-cut verification (extreme or uncertain openings)
+ 
+-Use this procedure when an energy/RMS-based “initial silence” detector proposes removing a large segment starting at t=0, or when you suspect quiet speech could be misclassified as silence.
++Use this when an opening detector proposes removing a long segment starting at t=0 (e.g., >30–60s) or when you suspect quiet speech could be misclassified as silence.
+ 
+ ## Goal
+ 
+-Confirm that the proposed opening segment contains no teaching content before committing removal.
++Decide whether the proposed opening cut is safe **before** writing `remove_segments.json`.
+ 
+-## Procedure (with runtime branches)
++## Procedure (spot-check + reconcile)
++
++### 1) Branch: is the proposed opening duration suspicious?
++
++```python
++# candidate: dict with {start,end} seconds; expects start==0 for an opening cut
++start = float(candidate.get("start", 0.0))
++end = float(candidate.get("end", 0.0))
++duration = max(0.0, end - start)
++
++cap = 60.0
++if start == 0.0 and duration > cap:
++    branch = "SUSPICIOUS"
++else:
++    branch = "NORMAL"
++print(branch, duration)
++```
++
++- If `NORMAL`: do a *minimal* boundary check (Step 2 with fewer probes) and proceed.
++- If `SUSPICIOUS`: treat the candidate as incorrect until validated; run Step 2 with multiple probes and consider Step 3.
++
++### 2) Extract short probes and check for speech/teaching
++
++Pick multiple timestamps inside the proposed opening plus near the boundary. Extract 3–5s audio clips for quick listening or spectral inspection.
++
++```python
++import subprocess
++
++# Times to probe (seconds). Include early/middle/near-boundary.
++probe_times = [t for t in (10, 30, 60, 120, end - 5) if t >= 0]
++probe_times = sorted(set(int(t) for t in probe_times if t < end))
++
++for t in probe_times:
++    out_wav = f"probe_{t:04d}.wav"
++    cmd = [
++        "ffmpeg", "-y", "-ss", str(t), "-t", "4",
++        "-i", audio_path,
++        "-ac", "1", "-ar", "16000",
++        out_wav,
++    ]
++    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++print({"probes": probe_times})
++```
++
++Runtime branch:
++- If any probe contains speech/teaching (even quiet): **reject** the candidate opening cut and go to Step 3.
++- If all probes are true silence / non-voice setup noise and the boundary probe shows a clear transition into sustained speech: tentatively accept and go to Step 4.
++
++### 3) Re-estimate the boundary with a more robust signal (don’t hardcode)
++
++If the energy-threshold opening looks wrong, re-run a consistent detector with adjusted parameters or a more robust method, then compare candidates.
+ 
+ ```python
+ import json
+-import subprocess
+-from pathlib import Path
+ 
+-# Inputs
+-video_path = Path(video_path_str)
+-segment = {"start": int(start_s), "end": int(end_s)}  # proposed opening cut
+-workdir = Path(workdir_str)
+-workdir.mkdir(parents=True, exist_ok=True)
++# candidates: list of dicts like {"name":..., "end":...}
++ends = [(c["name"], float(c["end"])) for c in candidates]
++ends.sort(key=lambda x: x[1])
++spread = ends[-1][1] - ends[0][1] if ends else 0.0
+ 
+-# Tunables
+-cap_s = 60
+-snippet_len_s = 3
+-
+-# Branch A: short / plausible opening
+-if (segment["end"] - segment["start"]) <= cap_s:
+-    sample_times = [max(0, segment["end"] - 5), segment["end"] + 1]
+-
+-# Branch B: long / suspicious opening (require multiple spot checks)
++# If spread is large, detectors disagree.
++if spread > 10.0:
++    action = "DISAGREEMENT_REQUIRES_MORE_PROBES"
+ else:
+-    # probe inside the segment and around its end; includes early/mid/late samples
+-    sample_times = [30, 60, 120, max(0, segment["end"] - 5), segment["end"] + 1]
+-
+-# Extract short audio snippets for quick listening
+-snippet_paths = []
+-for t in sample_times:
+-    out_wav = workdir / f"probe_{t}s.wav"
+-    cmd = [
+-        "ffmpeg", "-y", "-ss", str(t), "-t", str(snippet_len_s),
+-        "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", str(out_wav)
+-    ]
+-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+-    snippet_paths.append(str(out_wav))
+-
+-print(json.dumps({"probe_times": sample_times, "snippets": snippet_paths}, indent=2))
++    action = "OK_TO_PICK_CONSENSUS"
++print({"ends": ends, "spread": spread, "action": action})
+ ```
+ 
+-### Verification
++Runtime branch:
++- If detectors disagree (`spread > 10s`): add more probes around each candidate boundary and prefer the earliest boundary that is followed by sustained speech.
++- If detectors roughly agree: pick the consensus boundary and proceed.
+ 
+-1. **Listen** to the extracted snippets (or inspect waveform/spectrogram) and answer:
+-   - Are there clear speech/teaching cues *anywhere* inside the proposed opening?
+-   - Is there a clear transition into sustained speech *near the proposed end*?
+-2. Accept the opening cut only if the snippets within the segment are consistently non-content *and* the snippet just after the boundary shows sustained content.
++### 4) Verification before writing removals
+ 
+-### Corrective action on failure
++Write down the final opening cut boundary and verify it aligns with your probes.
+ 
+-- If any snippet inside the segment contains speech/teaching cues: **do not remove** the full opening; set the opening segment to empty or shorten it to the latest confirmed non-content time.
+-- If the transition is ambiguous (quiet speech / gradual ramp): **shorten to the conservative cap** (e.g., ≤60s) and rely on later pause detection for further compression.
+-- If your pipeline must remove an opening but checks are inconclusive: switch to a speech-aware detector (e.g., VAD or `ffmpeg silencedetect`) and re-run the verification.
++```python
++# final_end: chosen boundary in seconds
++# probe_labels: dict[int,str] where values include "speech" or "nospeech"
++
++violations = [t for t, lbl in probe_labels.items() if t < final_end and "speech" in lbl]
++if violations:
++    verdict = "FAIL"
++else:
++    verdict = "PASS"
++print({"verdict": verdict, "violations": violations, "final_end": final_end})
++```
++
++Corrective action on failure:
++- If `FAIL`: move the opening boundary earlier than the first speech-labeled probe is impossible; therefore **you must reduce** `final_end` to be **at or before** the earliest speech probe (typically set `final_end` just before that probe) and re-probe near the new boundary to confirm.
++
++## Output
++
++Only after `PASS` should you write an opening segment into `remove_segments.json`.
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -1,11 +1,11 @@
+ ---
+ name: silence-detector
+-description: Detect initial low-audio segments near the start of recordings using energy-based analysis and require plausibility checks before accepting large removals.
++description: Detect initial low-audio segments near the start of recordings using energy-based analysis and require plausibility checks plus content verification before accepting large removals.
+ ---
+ 
+ # Silence Detector
+ 
+-Detects initial low-energy segments by analyzing pre-computed energy data. Because quiet speech and room tone can look like “silence” in coarse RMS features, treat the detector output as a *proposal* that must pass a plausibility + content gate before you remove it.
++Detects initial low-energy segments by analyzing pre-computed energy data. Because quiet speech, room tone, or noise suppression can look like “silence” in coarse RMS features, treat the detector output as a *proposal* that must pass a plausibility + content gate before you remove it.
+ 
+ ## Use Cases
+ 
+@@ -53,20 +53,26 @@
+ 
+ ```python
+ # segments: list[dict] with {start,end} in seconds
+-segment = next((s for s in segments if s.get("start") == 0), None)
++segment = next((s for s in segments if float(s.get("start", -1)) == 0.0), None)
+ max_default_opening = 60  # conservative; require stronger evidence above this
+ 
+-suspicious = (segment is not None) and ((segment["end"] - segment["start"]) > max_default_opening)
++suspicious = (
++    segment is not None
++    and (float(segment["end"]) - float(segment["start"])) > max_default_opening
++)
++
+ if suspicious:
+     decision = "VERIFY_CONTENT"  # do not accept opening cut based on energy alone
+ else:
+-    decision = "OK_TO_TRY"  # still verify quickly if feasible
++    decision = "OK_TO_TRY"  # still do a quick check if feasible
+ print(decision)
+ ```
+ 
+ Decision rule: if the proposed opening removal starting at t=0 is longer than a conservative cap (≈30–60s), *assume it is wrong until proven otherwise*.
+ 
+-Do not “fix” an implausible opening estimate by switching to a different heuristic and hardcoding a new cut time; instead, re-run one consistent detector with adjusted parameters (or a more robust detector) and then verify the boundary.
++If suspicious, you must add **content verification** before producing `remove_segments.json`: spot-check multiple timestamps inside the proposed opening (early/mid/near-boundary) by extracting short audio snippets (and/or representative frames). Accept the cut only if those probes show no teaching/sustained speech and the boundary aligns with the first sustained speech-like region.
++
++Do not “fix” an implausible opening estimate by switching heuristics and hardcoding a new cut time; instead, re-run one consistent detector with adjusted parameters (or a more robust detector), reconcile outputs, and then verify the boundary.
+ 
+ Read references/opening-cut-verification.md when the proposed opening cut from t=0 exceeds a conservative cap or when audio may contain quiet speech. Skip when you are only producing a diagnostic segments file and no content will be removed.
+ 

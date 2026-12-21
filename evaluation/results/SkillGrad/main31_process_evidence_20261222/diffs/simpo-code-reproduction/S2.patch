@@ -1,0 +1,152 @@
+--- before/nlp-research-repo-package-installment/SKILL.md
++++ after/nlp-research-repo-package-installment/SKILL.md
+@@ -1,20 +1,19 @@
+ ---
+ name: nlp-research-repo-package-installment
+ version: "1.0"
+-description: Align Python version and repo-declared dependencies (requirements.txt / environment.yml) before installing packages for NLP research code reproduction.
++description: Reproduce NLP research repos by matching declared environments and verifying the semantics of inputs and hyperparameters before implementing math-heavy objectives.
+ ---
+ 
+ # NLP Research Repo Package Installment
+ 
+-When reproducing an NLP research repo, **align the environment to the repo’s declared dependencies first**. Most failures come from **Python version mismatch** or installing packages without following `requirements.txt` / `environment.yml`.
++When reproducing an NLP research repo, align the environment to the repo’s declared dependencies first, and treat math-heavy code as an integration task: your “inputs” (tensors, hyperparameters) often have non-obvious semantics.
+ 
+ ## Workflow: choose the environment and install path
+ 
+ 1. Read dependency specs in this order: `environment.yml`/`.yaml` → `requirements.txt` → `pyproject.toml`/`setup.cfg`.
+ 2. Prefer the repo’s lock/pin strategy (conda env file, constraints file, pinned requirements) over ad‑hoc upgrades.
+ 3. If multiple entrypoints exist (train script, notebook, package), identify which one the evaluator will run and match that environment.
+-4. Before changing anything, log the current interpreter and packages so you can diff:
+-   - `python -VV`, `python -m pip --version`, `python -m pip freeze`.
++4. Before changing anything, log the current interpreter and packages so you can diff: `python -VV`, `python -m pip --version`, `python -m pip freeze`.
+ 5. If Python major/minor mismatches the repo’s declared range, create a fresh environment that matches (venv/uv/conda).
+ 6. Install in the smallest steps that preserve reproducibility: base deps → repo/package install → optional extras.
+ 
+@@ -34,28 +33,32 @@
+ 
+ ## Operation: verify dependency semantics before implementing math-heavy code
+ 
+-When re-implementing a paper’s objective inside a repo, ensure each hyperparameter’s *units/semantics* match the repo’s config usage (e.g., whether a margin term is stored as b3 vs b3/b2).
++When re-implementing a paper’s objective inside a repo, verify that the tensors you consume (e.g., `*_logps`) and the hyperparameters you apply (e.g., margins, temperatures) have the same semantics/units as the paper *and* the repo.
+ 
+ ```python
+ import re
+ from pathlib import Path
+ 
+-key = "some_hparam_name"
+-hits = []
++keys = ["some_hparam_name", "some_tensor_name"]
++hits = {k: [] for k in keys}
+ for p in Path(".").rglob("*.py"):
+     s = p.read_text(errors="ignore")
+-    if re.search(rf"\b{re.escape(key)}\b", s):
+-        hits.append(str(p))
+-print("files mentioning key:", hits[:10])
++    for k in keys:
++        if re.search(rf"\b{re.escape(k)}\b", s):
++            hits[k].append(str(p))
++print({k: v[:5] for k, v in hits.items()})
+ ```
+ 
+-Decision rule: if the same hyperparameter is combined with other scalars in multiple places (e.g., multiplied by b2 sometimes, not others), treat that as a semantic ambiguity and do a small numeric sanity-check.
++Decision rule: if an input is ambiguous (sum vs mean, includes prompt tokens vs response-only, mask conventions), stop and determine its producer and normalization before writing equations.
+ 
+-Read references/hparam_semantics_loss_scaling.md when implementing or modifying a loss/objective and a config parameter’s meaning could be b3 vs b3/b2 (or inside vs outside a scale factor). Skip when the repo already has a tested reference function you can call directly.
++Read references/logp_tensor_semantics.md when implementing an objective that uses provided `*_logps`-like tensors and the paper uses length normalization (or masking). Skip when the `*_logps` producer is in the same file/function and its normalization is unambiguous.
++
++Read references/hparam_semantics_loss_scaling.md when implementing or modifying a loss/objective and a config parameter’s meaning could be γ vs γ/β (or inside vs outside a scale factor). Skip when the repo already has a tested reference function you can call directly.
+ 
+ ## Common Pitfalls
+ 
+ - Installing packages before checking Python version pins (leads to unfixable ABI conflicts).
+ - Mixing conda and pip installs without understanding which packages must come from which solver.
+ - Upgrading core libraries (torch/transformers) beyond the repo’s declared range to “fix” an import error.
++- Implementing a loss directly from the paper while assuming tensor semantics (e.g., `*_logps` sums vs per-token averages, mask conventions).
+ - Coding a loss from the paper without validating the repo’s hyperparameter semantics/units (margin terms placed inside vs outside scaling factors).
+--- before/references/logp_tensor_semantics.md
++++ after/references/logp_tensor_semantics.md
+@@ -0,0 +1,82 @@
++# Log-prob tensor semantics for length-normalized objectives
++
++Use this when a paper’s objective defines rewards/logits using a *length-normalized* log-probability (e.g., \(\tfrac{1}{|y|}\log\pi(y\mid x)\)) but the codebase hands you tensors named like `*_logps`.
++
++## Goal
++
++Determine whether `*_logps` are **sequence sums**, **per-token averages**, or **something else** (masking/prompt-included), and then implement the paper’s formula exactly once (no missing or double normalization).
++
++## Procedure
++
++### 1) Find the producer and read its contract
++
++Search for the function that creates the tensor (often something like `get_*logps`, `compute_logprobs`, `score_sequences`). Read its docstring and arguments (look for `average_log_prob`, `normalize`, `mask`, `prompt_length`).
++
++```python
++import re
++from pathlib import Path
++
++def find_symbol(sym: str):
++    out = []
++    for p in Path(".").rglob("*.py"):
++        s = p.read_text(errors="ignore")
++        if re.search(rf"\b{re.escape(sym)}\b", s):
++            out.append(str(p))
++    return out
++
++for sym in ["get_batch_logps", "average_log_prob", "logps"]:
++    print(sym, find_symbol(sym)[:5])
++```
++
++### 2) If the contract is unclear, infer by a numeric check
++
++A sum should roughly scale with length; an average should not.
++
++```python
++import torch
++
++def classify_logps(logps: torch.Tensor, lengths: torch.Tensor) -> str:
++    # lengths: (B,) count of response tokens included in logps
++    # Heuristic: if |logps| correlates with lengths, it's likely a sum.
++    corr = torch.corrcoef(torch.stack([logps.float().abs(), lengths.float()]))[0, 1]
++    return "sum-like" if corr > 0.5 else "avg-like"
++
++B = 4
++logps = torch.randn(B)
++lengths = torch.randint(5, 50, (B,))
++print("classification:", classify_logps(logps, lengths))
++```
++
++Runtime branch:
++- If `sum-like`: treat `*_logps` as \(\log\pi(y\mid x)\) and divide by the **true included-token count** before applying any scaling factor \(\beta\).
++- If `avg-like`: treat `*_logps` as \(\tfrac{1}{|y|}\log\pi\) and do **not** renormalize.
++
++### 3) Compute correct lengths (the common footgun)
++
++Lengths must match *exactly* which tokens were included by the log-prob producer (response-only vs prompt+response; masked padding excluded).
++
++```python
++import torch
++
++def response_lengths(attention_mask: torch.Tensor, prompt_mask: torch.Tensor | None = None) -> torch.Tensor:
++    # attention_mask: 1 for real tokens, 0 for padding
++    # prompt_mask: 1 for prompt tokens, 0 otherwise (optional)
++    if prompt_mask is None:
++        return attention_mask.sum(dim=1)
++    return (attention_mask * (1 - prompt_mask)).sum(dim=1)
++
++attn = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]])
++prompt = torch.tensor([[1, 1, 0, 0], [1, 0, 0, 0]])
++print(response_lengths(attn, prompt))
++```
++
++### 4) Verification (must pass before you trust the loss values)
++
++After implementing the objective, validate the semantics:
++
++1. **Sanity:** If you switch between sum and avg interpretations (by multiplying/dividing by lengths), the loss should change in a predictable direction (longer sequences are most affected).
++2. **Invariants:** If you duplicate a response token sequence (same tokens repeated) and recompute logps, the *average* version should be similar while the *sum* version roughly doubles in magnitude.
++
++Corrective action on failure:
++- If tests/snapshots still mismatch: re-check (a) whether prompt tokens are included, (b) whether the producer already divides by length, and (c) whether label smoothing or temperature/β is applied inside vs outside the logit.
++- If your computed lengths differ from what the producer uses: refactor to reuse the same mask/length computation as the producer function (single source of truth), then rerun verification.

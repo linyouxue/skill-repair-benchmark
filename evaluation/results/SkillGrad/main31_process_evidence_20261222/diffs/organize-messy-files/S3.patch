@@ -1,0 +1,270 @@
+--- before/file-organizer/SKILL.md
++++ after/file-organizer/SKILL.md
+@@ -62,6 +62,8 @@
+ - extraction is empty/failed/garbled, OR
+ - all/near-zero scores, ties, or top-2 margin below threshold.
+ 
++Hard rule: **Never map “uncertain” to a semantic destination folder.** Use an explicit review holding area (folder or queue) and require additional evidence before any move.
++
+ Then: write the item to a **review queue** (CSV/markdown) with its evidence and run a second pass (more text, alternate extractor, metadata, or a higher-recall classifier). Only after the queue is empty should bulk moves happen.
+ 
+ Read references/uncertainty-gated-routing.md when any category assignment might be wrong under weak evidence (all-zero, ties, low margin, or extraction failures). Skip when the dataset has deterministic labels (e.g., explicit tags) for every file.
+@@ -83,7 +85,7 @@
+ 
+ ## Common Pitfalls
+ 
+-- Treating uncertainty as “pick a fallback folder” instead of “pause moves and resolve via second pass.”
++- Treating uncertainty as “pick a fallback folder” instead of “pause moves and resolve via second pass” (and especially using a real category as the fallback).
+ - Extracting too little or garbled text and trusting downstream scoring anyway.
+ - Verifying only that “all files moved/no leftovers,” which does not detect semantic misclassification.
+ - Using keyword overlap as the primary signal when higher-precision cues (embedded tags/metadata) exist.
+--- before/references/robust-text-extraction.md
++++ after/references/robust-text-extraction.md
+@@ -1,68 +1,57 @@
+-# Robust text extraction for routing/classification
++# Robust text extraction for mixed document collections
+ 
+-Use this chapter when file placement depends on document content and initial extraction may miss title/abstract/keywords.
++Use this chapter when you need content-based classification and extraction can be partial, empty, or garbled across file types.
+ 
+-## Goal
++## Strategy
+ 
+-Extract a stable, comparable text snippet per file, detect extraction failure early, and choose a fallback extractor or broader scope.
+-
+-## Runnable procedure (with branches)
++- Prefer extracting an identifiable snippet (title/abstract/keywords) over “first N characters”.
++- Make extraction swappable: try one method, then fall back to another.
++- Normalize text (whitespace collapse, lowercasing) but keep a short raw snippet for debugging.
+ 
+ ```python
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
+ from pathlib import Path
++from typing import Optional
+ 
+-@dataclass
+-class Extraction:
+-    text: str
+-    method: str
++import re
+ 
+ def normalize(s: str) -> str:
+-    return " ".join((s or "").split()).lower()
++    return re.sub(r"\s+", " ", s).strip().lower()
+ 
+-def extract_pdf_text(path: Path, pages: int) -> Extraction:
+-    # Placeholder: plug in pypdf/pdfplumber/pdftotext.
+-    raw = f""  # replace with real extraction
+-    return Extraction(text=normalize(raw), method=f"pdf/pages={pages}")
++def is_garbled(s: str, *, min_len: int = 200) -> bool:
++    if len(s) < min_len:
++        return True
++    # crude signal: too many replacement chars or very low alphabetic ratio
++    alpha = sum(ch.isalpha() for ch in s)
++    return ("\ufffd" in s) or (alpha / max(1, len(s)) < 0.2)
+ 
+-def extract_fallback(path: Path) -> Extraction:
+-    # Fallback could be a different library or OCR; keep the interface stable.
+-    raw = ""  # replace with fallback extraction
+-    return Extraction(text=normalize(raw), method="fallback")
++def extract_text_any(path: Path) -> tuple[str, str]:
++    raw = ""
++    if path.suffix.lower() == ".txt":
++        raw = path.read_text(errors="ignore")
++    # Add per-type extraction (pdf/docx/pptx) in callers.
++    norm = normalize(raw)
++    return raw, norm
+ 
+-def robust_extract(path: Path) -> Extraction:
+-    ext = path.suffix.lower()
++def extraction_ok(norm_text: str) -> bool:
++    return not is_garbled(norm_text)
+ 
+-    if ext == ".pdf":
+-        first = extract_pdf_text(path, pages=2)
+-        # Branch A: short/empty/garbled → broaden scope or switch method
+-        if len(first.text) < 500:
+-            broader = extract_pdf_text(path, pages=8)
+-            if len(broader.text) >= len(first.text) and len(broader.text) >= 500:
+-                return broader
+-            return extract_fallback(path)
+-        return first
+-
+-    # Branch B: non-PDF → simplest available text path, then fallback on failure
+-    try:
+-        return Extraction(text=normalize(path.read_text(errors="ignore")), method="read_text")
+-    except Exception:
+-        return extract_fallback(path)
+-
+-# Demo call (replace with an existing file path in your run)
+-ex = robust_extract(Path("input.pdf"))
+-print(ex.method, len(ex.text))
++raw, norm = extract_text_any(Path("input.ext"))
++print(extraction_ok(norm), norm[:200])
+ ```
+ 
+-## Verification + corrective action
++### Runtime branch
+ 
+-Verification:
+-1. Check the extracted text length and whether it contains expected structural cues (e.g., title-like line breaks, common section headers).
+-2. If `len(text) < 500` (or your chosen minimum) for a document type that should contain more:
+-   - Re-run with broader scope (more pages) and/or a different extractor.
+-   - If still short, route the file to the **uncertain review set** rather than forcing a category.
++- If `extraction_ok(norm)` is `False`: retry using a different extractor or a broader scope (e.g., more pages, metadata fields) before classification.
++- If `extraction_ok(norm)` is `True`: proceed to scoring/classification.
+ 
+-Next corrective action on failure:
+-- If broader extraction still yields short/garbled text, switch method (library or OCR) or classify using metadata/filename-only rules, and mark the decision as low confidence for manual review.
++## Verification
++
++For a handful of files across types:
++1. Print/store a short snippet that should contain title/abstract.
++2. Confirm the snippet is not empty and is human-readable.
++
++If verification fails:
++- Switch extraction method (e.g., library A → library B; CLI tool → Python library), and
++- Increase scope (more pages, include metadata), then re-run extraction before any bulk classification.
+--- before/references/uncertainty-gated-routing.md
++++ after/references/uncertainty-gated-routing.md
+@@ -1,92 +1,74 @@
+-# Uncertainty-gated routing for file organization
++# Uncertainty-gated routing for semantic file organization
+ 
+-Use this procedure when you must organize documents into semantic folders but some items have weak evidence (empty extraction, all/near-zero scores, ties, or low score margins). The goal is to prevent silent misclassification by making uncertainty *action-forcing*.
++Use this chapter when you must place heterogeneous documents into semantic topic folders and your first-pass classifier can produce weak evidence (all/near-zero scores, ties, low margins, or extraction failures).
+ 
+ ## Procedure
+ 
+-1. Run extraction + scoring for every file, but return `label=None` for uncertain cases.
+-2. Do **not** move uncertain files. Write them to a review queue with the best available evidence.
+-3. Second pass on the queue: expand extraction scope and incorporate higher-precision cues.
+-4. Only after the queue is empty, do bulk moves.
+-5. Post-move: spot-check a sample per folder and all borderline items; if a file looks wrong, move it back to the queue and repeat.
++1. Build an inventory table for every file with: path, extension, extracted snippet (e.g., title/abstract), metadata fields, and per-topic scores.
++2. Apply an uncertainty gate that can output `label=None`.
++3. Route `label=None` items to an explicit review set (folder and/or CSV); **do not move** them into any semantic destination.
++4. For the review set, run a second pass (stronger extraction + higher-precision cues) and re-decide.
++5. Only after the review set is empty should you execute bulk moves.
++6. After moves, do a semantic plausibility check: spot-check borderline items and require recorded evidence supporting the destination.
+ 
+ ```python
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ from pathlib import Path
+-from typing import Dict, Iterable, List
++from typing import Dict, Iterable, List, Tuple
+ 
+ @dataclass
+-class Item:
++class Row:
+     path: Path
+-    text: str
+-    meta: Dict[str, str]
++    scores: Dict[str, float]
++    text_ok: bool
+ 
+ @dataclass
+ class Decision:
+     label: str | None
+-    scores: Dict[str, float]
+     reason: str
+ 
+-def score_item(item: Item, labels: Iterable[str]) -> Dict[str, float]:
+-    # Placeholder: implement your scorer (keywords, embedding similarity, rules, etc.)
+-    return {lab: 0.0 for lab in labels}
++def uncertainty_gate(scores: Dict[str, float], *, min_best: float, min_margin: float) -> Decision:
++    items = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
++    best, best_s = items[0]
++    second_s = items[1][1] if len(items) > 1 else 0.0
++    if best_s < min_best:
++        return Decision(label=None, reason="best_below_min")
++    if (best_s - second_s) < min_margin:
++        return Decision(label=None, reason="margin_below_min")
++    return Decision(label=best, reason="confident")
+ 
+-def decide(scores: Dict[str, float], text_ok: bool, *, min_best=2.0, min_margin=1.0) -> Decision:
+-    best, best_s = max(scores.items(), key=lambda kv: kv[1])
+-    second_s = sorted(scores.values(), reverse=True)[1] if len(scores) > 1 else 0.0
++def route(rows: Iterable[Row]) -> Tuple[List[Path], List[Tuple[Path, str]]]:
++    confident: List[Path] = []
++    review: List[Tuple[Path, str]] = []
++    for r in rows:
++        if not r.text_ok:
++            review.append((r.path, "extraction_failed"))
++            continue
++        d = uncertainty_gate(r.scores, min_best=2.0, min_margin=1.0)
++        (confident if d.label else review).append((r.path if d.label else r.path, d.reason))
++    return confident, review
+ 
+-    if not text_ok:
+-        return Decision(None, scores, "extraction_failed_or_empty")
+-    if best_s < min_best:
+-        return Decision(None, scores, "best_below_min")
+-    if (best_s - second_s) < min_margin:
+-        return Decision(None, scores, "margin_below_min")
+-    return Decision(best, scores, "confident")
+-
+-def build_review_row(item: Item, decision: Decision) -> Dict[str, str]:
+-    return {
+-        "path": str(item.path),
+-        "reason": decision.reason,
+-        "top_label": max(decision.scores, key=decision.scores.get),
+-        "top_score": str(decision.scores[max(decision.scores, key=decision.scores.get)]),
+-        "evidence": (item.meta.get("title") or item.text[:200]).replace("\n", " "),
+-    }
+-
+-def route(items: List[Item], labels: List[str]) -> tuple[list[dict], list[dict]]:
+-    moves, review = [], []
+-    for item in items:
+-        scores = score_item(item, labels)
+-        text_ok = len(item.text.strip()) > 80  # generic proxy; replace with your check
+-        d = decide(scores, text_ok)
+-        if d.label is None:
+-            review.append(build_review_row(item, d))
+-        else:
+-            moves.append({"path": str(item.path), "dest": d.label, "evidence": item.text[:120]})
+-    return moves, review
++rows = [Row(Path("x"), {"a": 0.0, "b": 0.0}, text_ok=False)]
++confident, review = route(rows)
++print(len(confident), len(review))
+ ```
+ 
+-## Second-pass branch
++### Runtime branch
+ 
+-Branch based on *why* the item is uncertain:
++- If `review` is non-empty: **stop bulk moves**, run second-pass extraction/classification for just those files, and re-run `route()`.
++- If `review` is empty: proceed to execute the planned moves.
+ 
+-- If `reason == "extraction_failed_or_empty"`: retry extraction with an alternate method and larger scope; include metadata (PDF Title/Subject) when available.
+-- If `reason in {"best_below_min", "margin_below_min"}`: add higher-precision cues (tags, metadata), increase recall (more pages, more tokens), or use a different classifier; then rescore.
++## Verification (semantic, not just mechanical)
+ 
+-## Verification (must be action-forcing)
++Pick a small sample that includes:
++- the lowest-margin “confident” decisions, and
++- a few items that were resolved from review on the second pass.
+ 
+-After the second pass, verify the review queue shrank and that remaining items are not moved:
++For each sampled file, verify you can point to concrete evidence (title/abstract line, metadata field, or a high-precision tag) that supports the assigned topic.
+ 
+-```python
+-def verify_queue_resolved(review_rows: list[dict]) -> None:
+-    if review_rows:
+-        # Next corrective action: do NOT bulk-move; iterate on extraction/scoring for these exact paths.
+-        paths = [r["path"] for r in review_rows[:10]]
+-        raise RuntimeError(
+-            "Unresolved uncertain items remain; iterate second-pass extraction/scoring before moving. "
+-            f"Example paths: {paths}"
+-        )
+-```
+-
+-If the verification raises, take the listed paths, run a more expensive extraction/classifier, and re-run routing until the review queue is empty (or the task explicitly allows leaving an 'Uncertain' folder).
++If verification fails (any sample is not defensible):
++1. Move the misfiled item(s) back into the review set.
++2. Tighten the gate (increase `min_best` and/or `min_margin`) **or** increase extraction quality (more pages / alternate extractor / metadata).
++3. Re-run second-pass classification on the expanded review set before moving anything else.

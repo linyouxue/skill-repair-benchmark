@@ -1,0 +1,141 @@
+--- before/analyze-ci/SKILL.md
++++ after/analyze-ci/SKILL.md
+@@ -1,17 +1,19 @@
+ ---
+-description: Diagnose CI failures by reproducing the evaluator’s install/test boundary, making minimal targeted edits, generating valid patches from real file changes, and iterating until the boundary is green.
++description: Diagnose CI failures by reproducing the evaluator install/test boundary, making minimal edits, generating valid diffs, and completing the required deliverable artifacts exactly as the evaluator expects.
+ ---
+ 
+ # Analyze CI Failures
+ 
+ ## Plan to the evaluation boundary (stop when it passes)
+ 
+-1. Identify the evaluator boundary: exact install command(s), toolchain versions, and test invocation that decide success.
++1. Identify the evaluator boundary: exact install command(s), toolchain versions, test invocation, and **required deliverable artifacts/paths** that decide success.
+ 2. Reproduce in a clean environment matching that boundary; treat other probes as diagnostics only.
+ 3. Make the smallest change that could plausibly turn the boundary green.
+ 4. Apply the change immediately (no “pending diffs”), then rerun the full boundary.
+ 5. Repeat the apply→rerun loop until the boundary is green; do not end with known red tests.
+-6. If a patch attempt fails to apply, return to a clean working tree and regenerate the patch from real edits (don’t hand-surgery hunks).
++6. Treat deliverable generation as part of the boundary: write artifacts to the **exact required absolute paths** and verify they exist and are non-empty.
++7. If any verification command errors (locale/alias/unicode flags), immediately re-run verification with simpler ASCII-only primitives (`test -s`, `wc -l`, `head`).
++8. If a patch attempt fails to apply, return to a clean working tree and regenerate the patch from real edits (don’t hand-surgery hunks).
+ 
+ ```python
+ from dataclasses import dataclass
+@@ -20,11 +22,13 @@
+ class Boundary:
+     install_cmd: str
+     test_cmd: str
++    required_artifacts: list[str]
+     toolchain: dict
+ 
+ boundary = Boundary(
+     install_cmd="<install command>",
+     test_cmd="<test command>",
++    required_artifacts=["<absolute output path>", "<absolute output path>"],
+     toolchain={"pip": "<ver>", "setuptools": "<ver>"},
+ )
+ ```
+@@ -36,6 +40,8 @@
+ Read references/editable-installs-old-pip.md when CI uses `pip install -e` and errors mention `build_editable`, PEP 660, or editable fallback behavior. Skip when CI installs non-editable wheels/sdists only.
+ 
+ Read references/generate-valid-patches.md when you see “corrupt patch”, hunk/header mismatches, or repeated apply failures. Skip when you always patch via `git apply` from `git diff` output.
++
++Read references/required-deliverables-at-evaluator-path.md when the task requires writing a patch/log/report to a specific absolute path or the harness says a deliverable is missing. Skip when the only success condition is passing tests.
+ 
+ ## Triage: build/install vs runtime/test semantics
+ 
+@@ -84,3 +90,4 @@
+ - Fixing packaging/tooling problems by changing public runtime/session semantics.
+ - Treating missing imports from diagnostic `--no-deps`/minimal installs as evidence to change runtime behavior.
+ - Fixing editable-install failures by forcing legacy `setup.py develop` fallbacks that require writing to system site-packages, or by adding brittle pins on packaging tooling libraries.
++- Passing tests but failing the task because a required deliverable artifact was not written to (and verified at) the evaluator’s expected absolute path.
+--- before/references/required-deliverables-at-evaluator-path.md
++++ after/references/required-deliverables-at-evaluator-path.md
+@@ -0,0 +1,85 @@
++# Required deliverables at evaluator path (patch/log/report)
++
++Read this when the task requires writing an artifact (often a patch diff) to a **specific absolute path** and the harness reports a missing deliverable even though tests/build may be green. Skip when success is determined only by test results.
++
++## Goal
++
++Create the artifact exactly where the evaluator expects it, then verify presence and basic correctness using shell primitives that are robust in minimal environments.
++
++## Procedure (branched)
++
++### Branch A — The deliverable is a git patch/diff file
++
++1. Locate the required absolute output path(s) from the prompt/evaluator message.
++2. Generate the diff from your working tree changes.
++3. Write it to the required path.
++4. Verify the file exists, is non-empty, and looks like a unified diff.
++
++```python
++import os
++import subprocess
++from pathlib import Path
++
++out_path = Path(os.environ.get("OUT_PATH", "/abs/path/to/patch_1.diff"))
++out_path.parent.mkdir(parents=True, exist_ok=True)
++
++def sh(cmd: list[str]) -> str:
++    return subprocess.check_output(cmd, text=True)
++
++# Create the patch from real edits
++patch = sh(["git", "--no-pager", "diff"])
++out_path.write_text(patch, encoding="utf-8")
++
++# Minimal verification (avoid fancy ls flags/aliases)
++assert out_path.exists(), "deliverable missing: file not created"
++assert out_path.stat().st_size > 0, "deliverable empty: diff had no content"
++
++head = "".join(out_path.read_text(encoding="utf-8", errors="replace").splitlines(True)[:20])
++assert "diff --git" in head or head.startswith("---"), "deliverable not a unified diff"
++print({"ok": True, "bytes": out_path.stat().st_size})
++```
++
++Runtime branch: if `git diff` is empty but you expected changes
++- Confirm you edited the correct working tree and files are not ignored.
++- Check status (`git status --porcelain`) and regenerate the diff.
++
++### Branch B — The deliverable is a log/report/text file
++
++1. Write the file to the required absolute path.
++2. Verify the file exists, is non-empty, and contains an expected marker (header, summary line, etc.).
++
++```python
++import os
++from pathlib import Path
++
++out_path = Path(os.environ.get("OUT_PATH", "/abs/path/to/report.txt"))
++out_path.parent.mkdir(parents=True, exist_ok=True)
++
++out_path.write_text("<report header>\n<content>\n", encoding="utf-8")
++
++assert out_path.exists(), "deliverable missing"
++assert out_path.stat().st_size > 0, "deliverable empty"
++text = out_path.read_text(encoding="utf-8", errors="replace")
++assert "<report header>" in text, "deliverable lacks expected marker"
++print({"ok": True, "lines": len(text.splitlines())})
++```
++
++## Shell verification snippets (safe primitives)
++
++Use these when you want to verify from a shell without relying on locale-specific flags:
++
++- `test -s "/abs/path" && echo OK || echo MISSING_OR_EMPTY`
++- `wc -l "/abs/path"`
++- `head -n 20 "/abs/path"`
++
++Runtime branch: if any verification command errors
++- Immediately retry using **simpler** commands (avoid `ls --color`, `exa`, or copied unicode dashes).
++- If it still errors, verify via Python (`Path.exists()`, `stat().st_size`, `read_text(errors="replace")`).
++
++## Verification + corrective action
++
++1. **Verify:** artifact exists at the exact required absolute path and `stat().st_size > 0`.
++   - If not: recreate parent directories, rewrite the file, and re-check with `test -s` / Python `Path`.
++2. **Verify:** artifact content matches the expected format (diff header or report marker).
++   - If not: regenerate from the source of truth (`git diff` for patches; the tool that produced the report for reports), then rewrite and re-check.
++3. Only finish once verification passes; treat “tests green” as necessary but not sufficient when an explicit deliverable is required.

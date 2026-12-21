@@ -1,0 +1,121 @@
+--- before/maven-build-lifecycle/SKILL.md
++++ after/maven-build-lifecycle/SKILL.md
+@@ -1,15 +1,27 @@
+ ---
+ name: maven-build-lifecycle
+-description: Use when working with Maven build phases, goals, profiles, or customizing the build process for Java projects.
++description: Use when iterating on Maven builds so each patch is validated by rerunning the same target command until the full reactor is green.
+ ---
+ 
+ # Maven Build Lifecycle
+ 
+ Master Maven's build lifecycle including phases, goals, profiles, and build customization for efficient Java project builds.
+ 
+-## Overview
+-
+-Maven's build lifecycle is a well-defined sequence of phases that execute in order. Understanding the lifecycle is essential for effective build configuration and optimization.
++## Verify-first workflow (close the loop)
++
++1. Run the exact CI/target command (same `-f`, profiles, and flags) and treat the first failure as your current gate.
++2. Fix only the earliest failing module/phase first (dependency resolution → compile → tests → packaging), then re-run the same command immediately.
++3. When tests fail, read the Surefire/Failsafe report files under `target/*-reports/` for the authoritative stack trace and assertion diff.
++4. If investigation starts to sprawl, narrow it: re-check command spelling/flags and prefer report files over repeated greps.
++
++```bash
++mvn -B -e verify
++# if the reactor fails, fix the first failing module/phase, then re-run:
++mvn -B -e verify
++```
++
++Read references/maven-test-failure-loop.md when `mvn ... test/verify` fails in Surefire/Failsafe and you need a tight diagnose→patch→rerun loop.
++Skip when you already have a single known failing test with a clear minimal fix.
+ 
+ ## Default Lifecycle Phases
+ 
+@@ -495,14 +507,15 @@
+ 
+ ## Common Pitfalls
+ 
+-1. **Skipping Tests** - Don't skip tests in CI
+-2. **SNAPSHOT in Release** - Remove snapshots before release
+-3. **Missing Clean** - Stale files causing issues
+-4. **Profile Conflicts** - Overlapping profile configurations
+-5. **Resource Filtering** - Accidentally filtering binaries
+-6. **Phase Confusion** - Running wrong phase
+-7. **Memory Issues** - Insufficient heap for large builds
+-8. **Reactor Order** - Module dependency issues
++1. **Stopping early** - A build that "gets further" is still failing; iterate until the exact target command is green.
++2. **Skipping Tests** - Don't skip tests in CI
++3. **SNAPSHOT in Release** - Remove snapshots before release
++4. **Missing Clean** - Stale files causing issues
++5. **Profile Conflicts** - Overlapping profile configurations
++6. **Resource Filtering** - Accidentally filtering binaries
++7. **Phase Confusion** - Running wrong phase
++8. **Memory Issues** - Insufficient heap for large builds
++9. **Reactor Order** - Module dependency issues
+ 
+ ## CI/CD Integration
+ 
+--- before/references/maven-test-failure-loop.md
++++ after/references/maven-test-failure-loop.md
+@@ -0,0 +1,60 @@
++# Maven test-failure loop: diagnose → patch → rerun
++
++Use this when `mvn test` / `mvn verify` fails in Surefire or Failsafe and you need to converge quickly without spending time on noisy exploration.
++
++## Procedure
++
++1. **Re-run once with useful output**: run the same command with `-e` (stack traces) and optionally `-DtrimStackTrace=false`.
++2. **Find the first failing module**: in a multi-module build, focus on the earliest module that fails (or use `-rf :artifactId` to resume once fixed).
++3. **Read the report files** (authoritative):
++   - Surefire: `target/surefire-reports/*.txt` and `*.xml`
++   - Failsafe: `target/failsafe-reports/*.txt` and `*.xml`
++4. **Classify the failure**:
++   - **Assertion mismatch**: expected vs actual differs.
++   - **Exception/timeout**: null pointer, resource missing, flaky time.
++   - **Environment/JDK model difference**: reflection/annotation processing/compiler element model changed across JDKs.
++5. **Apply the minimal fix** aimed at the classification.
++
++## Runnable helper (parse failing tests)
++
++```python
++from __future__ import annotations
++
++import glob
++import pathlib
++
++REPORT_DIRS = ["target/surefire-reports", "target/failsafe-reports"]
++
++failing = []
++for d in REPORT_DIRS:
++    for p in glob.glob(str(pathlib.Path(d) / "TEST-*.xml")):
++        xml = pathlib.Path(p).read_text(errors="ignore")
++        if "<failure" in xml or "<error" in xml:
++            failing.append(p)
++
++if not failing:
++    print("No failing TEST-*.xml found (check module selection / nonstandard report paths).")
++else:
++    print("Failing reports:")
++    for p in failing:
++        print(" -", p)
++```
++
++## Branches for fixes
++
++### Branch A — Assertion mismatch (most common)
++
++- Patch production code if the test is capturing a real regression.
++- Patch the test if it relies on brittle ordering, message text, or implementation detail.
++
++### Branch B — Environment/JDK model difference
++
++- Prefer making the implementation robust (e.g., handle additional element kinds, ignore compiler-synthesized wrappers, avoid relying on `toString()` formats).
++- If behavior legitimately differs by JDK, make the test conditional on an observed property (not just `java.version`) so it remains meaningful.
++
++## Verification (must be green)
++
++1. Re-run the *same* failing command.
++2. If it still fails:
++   - If the failing test set changed: repeat from step 3 focusing on the new first failure.
++   - If the same test still fails: open the corresponding `*.txt` report and adjust the patch (do not continue broad greps).

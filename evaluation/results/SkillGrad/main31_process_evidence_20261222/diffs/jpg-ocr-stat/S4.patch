@@ -1,0 +1,188 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: xlsx
+-description: Create, edit, and validate .xlsx spreadsheets with formulas, formatting, and data analysis using pandas/openpyxl, then re-open the saved file to confirm schema and add semantic audits when values come from OCR/parsing.
++description: Create, edit, and validate .xlsx spreadsheets with formulas, formatting, and data analysis using pandas/openpyxl, then re-open the saved file to confirm schema and run semantic audits when values come from heuristics like OCR/parsing.
+ license: Proprietary. LICENSE.txt has complete terms
+ ---
+ 
+@@ -72,7 +72,7 @@
+ 
+ ## Workflow: write, then verify the saved artifact
+ 
+-After producing an output .xlsx, do not declare completion until you re-open the saved file and check evaluator-visible invariants (file exists, sheet set/names, schema, row count/order, and a few sanity checks).
++After producing an output .xlsx, do not declare completion until you re-open the saved file and check evaluator-visible invariants (file exists, sheet set/names, schema, row count/order, and a few sanity checks). When values come from heuristics (OCR/parsing), add a lightweight *systematic* semantic audit across all rows (anomaly scan + review of every flagged row) and apply a null-on-ambiguity policy before finalizing.
+ 
+ ```python
+ from pathlib import Path
+@@ -89,7 +89,7 @@
+ assert len(df) > 0
+ ```
+ 
+-Decision rule: treat “schema passes” as a gate, not as proof of correctness—when values are produced by heuristics (OCR/parsing), add a lightweight semantic audit before finalizing.
++Decision rule: treat “schema passes” as a gate, not as proof of correctness—when values are produced by heuristics (OCR/parsing), block completion until (1) an anomaly scan is run over the full output table, (2) every flagged row is inspected against the source snippet, and (3) unresolved ambiguity becomes null rather than a guess.
+ 
+ Read references/postwrite_verify.md when the task has strict sheet-name/header/row-order requirements or the run involved multiple iterations where an earlier logic version could have been saved. Skip when you are only doing in-memory analysis with no file to deliver.
+ 
+@@ -116,7 +116,7 @@
+ 
+ ## Operation: extract structured fields from noisy text (OCR/parsing)
+ 
+-When filling spreadsheet cells from OCR/text parsing, avoid “first match / last number” heuristics; instead, collect candidates, score them using local context, and run an anomaly scan over the extracted columns before writing.
++When filling spreadsheet cells from OCR/text parsing, avoid “first match / last number” heuristics; instead, collect candidates, score them using local context (positive priorities + negative exclusions), and allow null outputs when ambiguity remains after scoring.
+ 
+ ```python
+ import re
+@@ -132,7 +132,7 @@
+ best = sorted(candidates, key=lambda c: (c["line"], c["pos"]))[:1]
+ ```
+ 
+-Decision rule: if there are multiple plausible candidates (or OCR is noisy), prefer scoring + an audit over committing to a single positional rule.
++Decision rule: if the best candidate is supported only by generic keywords (or multiple close candidates remain), prefer returning null + flagging the row for review over committing to a positional tie-breaker.
+ 
+ Read references/ocr_field_selection.md when populating rows from OCR text/images (receipts, invoices, screenshots) and the document can contain multiple plausible dates/totals/IDs. Skip when values come from a machine-readable export (CSV/database) with unambiguous fields.
+ 
+@@ -334,4 +334,4 @@
+ - Opening with `data_only=True` and then saving, which can permanently replace formulas with values.
+ - Hardcoding computed results in Python instead of writing formulas, which makes the workbook non-recalculable.
+ - Writing formulas but skipping recalc.py, leading to stale/blank computed values in the delivered file.
+-- Passing post-write schema checks while silently extracting the wrong content (common when values come from OCR/parsing heuristics); run an anomaly scan and review flagged rows before finalizing.
++- Passing post-write schema checks while silently extracting the wrong content (common when values come from OCR/parsing heuristics); run a full-table anomaly scan, review every flagged row against source snippets, and return null on unresolved ambiguity.
+--- before/xlsx/references/ocr_field_selection.md
++++ after/xlsx/references/ocr_field_selection.md
+@@ -44,50 +44,69 @@
+ 
+ ### Branch A — multiple candidates exist (the common hard case)
+ 
+-Score candidates rather than taking “first/last”:
++Score candidates rather than taking “first/last”. For totals, use *explicit positive priorities* and *uniform negative exclusions* so the logic doesn’t collapse back into “match TOTAL then take the last number”.
+ 
+-- Keyword proximity: reward candidates on lines containing (or near) target keywords.
+-- Negative patterns: penalize candidates in lines that look like “subtotal”, “tax”, “change”, “items/qty”, “invoice no”, “auth”, “ref”.
+-- Plausibility: for money-like totals, require a strict money token (2 decimals) and prefer currency markers; for dates, prefer a parseable date and penalize lines that look like “print time” / “timestamp”.
+-- Position prior: treat position as a weak tie-breaker only (receipts vary; OCR line order is imperfect).
++**Totals: positive priorities (highest first)**
++1) GRAND TOTAL / TOTAL AMOUNT / AMOUNT DUE / BALANCE DUE
++2) TOTAL RM / TOTAL: RM / TOTAL (RM) / TOTAL ROUNDED (or similar strong currency-marked totals)
++3) Generic TOTAL (only when not in a tax/summary/payment context)
++
++**Totals: negative exclusions (apply to *all* keyword groups)**
++Skip or heavily penalize candidates whose local window contains any of:
++- tax/summary: GST, SST, VAT, TAX, SUMMARY
++- non-final amounts: SUBTOTAL, ROUNDING, DISCOUNT, ADJ/ADJUST, SURCHARGE, SERVICE CHARGE
++- payment/change: CASH, PAID, TENDERED, CHANGE, CARD, VISA, MASTER
++- counts/IDs: QTY, ITEMS, INVOICE, RECEIPT NO, REF, AUTH, ID
+ 
+ ```python
+ import math
+ 
+ def score_candidate(c: Candidate, lines: list[str], target: str) -> float:
+     ln = c.context.lower()
+-    kw = {
+-        "date": ["date", "invoice date", "txn", "purchase"],
+-        "total": ["grand total", "amount due", "balance due", "total"],
+-    }
+-    neg = ["subtotal", "tax", "change", "qty", "items", "invoice", "ref", "auth"]
++
++    pos_hi = ["grand total", "total amount", "amount due", "balance due"]
++    pos_mid = ["total rm", "total: rm", "total (rm)", "total rounded"]
++    pos_lo = ["total"]
++
++    neg = [
++        "gst", "sst", "vat", "tax", "summary",
++        "subtotal", "rounding", "discount", "adjust", "adj", "surcharge", "service charge",
++        "cash", "paid", "tender", "change", "card", "visa", "master",
++        "qty", "items", "invoice", "receipt no", "ref", "auth", " id",
++    ]
+ 
+     s = 0.0
+-    if any(k in ln for k in kw.get(target, [])):
+-        s += 5.0
+-    if any(n in ln for n in neg):
+-        s -= 4.0
+ 
+-    # local proximity window (neighbor lines)
++    # local proximity window (neighbors)
+     win = " ".join(lines[max(0, c.line_idx-1):min(len(lines), c.line_idx+2)]).lower()
+-    if any(k in win for k in kw.get(target, [])):
+-        s += 2.0
++
++    if target == "total" and any(n in win for n in neg):
++        s -= 8.0
++
++    if target == "total":
++        if any(k in win for k in pos_hi):
++            s += 8.0
++        elif any(k in win for k in pos_mid):
++            s += 6.0
++        elif any(k in win for k in pos_lo):
++            s += 2.0
+ 
+     # plausibility
+     if c.kind == "money":
+-        if re.search(r"\b(?:rm|myr|usd|eur|\$)\b", ln):
+-            s += 1.5
+-        # strict: avoid 3-decimal OCR noise by not accepting it as money
++        # strict money token: prefer 2 decimals; currency marker helps
+         s += 1.0 if re.search(r"\.\d{2}$", c.value) else -2.0
++        s += 1.5 if re.search(r"\b(?:rm|myr|usd|eur|\$)\b", win) else 0.0
++
+     if c.kind == "date":
+         s += 1.0 if _try_parse_date(c.value) else -5.0
+ 
+-    # weak position prior (bottom-ish for totals; top-ish for dates)
+-    pos = c.line_idx / max(1, len(lines)-1)
++    # weak position prior only
++    pos = c.line_idx / max(1, len(lines) - 1)
+     if target == "total":
+         s += 0.5 * pos
+     if target == "date":
+         s += 0.5 * (1.0 - pos)
++
+     return s
+ 
+ def _try_parse_date(s: str) -> bool:
+@@ -100,13 +119,40 @@
+     return False
+ ```
+ 
+-Runtime branch: if you found a keyword line (e.g., TOTAL/AMOUNT DUE) but there is no strict money token on that same line, scan forward across several subsequent non-empty lines for strict money tokens, then rescore using the keyword line as context.
++Runtime branch: if you found a strong keyword line (e.g., TOTAL RM / AMOUNT DUE) but there is no strict money token on that same line, scan forward across several subsequent non-empty lines for strict money tokens, then rescore using the keyword line’s window as context.
+ 
+ ### Branch B — only one candidate exists (the easy case)
+ 
+ Still validate plausibility:
+ - Date parses and is within a reasonable year range.
+ - Total is a strict money token (2 decimals) or has a currency marker.
++
++## Null-on-ambiguity policy (required when spec allows null)
++
++After scoring, do not guess when confidence is low.
++
++```python
++from typing import Optional
++
++def pick_best_or_null(scored: list[tuple[Candidate, float]], margin: float = 1.0, min_score: float = 2.0) -> Optional[Candidate]:
++    if not scored:
++        return None
++    scored = sorted(scored, key=lambda t: t[1], reverse=True)
++    (c1, s1) = scored[0]
++    s2 = scored[1][1] if len(scored) > 1 else float("-inf")
++
++    # Branch A: low absolute confidence
++    if s1 < min_score:
++        return None
++
++    # Branch B: ambiguity (top-2 too close)
++    if (s1 - s2) < margin:
++        return None
++
++    return c1
++```
++
++Verification + corrective action: if many rows become null (or many are ambiguous), loosen/strengthen *rules* (priority keywords, exclusions, scan window) and re-run end-to-end; do not fill nulls by hand unless explicitly allowed.
+ 
+ ## Post-extraction anomaly scan (required)
+ 

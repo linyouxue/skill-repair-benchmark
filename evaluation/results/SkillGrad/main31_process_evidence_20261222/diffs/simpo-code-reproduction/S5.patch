@@ -1,0 +1,136 @@
+--- before/nlp-research-repo-package-installment/SKILL.md
++++ after/nlp-research-repo-package-installment/SKILL.md
+@@ -1,7 +1,7 @@
+ ---
+ name: nlp-research-repo-package-installment
+-version: "1.2"
+-description: Reproduce NLP research repos by matching declared environments and verifying the semantics of tensors and hyperparameters before implementing math-heavy objectives.
++version: "1.3"
++description: Reproduce NLP research repos by stabilizing the evaluator entrypoint, matching declared environments, and verifying tensor/hyperparameter semantics before implementing math-heavy objectives.
+ ---
+ 
+ # NLP Research Repo Package Installment
+@@ -12,10 +12,14 @@
+ 
+ 1. Read dependency specs in this order: `environment.yml`/`.yaml` → `requirements.txt` → `pyproject.toml`/`setup.cfg`.
+ 2. Prefer the repo’s lock/pin strategy (conda env file, constraints file, pinned requirements) over ad‑hoc upgrades.
+-3. If multiple entrypoints exist (train script, notebook, package), identify which one the evaluator will run and match that environment.
++3. Identify the evaluator entrypoint (test command / script / module) and run everything in a way that makes *that* entrypoint import correctly.
+ 4. Before changing anything, log the current interpreter and packages so you can diff: `python -VV`, `python -m pip --version`, `python -m pip freeze`.
+ 5. If Python major/minor mismatches the repo’s declared range, create a fresh environment that matches (venv/uv/conda).
+ 6. Install in the smallest steps that preserve reproducibility: base deps → repo/package install → optional extras.
++7. Gate deep debugging on an entrypoint smoke test: ensure the evaluator command runs far enough to import project modules without ad-hoc edits.
++8. After any run that claims to write an artifact (e.g., `*.npz`, `*.json`, checkpoints), immediately verify it exists and inspect keys/shapes/dtypes before iterating.
++
++Read references/evaluator_entrypoint_and_artifact_checks.md when the evaluator fails early with import/path errors (e.g., `ModuleNotFoundError`) or when outputs are saved to disk and must be verified. Skip when the repo is already installed as a package and outputs are in-memory only.
+ 
+ ## Operation: create a matching Python environment (uv/venv)
+ 
+@@ -65,5 +69,7 @@
+ - Installing packages before checking Python version pins (leads to unfixable ABI conflicts).
+ - Mixing conda and pip installs without understanding which packages must come from which solver.
+ - Upgrading core libraries (torch/transformers) beyond the repo’s declared range to “fix” an import error.
++- Debugging model math before the evaluator entrypoint can import and run end-to-end.
++- Claiming an output artifact exists without immediately checking it on disk (path, keys, shapes, dtype).
+ - Implementing a loss directly from the paper while assuming tensor semantics (e.g., `*_logps` sums vs per-token averages, mask conventions).
+ - Implementing a loss/objective without validating the repo’s hyperparameter semantics/units (terms placed inside vs outside scaling factors).
+--- before/references/evaluator_entrypoint_and_artifact_checks.md
++++ after/references/evaluator_entrypoint_and_artifact_checks.md
+@@ -0,0 +1,97 @@
++# Evaluator entrypoint alignment & artifact verification
++
++Use this when the evaluator runs a specific command (often a unit test) and your manual runs don’t match it, or when the task is graded by a saved artifact on disk (e.g., `/root/loss.npz`).
++
++## Goal
++
++1) Make the repo importable **exactly** as the evaluator entrypoint imports it (no fragile one-off hacks), and 2) treat “artifact was produced” as a claim that must be verified by loading and inspecting the file.
++
++## Checklist (do in order)
++
++### 1) Identify and run the evaluator command from the right working directory
++
++Typical evaluator entrypoints:
++- `python -m pytest ...`
++- `python path/to/unit_test.py`
++- `python -m package.module`
++
++Run it from the repo root unless the entrypoint explicitly documents another working directory.
++
++```bash
++pwd
++ls
++python -VV
++python -c "import sys; print('cwd', __import__('os').getcwd()); print('path0', sys.path[0])"
++```
++
++Runtime branch:
++- If the evaluator runs a file path like `python unit_test/unit_test_1.py`: `sys.path[0]` becomes `unit_test/`, so imports like `import scripts` may fail unless the repo is installed or the repo root is on `PYTHONPATH`.
++- If the evaluator runs a module like `python -m unit_test.unit_test_1`: imports usually resolve from the repo root (better).
++
++### 2) Make imports resolve without editing tests
++
++Prefer one of these stable strategies:
++
++**Strategy A — editable install (best when repo has packaging metadata):**
++```bash
++python -m pip install -e .
++python -c "import importlib; importlib.import_module('scripts'); print('ok')"
++```
++
++**Strategy B — run with repo root on `PYTHONPATH` (when packaging is absent):**
++```bash
++export PYTHONPATH="$PWD:${PYTHONPATH:-}"
++python -c "import importlib; importlib.import_module('scripts'); print('ok')"
++```
++
++Runtime branch:
++- If `pip install -e .` fails because there is no `pyproject.toml/setup.py`: use Strategy B.
++- If Strategy B fixes imports, consider adding a minimal packaging wrapper only if allowed by the task; otherwise keep the environment variable approach consistent across runs.
++
++### 3) Freeze dependency drift before chasing runtime errors
++
++Before upgrading anything, check the repo’s pinned versions and align to them. If you must change a version, record it and be prepared to undo it.
++
++```bash
++python -m pip --version
++python -m pip freeze | sed -n '1,80p'
++```
++
++Runtime branch:
++- If you see API errors after upgrading (missing symbols/classes): revert to repo-pinned versions.
++- If you see ABI errors (e.g., `pyarrow`/`numpy` mismatch): bring the compiled deps into a mutually compatible set by pinning (often easiest in a fresh env).
++
++### 4) Artifact verification (must be done immediately after the run)
++
++If the evaluator expects a file on disk, verify it in three layers: existence → schema → spot-check values.
++
++```python
++from pathlib import Path
++import numpy as np
++
++p = Path("/root/loss.npz")  # replace when the task specifies a different path
++assert p.exists(), f"missing artifact: {p}"
++
++obj = np.load(p)
++print("keys:", list(obj.files))
++
++# If you expect a single array, load it; otherwise iterate.
++arr = obj[obj.files[0]]
++print("shape:", arr.shape, "dtype:", arr.dtype)
++print("sample:", arr.reshape(-1)[:5])
++
++# Optional: catch NaNs/Infs early.
++assert np.isfinite(arr).all(), "artifact contains NaN/Inf"
++```
++
++## Verification and corrective action
++
++**Verification:**
++- The evaluator entrypoint runs far enough to reach the code you’re modifying.
++- The artifact file exists at the exact expected path.
++- The artifact loads and contains expected keys and plausible shapes/dtypes.
++
++**If verification fails:**
++1. If imports fail: return to step (2) and choose Strategy A vs B; confirm `python -c "import scripts"` succeeds *before* rerunning the evaluator.
++2. If artifact is missing: search for the write path in code (`rglob` for the filename), confirm the working directory assumptions, and rerun the entrypoint with a clean environment.
++3. If artifact schema/values are wrong: only then move on to math/semantics debugging (use the semantics references from L2) and re-run the entrypoint + artifact check each iteration.

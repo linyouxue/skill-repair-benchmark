@@ -1,0 +1,327 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -72,7 +72,7 @@
+ 
+ ## Workflow: write, then verify the saved artifact
+ 
+-After producing an output .xlsx, do not declare completion until you re-open the saved file and check evaluator-visible invariants (file exists, sheet set/names, schema, row count/order, and a few sanity checks). When values come from heuristics (OCR/parsing), add a lightweight *systematic* semantic audit across all rows (anomaly scan + review of every flagged row) and apply a null-on-ambiguity policy before finalizing.
++After producing an output .xlsx, do not declare completion until you re-open the saved file and check evaluator-visible invariants (file exists, sheet set/names, schema, row count/order, and a few sanity checks). When values come from heuristics (OCR/parsing), treat **prompt exclusions as assertions** and add a lightweight *systematic* semantic audit across all rows (anomaly scan + review of every flagged row). Apply a null-on-ambiguity policy rather than guessing.
+ 
+ ```python
+ from pathlib import Path
+@@ -91,7 +91,7 @@
+ 
+ Decision rule: treat “schema passes” as a gate, not as proof of correctness—when values are produced by heuristics (OCR/parsing), block completion until (1) an anomaly scan is run over the full output table, (2) every flagged row is inspected against the source snippet, and (3) unresolved ambiguity becomes null rather than a guess.
+ 
+-Read references/postwrite_verify.md when the task has strict sheet-name/header/row-order requirements or the run involved multiple iterations where an earlier logic version could have been saved. Skip when you are only doing in-memory analysis with no file to deliver.
++Read references/postwrite_verify.md when the task has strict sheet-name/header/row-order requirements or when extracted values must satisfy prompt exclusions (e.g., “skip TAX/GST lines”). Skip when you are only doing in-memory analysis with no file to deliver.
+ 
+ ## Reading and analyzing data
+ 
+@@ -116,23 +116,25 @@
+ 
+ ## Operation: extract structured fields from noisy text (OCR/parsing)
+ 
+-When filling spreadsheet cells from OCR/text parsing, avoid “first match / last number” heuristics; instead, collect candidates, score them using local context (positive priorities + negative exclusions), and allow null outputs when ambiguity remains after scoring.
++When filling spreadsheet cells from OCR/text parsing, avoid “first match / last number” heuristics. Use (1) priority search for explicitly-labeled fields, (2) absolute prompt exclusions (do not allow excluded contexts back in via scoring overrides), (3) candidate ranking when needed, and (4) null-on-ambiguity.
+ 
+ ```python
+ import re
+ 
+ lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+ 
+-candidates = []
+-for i, ln in enumerate(lines):
+-    if re.search(r"\b(total|amount|date)\b", ln, flags=re.I):
+-        for m in re.finditer(r"\d[\d,]*\.?\d*", ln):
+-            candidates.append({"line": i, "token": m.group(0), "pos": m.start()})
+-
+-best = sorted(candidates, key=lambda c: (c["line"], c["pos"]))[:1]
+-```
+-
+-Decision rule: if the best candidate is supported only by generic keywords (or multiple close candidates remain), prefer returning null + flagging the row for review over committing to a positional tie-breaker.
++# 1) collect candidates
++money = [(i, m.group(0)) for i, ln in enumerate(lines)
++         for m in re.finditer(r"\d+(?:,\d{3})*\.\d{2}", ln)]
++
++# 2) filter by mandatory exclusions in a local window
++excl = re.compile(r"\b(gst|sst|vat|tax)\b", re.I)
++filtered = [(i, tok) for (i, tok) in money if not excl.search(" ".join(lines[max(0,i-1):i+2]))]
++
++best = filtered[-1:]  # position is a weak tie-breaker only
++```
++
++Decision rule: if the best candidate is supported only by generic keywords, violates prompt exclusions, or multiple close candidates remain, prefer returning null + flagging the row for review over committing to a positional tie-breaker.
+ 
+ Read references/ocr_field_selection.md when populating rows from OCR text/images (receipts, invoices, screenshots) and the document can contain multiple plausible dates/totals/IDs. Skip when values come from a machine-readable export (CSV/database) with unambiguous fields.
+ 
+@@ -334,4 +336,4 @@
+ - Opening with `data_only=True` and then saving, which can permanently replace formulas with values.
+ - Hardcoding computed results in Python instead of writing formulas, which makes the workbook non-recalculable.
+ - Writing formulas but skipping recalc.py, leading to stale/blank computed values in the delivered file.
+-- Passing post-write schema checks while silently extracting the wrong content (common when values come from OCR/parsing heuristics); run a full-table anomaly scan, review every flagged row against source snippets, and return null on unresolved ambiguity.
++- Passing post-write schema checks while silently extracting the wrong content (common when values come from OCR/parsing heuristics); treat prompt exclusions as assertions, run a full-table anomaly scan, inspect every flagged row against source snippets, and return null on unresolved ambiguity.
+--- before/xlsx/references/ocr_field_selection.md
++++ after/xlsx/references/ocr_field_selection.md
+@@ -4,7 +4,7 @@
+ 
+ ## Goal
+ 
+-Avoid brittle “first regex match” or “last number on a line” heuristics by (1) generating multiple candidates, (2) scoring/ranking using local evidence (keyword proximity, money/date plausibility, negative patterns), and (3) running a post-extraction anomaly scan before writing the final workbook.
++Avoid brittle “first regex match” or “last number on a line” heuristics by (1) generating multiple candidates, (2) applying a prompt-faithful *priority search* (for totals), (3) enforcing *absolute exclusions* (no “TOTAL overrides GST/TAX”), and (4) returning null when evidence is weak or ambiguous.
+ 
+ ## Procedure (branched)
+ 
+@@ -42,94 +42,103 @@
+     return out
+ ```
+ 
+-### Branch A — multiple candidates exist (the common hard case)
++### Branch A — Selecting totals (priority search + absolute exclusions)
+ 
+-Score candidates rather than taking “first/last”. For totals, use *explicit positive priorities* and *uniform negative exclusions* so the logic doesn’t collapse back into “match TOTAL then take the last number”.
++Do not let generic scoring override intent. Instead, search in strict priority order and *reject* excluded contexts at every step.
+ 
+-**Totals: positive priorities (highest first)**
+-1) GRAND TOTAL / TOTAL AMOUNT / AMOUNT DUE / BALANCE DUE
+-2) TOTAL RM / TOTAL: RM / TOTAL (RM) / TOTAL ROUNDED (or similar strong currency-marked totals)
+-3) Generic TOTAL (only when not in a tax/summary/payment context)
++**Absolute exclusions (apply to every priority group)**
++Reject any candidate whose local window contains any of:
++- GST, SST, VAT, TAX
++- SUMMARY
+ 
+-**Totals: negative exclusions (apply to *all* keyword groups)**
+-Skip or heavily penalize candidates whose local window contains any of:
+-- tax/summary: GST, SST, VAT, TAX, SUMMARY
+-- non-final amounts: SUBTOTAL, ROUNDING, DISCOUNT, ADJ/ADJUST, SURCHARGE, SERVICE CHARGE
+-- payment/change: CASH, PAID, TENDERED, CHANGE, CARD, VISA, MASTER
+-- counts/IDs: QTY, ITEMS, INVOICE, RECEIPT NO, REF, AUTH, ID
++Also treat these as strong negatives (typically reject unless the prompt explicitly allows):
++- SUBTOTAL, ROUNDING, DISCOUNT, ADJ/ADJUST
++- CASH/PAID/TENDERED/CHANGE/CARD
++- QTY/ITEMS, INVOICE/RECEIPT NO/REF/AUTH/ID
++- table header terms like DESCRIPTION / AMOUNT / PRICE / TOTAL as a column label
+ 
+ ```python
+-import math
++from typing import Optional
+ 
+-def score_candidate(c: Candidate, lines: list[str], target: str) -> float:
+-    ln = c.context.lower()
++POS_1 = ["grand total", "total amount", "amount due", "balance due"]
++POS_2 = ["total rm", "total: rm", "total (rm)", "total rounded"]
++POS_3 = ["total"]
+ 
+-    pos_hi = ["grand total", "total amount", "amount due", "balance due"]
+-    pos_mid = ["total rm", "total: rm", "total (rm)", "total rounded"]
+-    pos_lo = ["total"]
++ABS_NEG = ["gst", "sst", "vat", "tax", "summary"]
++STRONG_NEG = [
++    "subtotal", "rounding", "discount", "adjust", "adj",
++    "cash", "paid", "tender", "change", "card",
++    "qty", "items", "invoice", "receipt no", "ref", "auth", " id",
++    "description", "price",  # table-like contexts
++]
+ 
+-    neg = [
+-        "gst", "sst", "vat", "tax", "summary",
+-        "subtotal", "rounding", "discount", "adjust", "adj", "surcharge", "service charge",
+-        "cash", "paid", "tender", "change", "card", "visa", "master",
+-        "qty", "items", "invoice", "receipt no", "ref", "auth", " id",
+-    ]
+ 
+-    s = 0.0
++def _window(lines: list[str], i: int, k: int = 1) -> str:
++    return " ".join(lines[max(0, i-k):min(len(lines), i+k+1)]).lower()
+ 
+-    # local proximity window (neighbors)
+-    win = " ".join(lines[max(0, c.line_idx-1):min(len(lines), c.line_idx+2)]).lower()
+ 
+-    if target == "total" and any(n in win for n in neg):
+-        s -= 8.0
++def _has_strict_money_token(s: str) -> bool:
++    return bool(re.search(r"(?<!\w)\d+(?:,\d{3})*\.\d{2}(?!\w)", s))
+ 
+-    if target == "total":
+-        if any(k in win for k in pos_hi):
+-            s += 8.0
+-        elif any(k in win for k in pos_mid):
+-            s += 6.0
+-        elif any(k in win for k in pos_lo):
+-            s += 2.0
+ 
+-    # plausibility
+-    if c.kind == "money":
+-        # strict money token: prefer 2 decimals; currency marker helps
+-        s += 1.0 if re.search(r"\.\d{2}$", c.value) else -2.0
+-        s += 1.5 if re.search(r"\b(?:rm|myr|usd|eur|\$)\b", win) else 0.0
++def pick_total_amount(lines: list[str]) -> Optional[str]:
++    # bottom-most wins inside a priority group (receipts often repeat totals)
++    for group in (POS_1, POS_2, POS_3):
++        for i in range(len(lines) - 1, -1, -1):
++            win = _window(lines, i, k=1)
++            if any(n in win for n in ABS_NEG):
++                continue
++            if any(k in win for k in group):
++                if any(n in win for n in STRONG_NEG):
++                    continue
++                if _has_strict_money_token(lines[i]):
++                    m = re.search(r"\d+(?:,\d{3})*\.\d{2}", lines[i])
++                    return m.group(0) if m else None
++                # scan-forward only to capture wrapped totals; keep context = keyword line
++                for j in range(i + 1, min(len(lines), i + 5)):
++                    if any(n in _window(lines, j, k=1) for n in ABS_NEG):
++                        break
++                    if _has_strict_money_token(lines[j]):
++                        m = re.search(r"\d+(?:,\d{3})*\.\d{2}", lines[j])
++                        return m.group(0) if m else None
++    return None
++```
+ 
+-    if c.kind == "date":
+-        s += 1.0 if _try_parse_date(c.value) else -5.0
++Runtime branch: if `pick_total_amount` returns `None`, fall back to candidate scoring *but keep absolute exclusions mandatory* and require a null-on-ambiguity margin.
+ 
+-    # weak position prior only
+-    pos = c.line_idx / max(1, len(lines) - 1)
+-    if target == "total":
+-        s += 0.5 * pos
+-    if target == "date":
+-        s += 0.5 * (1.0 - pos)
++### Branch B — Selecting dates (conservative normalization + null on ambiguity)
+ 
+-    return s
++Only normalize OCR confusions when you already have a date-like token, and reject results that don’t parse cleanly.
+ 
+-def _try_parse_date(s: str) -> bool:
++```python
++import re
++from typing import Optional
++
++
++def normalize_date_token(token: str) -> str:
++    # only apply to date-like strings; keep it minimal to avoid inventing a new date
++    t = token.strip()
++    t = re.sub(r"\s+", "", t)
++    t = t.replace("O", "0").replace("o", "0")
++    return t
++
++
++def parse_date_or_null(token: str) -> Optional[str]:
++    t = normalize_date_token(token)
+     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%m-%d-%Y"):
+         try:
+-            datetime.strptime(s, fmt)
+-            return True
++            dt = datetime.strptime(t, fmt)
++            if not (2000 <= dt.year <= 2100):
++                return None
++            return dt.date().isoformat()
+         except ValueError:
+             pass
+-    return False
++    return None
+ ```
+ 
+-Runtime branch: if you found a strong keyword line (e.g., TOTAL RM / AMOUNT DUE) but there is no strict money token on that same line, scan forward across several subsequent non-empty lines for strict money tokens, then rescore using the keyword line’s window as context.
+-
+-### Branch B — only one candidate exists (the easy case)
+-
+-Still validate plausibility:
+-- Date parses and is within a reasonable year range.
+-- Total is a strict money token (2 decimals) or has a currency marker.
++Runtime branch: if multiple date candidates parse and none has strong context (e.g., TRANSACTION/DATE) or the top-2 scores are close, output null rather than choosing by position.
+ 
+ ## Null-on-ambiguity policy (required when spec allows null)
+-
+-After scoring, do not guess when confidence is low.
+ 
+ ```python
+ from typing import Optional
+@@ -141,45 +150,15 @@
+     (c1, s1) = scored[0]
+     s2 = scored[1][1] if len(scored) > 1 else float("-inf")
+ 
+-    # Branch A: low absolute confidence
+     if s1 < min_score:
+         return None
+-
+-    # Branch B: ambiguity (top-2 too close)
+     if (s1 - s2) < margin:
+         return None
+-
+     return c1
+ ```
+ 
+-Verification + corrective action: if many rows become null (or many are ambiguous), loosen/strengthen *rules* (priority keywords, exclusions, scan window) and re-run end-to-end; do not fill nulls by hand unless explicitly allowed.
+-
+-## Post-extraction anomaly scan (required)
+-
+-Before writing the final workbook, run a lightweight scan across all extracted rows to catch “plausible but wrong” values.
+-
+-```python
+-import pandas as pd
+-
+-def anomaly_flags(df: pd.DataFrame, date_col: str, total_col: str) -> pd.DataFrame:
+-    out = df.copy()
+-    out["date_missing"] = out[date_col].isna() | (out[date_col].astype(str).str.strip() == "")
+-    out["total_missing"] = out[total_col].isna() | (out[total_col].astype(str).str.strip() == "")
+-
+-    s = out[total_col].astype(str)
+-    out["total_has_decimal"] = s.str.contains(r"\.\d{2}$", regex=True)
+-    out["total_is_long_digits"] = s.str.replace(r"\D", "", regex=True).str.len().ge(8)
+-
+-    flags = out[["date_missing", "total_missing", "total_has_decimal", "total_is_long_digits"]]
+-    out["needs_review"] = flags.any(axis=1) | (~out["total_has_decimal"]) | (out["total_is_long_digits"])
+-    return out
+-```
+-
+-Runtime branch: if many rows are flagged, the issue is likely systemic (scoring rules or OCR preprocessing); adjust extraction logic and re-run end-to-end rather than patching individual rows.
+-
+ ## Verification and corrective action
+ 
+-- Verify: sample several flagged rows and print the OCR snippet (the line and its neighbors) used to select each value.
+-- If a flagged row shows the chosen value is near a negative keyword (subtotal/tax/items/id): strengthen penalties or add a missing negative pattern, then re-run candidate selection.
+-- If totals are consistently missing decimals/currency but the receipt uses integer currency: relax the decimal penalty but keep the negative patterns and keyword proximity rules; re-run and re-scan.
+-- If verification still fails: expand the search window (more neighbor lines), keep top-k candidates per field for manual adjudication, then re-write the workbook and re-run `references/postwrite_verify.md`.
++- Verify: for every non-null total/date, assert the source context window does **not** contain any absolute exclusion tokens (GST/SST/VAT/TAX/SUMMARY).
++- If verification fails: tighten the window (keyword line + neighbors), expand the absolute exclusion list, and re-run extraction end-to-end.
++- If many totals/dates become null: adjust *rules* (priority phrases, scan-forward limit, year range) and re-run; do not “guess-fill” nulls unless explicitly allowed.
+--- before/xlsx/references/postwrite_verify.md
++++ after/xlsx/references/postwrite_verify.md
+@@ -30,11 +30,23 @@
+ if "col1" in df.columns:
+     assert df["col1"].is_monotonic_increasing, "ordering invariant failed"
+ 
+-# 4) Sanity checks (lightweight)
+-assert df.notna().any(axis=None), "all values are NA"
++# 4) Semantic anomaly scan gate (required when values come from heuristics)
++# Treat prompt exclusions as assertions, not as "scoring hints".
++if {"total_amount", "date"}.issubset(df.columns):
++    excl = r"\b(gst|sst|vat|tax)\b"
++    src = df.get("source_text", pd.Series([""] * len(df))).astype(str).str.lower()
++
++    bad_total_context = src.str.contains(excl, regex=True) & df["total_amount"].notna()
++    bad_date = ~pd.to_datetime(df["date"], errors="coerce").notna() & df["date"].notna()
++
++    flagged = df[bad_total_context | bad_date]
++    assert len(flagged) == 0, (
++        "semantic verification failed: rows violate exclusions or have invalid dates; "
++        "inspect flagged rows against OCR snippets, tighten extraction rules, re-write, and re-verify"
++    )
+ ```
+ 
+-Runtime branch: if the deliverable requires a specific sort key that is not a simple monotonic check, replace the ordering assertion with `df[sort_key].tolist() == sorted(...)`.
++Runtime branch: if you do not have a `source_text`/provenance column, create one during extraction (e.g., store the matched OCR line + neighbors) so you can audit excluded contexts and re-run deterministically.
+ 
+ ### Branch B — multi-sheet workbooks (template-like outputs)
+ 
+@@ -59,5 +71,6 @@
+ 
+ ## Verification and corrective action
+ 
+-- If **any assertion fails**: do **not** declare completion. Fix the writer (sheet name, header, sorting, filtering, formula references), re-write the file, and re-run this verification from the top.
++- If **any assertion fails**: do **not** declare completion. Fix the writer (sheet name, header, sorting, filtering, formula references) and/or extraction logic, re-write the file, and re-run this verification from the top.
++- If semantic checks fail due to heuristic extraction: print the flagged rows, show their provenance snippets, tighten absolute exclusions / null-on-ambiguity thresholds, then re-run extraction end-to-end.
+ - If the file exists but appears to reflect an **earlier logic version**: add a deterministic “build id” marker (e.g., a timestamp cell or a hash printed to logs) *during* the write step, then confirm it appears in the re-opened workbook before finalizing.

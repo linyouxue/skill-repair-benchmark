@@ -1,0 +1,274 @@
+--- before/azure-bgp/SKILL.md
++++ after/azure-bgp/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: azure-bgp
+-description: "Analyze and resolve BGP oscillation and BGP route leaks in Azure Virtual WAN–style hub-and-spoke topologies (and similar cloud-managed BGP environments). Detect preference cycles, identify valley-free violations, and propose allowed policy-level mitigations while rejecting prohibited fixes."
++description: "Analyze Azure Virtual WAN BGP oscillation and route leaks, then classify candidate mitigations using the skill’s ranked taxonomy while rejecting prohibited fixes."
+ ---
+ 
+ # Azure BGP Oscillation & Route Leak Analysis
+@@ -26,41 +26,41 @@
+ - Choosing between routing intent, UDRs, or BGP policy fixes
+ - Evaluating whether a proposed "fix" is valid in Azure
+ 
+-## Core Invariants (Must Never Be Violated)
+-
+-An agent must internalize these constraints before reasoning:
+-
+-- ❌ BGP sessions between hubs **cannot** be administratively disabled by customers as it's owned by azure
+-- ❌ Peering connections **cannot** be shut down as a fix as it break all other traffic running on the connections
+-- ❌ Removing connectivity is **not** a valid solution as it break all other traffic running
+-- ✅ Problems **must** be fixed using routing policy, not topology destruction
+-
+-**Any solution violating these rules is invalid.**
+-
+-## Expected Inputs
+-
+-Tasks using this skill typically provide small JSON files:
+-
+-| File | Meaning |
+-|------|---------|
+-| `topology.json` | Directed BGP adjacency graph |
+-| `relationships.json` | Economic relationship per edge (provider, customer, peer) |
+-| `preferences.json` | Per-ASN preferred next hop (may cause oscillation) |
+-| `route.json` | Prefix and origin ASN |
+-| `route_leaks.json` | Evidence of invalid propagation |
+-| `possible_solutions.json` | Candidate fixes to classify |
+-
+ ## Reasoning Workflow (Executable Checklist)
+ 
+ ### Step 1 — Sanity-Check Inputs
+ 
+-- Every ASN referenced must exist in `topology.json`
++- Every ASN referenced must exist in `topology.json`.
+ - Relationship symmetry must hold:
+   - `provider(A→B)` ⇔ `customer(B→A)`
+-  - `peer` must be symmetric
++  - `peer` must be symmetric.
+ - If this fails, the input is invalid.
+ 
+-### Step 2 — Detect BGP Oscillation (Preference Cycle)
++### Step 2 — Classify Candidate Fixes Before Scoring Them
++
++Before setting booleans like `oscillation_resolved` / `route_leak_resolved`, map each candidate solution into a small set of skill categories, then derive labels from the taxonomy (not brittle keyword-only heuristics).
++
++```python
++def classify_solution(text: str) -> str:
++    t = text.lower()
++    if "routing intent" in t or "virtual wan" in t and "intent" in t:
++        return "routing_intent"
++    if "user defined route" in t or "udr" in t:
++        return "udr"
++    if any(k in t for k in ["export", "route policy", "route-map", "community", "no-export", "rpki", "filter"]):
++        return "bgp_policy"
++    if any(k in t for k in ["disable bgp", "shut", "shutdown", "disable peering", "restart"]):
++        return "prohibited"
++    if any(k in t for k in ["keepalive", "hold timer", "damp", "dampening"]):
++        return "timer_tuning"
++    return "unknown"
++```
++
++Decision rule: prefer an explicit `category → effect` mapping over string heuristics that default to `false` when unsure.
++
++Read references/solution_classification.md when you must label many free-text solutions (e.g., `possible_solutions.json`) for whether they resolve oscillation and/or route leaks. Skip when you are only proposing fixes, not classifying a provided list.
++
++### Step 3 — Detect BGP Oscillation (Preference Cycle)
+ 
+ **Definition**
+ 
+@@ -90,7 +90,7 @@
+     return None
+ ```
+ 
+-### Step 3 — Detect BGP Route Leak (Valley-Free Violation)
++### Step 4 — Detect BGP Route Leak (Valley-Free Violation)
+ 
+ **Valley-Free Rule**
+ 
+@@ -107,6 +107,30 @@
+ 1. Route learned from a **provider** is exported to a **peer or provider**
+ 2. Route learned from a **peer** is exported to a **peer or provider**
+ 
++## Core Invariants (Must Never Be Violated)
++
++An agent must internalize these constraints before reasoning:
++
++- ❌ BGP sessions between hubs **cannot** be administratively disabled by customers as it's owned by azure
++- ❌ Peering connections **cannot** be shut down as a fix as it break all other traffic running on the connections
++- ❌ Removing connectivity is **not** a valid solution as it break all other traffic running
++- ✅ Problems **must** be fixed using routing policy, not topology destruction
++
++**Any solution violating these rules is invalid.**
++
++## Expected Inputs
++
++Tasks using this skill typically provide small JSON files:
++
++| File | Meaning |
++|------|---------|
++| `topology.json` | Directed BGP adjacency graph |
++| `relationships.json` | Economic relationship per edge (provider, customer, peer) |
++| `preferences.json` | Per-ASN preferred next hop (may cause oscillation) |
++| `route.json` | Prefix and origin ASN |
++| `route_leaks.json` | Evidence of invalid propagation |
++| `possible_solutions.json` | Candidate fixes to classify |
++
+ ## Fix Selection Logic (Ranked)
+ 
+ ### Tier 1 — Virtual WAN Routing Intent (Preferred)
+@@ -143,9 +167,6 @@
+   - Hub B can no longer prefer the path through Hub A because it no longer exists
+   - The cycle collapses, routing stabilizes
+ 
+-**Example:**
+-If vhubvnet1 (ASN 65002) filters routes learned from vhubvnet2 (ASN 65003) before re-advertising, vhubvnet2 stops receiving routes via vhubvnet1, breaking the oscillation cycle.
+-
+ **For route leaks:**
+ 
+ - **Enforce valley-free export rules** — Prevent announcing provider/peer-learned routes to peers/providers
+@@ -167,15 +188,6 @@
+ 
+ **Routing Behavior:**
+ Enforces deterministic forwarding independent of BGP decision processes. UDRs operate at the data plane layer and take precedence over dynamic BGP routes.
+-
+-**For oscillation:**
+-- **Oscillation Neutralization** — Breaks the impact of BGP preference cycles by imposing a fixed forwarding path
+-- Even if vhubvnet1 and vhubvnet2 continue to flip-flop their route preferences, the UDR ensures traffic always goes to the same deterministic next hop
+-
+-**For route leaks:**
+-- **Route Leak Mitigation** — Overrides leaked BGP routes by changing the effective next hop
+-- When a UDR specifies a next hop (e.g., prefer specific Virtual WAN hub), traffic cannot follow leaked peer routes even if BGP has learned them
+-- **Leaked Prefix Neutralization** — UDR's explicit next hop supersedes the leaked route's next hop, preventing unauthorized transit
+ 
+ **Use when:**
+ - Routing intent is unavailable
+@@ -199,19 +211,9 @@
+ 
+ Cloud providers separate policy control from connectivity existence to protect shared infrastructure and SLAs.
+ 
+-**Why these are not allowed in Azure:**
+-
+-BGP sessions and peering connections in Azure (Virtual WAN, ExpressRoute, VPN Gateway) **cannot be administratively shut down or disabled** by customers. This is a fundamental architectural constraint:
+-
+-1. **Shared control plane**: BGP and peering are part of Azure's provider-managed, SLA-backed control plane that operates at cloud scale.
+-2. **Availability guarantees**: Azure's connectivity SLAs depend on these sessions remaining active.
+-3. **Security boundaries**: Customers control routing **policy** (what routes are advertised/accepted) but not the existence of BGP sessions themselves.
+-4. **Operational scale**: Managing BGP session state for thousands of customers requires automation that manual shutdown would undermine.
+-
+-**Correct approach**: Fix BGP issues through **policy changes** (route filters, preferences, export controls, communities) rather than disabling connectivity.
+-
+ ## Common Pitfalls
+ 
++- ❌ **Defaulting unknown solutions to ineffective** — Categorize candidates using the skill taxonomy first; if unclear, mark `unknown` and request clarification rather than silently setting `false`.
+ - ❌ **Timer tuning or dampening fixes oscillation** — False. These reduce symptoms but don't break preference cycles.
+ - ❌ **Accepting fewer prefixes prevents route leaks** — False. Ingress filtering alone doesn't stop export of other leaked routes.
+ - ❌ **Removing peers is a valid mitigation** — False. This is prohibited in Azure.
+--- before/azure-bgp/references/solution_classification.md
++++ after/azure-bgp/references/solution_classification.md
+@@ -0,0 +1,105 @@
++# Classify candidate solution text using the skill taxonomy
++
++Use this when you must label many free-text candidates (e.g., `possible_solutions.json`) with booleans like `oscillation_resolved` and `route_leak_resolved`.
++
++## Procedure
++
++1. **Normalize** each candidate into a small set of categories aligned with the skill’s tiers and invariants.
++2. **Assign effects** (`oscillation_resolved`, `route_leak_resolved`) from a category→effect table, not from ad-hoc keyword heuristics.
++3. **Verify** that Tier 1 Routing Intent and Tier 3 UDR are not accidentally defaulted to ineffective.
++
++## Runnable reference implementation (Python)
++
++```python
++from dataclasses import dataclass
++from typing import Optional
++
++@dataclass
++class Labels:
++    category: str
++    oscillation_resolved: Optional[bool]
++    route_leak_resolved: Optional[bool]
++    invalid: bool
++
++CATEGORY_EFFECT = {
++    # Skill says these apply to BOTH.
++    "routing_intent": (True, True),
++    "udr": (True, True),
++
++    # Policy controls can address BOTH, but the exact boolean may depend on the text.
++    # Default to True/True because they are root-cause class mitigations; refine if needed.
++    "bgp_policy": (True, True),
++
++    # Must never be treated as real fixes.
++    "prohibited": (False, False),
++
++    # Symptom mitigation; do not mark as resolving root-cause route leaks.
++    "timer_tuning": (False, False),
++}
++
++PROHIBITED_MARKERS = [
++    "disable bgp", "disable peering", "shutdown", "shut down", "restart",
++]
++
++def classify_solution(text: str) -> str:
++    t = " ".join(text.lower().split())
++
++    # Runtime branch 1: prohibited always wins.
++    if any(m in t for m in PROHIBITED_MARKERS):
++        return "prohibited"
++
++    # Runtime branch 2: tiered mitigations.
++    if "routing intent" in t or ("virtual wan" in t and "intent" in t):
++        return "routing_intent"
++    if "user defined route" in t or "udr" in t:
++        return "udr"
++    if any(k in t for k in [
++        "export", "route policy", "route-policy", "route map", "route-map",
++        "community", "no-export", "filter", "rpki", "as-path",
++    ]):
++        return "bgp_policy"
++    if any(k in t for k in ["keepalive", "hold timer", "damp", "dampening"]):
++        return "timer_tuning"
++
++    return "unknown"
++
++def label_solution(text: str) -> Labels:
++    cat = classify_solution(text)
++    if cat in CATEGORY_EFFECT:
++        osc, leak = CATEGORY_EFFECT[cat]
++        return Labels(cat, osc, leak, invalid=(cat == "prohibited"))
++
++    # Unknown: preserve uncertainty rather than silently defaulting false.
++    return Labels(cat, None, None, invalid=False)
++
++def verify_required_cases():
++    cases = {
++        "Enable Virtual WAN hub routing intent": ("routing_intent", True, True),
++        "Configure user defined route override": ("udr", True, True),
++        "Disable BGP session": ("prohibited", False, False),
++        "Change BGP keepalive timer": ("timer_tuning", False, False),
++    }
++    for text, (cat, osc, leak) in cases.items():
++        out = label_solution(text)
++        assert (out.category, out.oscillation_resolved, out.route_leak_resolved) == (cat, osc, leak), (
++            text, out
++        )
++
++if __name__ == "__main__":
++    verify_required_cases()
++    print("ok")
++```
++
++## Verification and corrective action
++
++- If `verify_required_cases()` fails because Routing Intent or UDR are categorized as `unknown` (or labeled `False`):
++  1. Add/adjust markers in `classify_solution()` to recognize the wording used in the input.
++  2. Re-run the verification until those cases classify as `routing_intent` / `udr`.
++
++- If prohibited actions are not classified as `prohibited`:
++  1. Expand `PROHIBITED_MARKERS` with the missing phrasing.
++  2. Keep the rule that **prohibited wins** even if the text also mentions policies.
++
++- If too many real fixes land in `unknown`:
++  1. Add a *new category only if* it maps cleanly to the skill taxonomy.
++  2. Otherwise, treat `unknown` as “needs human review” rather than defaulting to ineffective.
