@@ -37,7 +37,7 @@
 
 ## 轨迹与模型/推理强度证据
 
-- 两次修订重跑均使用 `tatu/gpt-5.2`、`xhigh`、OpenHands、每步最多 60 次父迭代、无外网。两次重跑的每一条归档请求体都显式记录 `reasoning_effort=xhigh`，每个成功响应都回显 `reasoning.effort=xhigh`；每次预载 3 份官方 Skill 正文，显式 Skill 调用均为 0 次。详见各替换目录的 `validation`/`receipt.json` 与 `trajectory/`。
+- 两次修订重跑均使用 `tatu/gpt-5.2`、`xhigh`、OpenHands、每步最多 60 次父迭代、无外网。两次重跑的每一条归档请求体都显式记录 `reasoning_effort=xhigh`，每个成功响应都回显 `reasoning.effort=xhigh`；每次预载 3 份官方 Skill 正文，显式 Skill 调用均为 0 次。详见各替换目录的 `validator.json`/`receipt.json` 与 `trajectory/`。
 - 历史十个保留槽位的审计显示：全部 556 次历史请求体都缺少显式 effort 字段，但 540 次成功响应全部回显 `xhigh`，16 次请求失败（上游错误/连接失败）；这是已记录的真实缺口，不修改历史原件。历史 `group_00-r01` 与 `group_01-r01` 被判定为异常早停并有完整隔离来源；两个预算耗尽零分是正常结束，保留在正式分母内。
 - 两个替换目录包含原生 `results.jsonl.xz`（无损 XZ）、答案与清单、官方评分、ATIF/ACP/完整 LLM 轨迹、执行器记录、收据与验证器输出。历史十个槽位保留在 `evaluation/results/joint/group_XX-rNN/`，未改动。
 - 旧记录与新记录通过 [replacements.json](replacements.json) 显式关联；正式统计使用 `summary.json` 的修订后分数，历史等权 61.58%、SkillHone 历史 75.16% 与历史差值 +13.58 pp 仅在历史对照中保留。

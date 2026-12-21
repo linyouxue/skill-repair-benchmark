@@ -1,6 +1,6 @@
 # SkillHone 冻结后的泛化测试
 
-[第 1 轮冻结版](../../../../result/skillhone-gpt5.2/README.md) 在四个组各独立联跑 3 次，共 **12/12 次有效运行**。每次一个全新会话同时完成三台设备并交付六份文件。训练组 `group_00` 另列，不进入泛化均值。正式 Baseline 对照采用 [修订后的三设备联跑 Baseline](../joint/corrected-20261221/README.md)；历史 2026-12-10 原始记录永久保留，仅作历史对照。
+[第 1 轮冻结版](../../../../result/skillhone-gpt5.2/README.md) 在四个组各独立联跑 3 次，共 **12/12 次有效运行**。每次一个全新会话同时完成三台设备并交付六份文件。训练组 `group_00` 另列，不进入泛化均值。正式 Baseline 对照采用 [修订后的三设备联跑 Baseline](../../joint/corrected-20261221/README.md)；历史 2026-12-10 原始记录永久保留，仅作历史对照。
 
 | 组 | 三次正确数 | 均值 ± 样本标准差 | 正式 Baseline | 增益 | 提高 |
 |---|---|---:|---:|---:|---:|
@@ -69,4 +69,4 @@
 - `group_02` 第 2 次为 `end_turn` 但 `structured_finish=false`（纯文本续答保护耗尽），已交齐六份文件并按原评分器得 87/105；保留为有效结果并注明。
 - 原先两次异常尝试（原 `group_01` 第 2 次只预告下一步后结束、原 `group_03` 第 2 次以纯文本工具调用后结束）按规则单独隔离，不进入最终统计；仅补跑各自原槽位。隔离原件与映射见 [evidence/isolated_attempts](../../../../result/skillhone-gpt5.2/evidence/isolated_attempts/README.md)。本目录 12 条均为每个槽位的首次有效结果。
 - 五轮修复候选快照、diff、会话事件与请求审计见 [repair 证据](../../../../result/skillhone-gpt5.2/evidence/repair/README.md)；16 条独立原生 `results.jsonl`（12 条终评 + 4 条未入选训练轮）均已补齐，训练第 1 轮与冻结终评 `group_00` 第 1 次只计一次。
-- 正式 Baseline 组成：保留 2026-12-10 十个有效原件（含两个正常预算耗尽零分 `group_02` 第 2 次、`group_03` 第 2 次），仅替换旧 `group_00` 第 1 次、旧 `group_01` 第 1 次两个异常早停槽位；替换映射与旧记录来源见 [replacements.json](../joint/corrected-20261221/replacements.json) 与 [历史审计](../joint/remediation/old_baseline_audit.json)。
+- 正式 Baseline 组成：保留 2026-12-10 十个有效原件（含两个正常预算耗尽零分 `group_02` 第 2 次、`group_03` 第 2 次），仅替换旧 `group_00` 第 1 次、旧 `group_01` 第 1 次两个异常早停槽位；替换映射与旧记录来源见 [replacements.json](../../joint/corrected-20261221/replacements.json) 与 [历史审计](../../joint/remediation/old_baseline_audit.json)。
