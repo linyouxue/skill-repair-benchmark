@@ -41,3 +41,5 @@ python energy-market-pricing/evaluation/prepare_task.py --split group_01 --outpu
 **每组正确率 = 命中项数 ÷ 5,738。** 扩容前、后各 2,869 项，四组合计 22,952 项。按场景和原生节点编号匹配，价格绝对误差不超过 0.01 美元/MWh 得 1 分。漏报、重复和无效值只影响该场景的对应节点。成本、拥塞等字段仍需提交，最终得分只计节点电价。
 
 原始 Skill 和 [SkillHone 第 2 轮冻结版](result/skillhone-gpt5.2/README.md)均为每组 1 题、每题 3 次。训练组平均正确率从 **83.95%** 提高至 **94.45%**。三个泛化组等权平均均为 **55.56%**，只提高负荷和只换快照两组的变化幅度相同、方向相反。[各组成绩](evaluation/results/README.md)
+
+[人工修复 R1](result/manual/README.md)正式评测中训练组与三个泛化组各三次，均为 5,738/5,738，泛化均值 **100.00%**，较原始 Skill 提高 44.44 个百分点。[详细结果](evaluation/results/methods/manual/README.md)
