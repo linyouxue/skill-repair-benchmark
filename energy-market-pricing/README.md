@@ -27,6 +27,8 @@
 
 四题共 22,952 项，训练 5,738 项，泛化测试 17,214 项。诊断仅使用 group_00 第 1 次有效运行 `energy-flex-group-00-r02`，得分 **2,976/5,738（51.86%）**。这条记录在查看 baseline 后选定，来自第二次试跑，已计入三次训练运行。泛化均值仅统计 group_01–03。
 
+[MMG2Skill 第 5 轮冻结版](result/mmg2skill-gpt5.2/README.md)每组各 3 次，训练均值 **33.58%**，泛化均值 **22.22%**，较原始 Skill 下降 33.33 个百分点。[评测结果](evaluation/results/methods/mmg2skill-gpt5.2/README.md)
+
 ## 同学接入
 
 先用[指定轨迹](diagnosis/README.md)诊断，仅在 group_00 验证修复和选版。冻结完整 Skill 后由评测侧分别导出三道测试题。以导出目录的父级作为 `tasks_root`，仅向模型提供当题题面和环境。GT、其他轨迹和测试反馈由评测侧保管。
