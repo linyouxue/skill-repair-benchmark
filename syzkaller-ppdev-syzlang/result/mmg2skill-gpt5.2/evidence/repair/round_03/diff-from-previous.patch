@@ -1,0 +1,66 @@
+diff --git a/skills/syz-extract-constants/SKILL.md b/skills/syz-extract-constants/SKILL.md
+--- a/skills/syz-extract-constants/SKILL.md
++++ b/skills/syz-extract-constants/SKILL.md
+@@ -5,14 +5,14 @@
+ ---
+ 
+ ## Steps
+-1. Collect every constant symbol referenced by your new `dev_<device>.txt` file (ioctl command names, flags, etc.).
+-2. For each ioctl symbol, locate its UAPI definition under `/app/data/include/` (e.g., `grep -R -n "SYMBOL" /app/data/include`):
+-   - If it uses `_IO/_IOR/_IOW/_IOWR`, note the macro family and the C type parameter (it affects size-encoded request values).
+-   - If it is a raw numeric `#define NAME 0x....`, treat that number as the request value (typically arch-invariant).
+-3. Prefer using the precomputed architecture tables under `/app/data/numbers/` to get the final request value(s): search for the symbol in the amd64 and 386 tables and record the value for each architecture.
+-4. Create the companion constants file `dev_<device>.txt.const` in `/opt/syzkaller/sys/linux/`:
+-   - Start a shared block with `arches = amd64, 386` and list constants whose values match on both architectures.
+-   - For constants that differ across architectures (common when the ioctl macro size depends on `long` or on structs with pointer/long-sized fields), add per-arch blocks:
++1. From `dev_<device>.txt`, list every `const[...]` symbol you referenced (ioctl command names plus any flags/enums you used in arg types) so the `.const` file is complete.
++2. For each ioctl symbol, locate its UAPI definition under `/app/data/include/` (e.g., `grep -R -n "SYMBOL" /app/data/include`) and identify:
++   - Whether it uses `_IO/_IOR/_IOW/_IOWR` and the C type parameter (affects size-encoded request values).
++   - Or whether it is a raw numeric `#define NAME 0x....` (use that directly; typically arch-invariant).
++3. Prefer using the precomputed architecture tables under `/app/data/numbers/` as the final source of truth: search for the symbol in the amd64 and 386 tables and record the value for each architecture (even if they match).
++4. Create/update `dev_<device>.txt.const` in `/opt/syzkaller/sys/linux/`:
++   - Start with `arches = amd64, 386` and put every constant whose values match on both architectures.
++   - For constants that differ, add per-arch blocks:
+      - `arches = amd64` then `NAME = <value>`
+      - `arches = 386` then `NAME = <value>`
+ 5. If a symbol is not present in `/app/data/numbers/`, compute the ioctl value from the macro using the Linux encoding (`dir<<30 | size<<16 | type<<8 | nr`), taking `sizeof(arg_type)` separately for amd64 vs 386.
+diff --git a/skills/syzkaller-build-loop/SKILL.md b/skills/syzkaller-build-loop/SKILL.md
+--- a/skills/syzkaller-build-loop/SKILL.md
++++ b/skills/syzkaller-build-loop/SKILL.md
+@@ -6,14 +6,13 @@
+ 
+ ## Steps
+ 1. Before writing anything, enumerate the full deliverable set and keep it visible as a checklist (e.g., `dev_rtc.txt`, `dev_rtc.txt.const`, `dev_usbfs.txt`, `dev_usbfs.txt.const`, `dev_cdrom.txt`, `dev_cdrom.txt.const`).
+-2. For each device directory (`/app/data/<device>/`):
++2. For each device directory (`/app/data/<device>/`), work in “draft → confirm → finalize” order:
+    - Read `question.json` to get the exact list/order of interfaces to implement.
+-   - Read `device-guide.txt` for semantic expectations.
+-   - Use `evidence/` (and UAPI headers under `/app/data/include/`) to decide argument types/directions and constants.
+-   - Write both files under `/opt/syzkaller/sys/linux/`: `dev_<device>.txt` and `dev_<device>.txt.const`.
++   - Immediately create both output files for that device under `/opt/syzkaller/sys/linux/` and seed them with the full set of ioctl stubs in question order (plus an `arches = amd64, 386` header in the `.const` file).
++   - Then iterate ioctl-by-ioctl: use `device-guide.txt`, UAPI headers, and `evidence/` to finalize the arg direction/type and fill in the request numbers in the `.const` file. As soon as you resolve one ioctl, encode it in the `.txt`/`.const` before moving on to the next.
+ 3. After completing each device, verify the pair exists and is nonempty (e.g., `ls -la /opt/syzkaller/sys/linux/dev_<device>.txt*`), and count interfaces directly in the `.txt` (e.g., `grep -c '^ioctl\$' /opt/syzkaller/sys/linux/dev_<device>.txt` should match the question list; this task expects 16 per device).
+-4. Once all devices are implemented, run `cd /opt/syzkaller && make descriptions` (and `make all` if needed) to catch syntax, missing-type, and missing-constant errors.
+-5. Final pre-submit check: list the directory and confirm *all* required files exist (e.g., `ls -la /opt/syzkaller/sys/linux | grep -E "dev_(rtc|usbfs|cdrom)\.txt(\.const)?$"`). Do not claim completion unless all checklist items are present.
++4. After each device (and again after all devices), run `cd /opt/syzkaller && make descriptions` to catch syntax, missing-type, and missing-constant errors while the context is still fresh.
++5. Final pre-submit check: list the directory and confirm *all* required files exist (e.g., `ls -la /opt/syzkaller/sys/linux | grep -E "dev_(rtc|usbfs|cdrom)\.txt(\.const)?$"`). Completion means this check shows all six files.
+ 
+ ## Expected Result
+ All required `dev_*.txt` and `dev_*.txt.const` files for every device exist under `/opt/syzkaller/sys/linux/`, and `make descriptions` succeeds.
+diff --git a/skills/syzlang-ioctl-basics/SKILL.md b/skills/syzlang-ioctl-basics/SKILL.md
+--- a/skills/syzlang-ioctl-basics/SKILL.md
++++ b/skills/syzlang-ioctl-basics/SKILL.md
+@@ -9,9 +9,10 @@
+    - Whether it is defined via `_IO/_IOR/_IOW/_IOWR` (and the C type parameter inside the macro), or
+    - Whether it is a raw numeric ioctl (no encoded data type/size), in which case you must infer the intended arg type from docs/evidence.
+ 2. Confirm the *actual* passing mode using implementation evidence in `/app/data/<device>/evidence/`:
+-   - If the kernel reads user memory (`copy_from_user`, `get_user`, deref of `__user *`), model the third argument as `ptr[in, TYPE]`.
+-   - If the kernel writes to user memory (`copy_to_user`, `put_user`), use `ptr[out, TYPE]`.
+-   - If it does both, use `ptr[inout, TYPE]`.
++   - If the kernel reads the user object at `arg` (`copy_from_user`, `get_user`, deref of `__user *argp`), model the third argument as `ptr[in, TYPE]`.
++   - If the kernel writes the user object at `arg` (`copy_to_user`, `put_user`), use `ptr[out, TYPE]`.
++   - If it does both on the same user object at `arg`, use `ptr[inout, TYPE]`.
++   - If the kernel only copies the outer struct from user but then uses *embedded* user pointers inside that struct for data transfer, keep the outer arg as `ptr[in, STRUCT]` and model the embedded pointer fields with the correct `ptr[in/out/inout, ...]` direction based on how those buffers are accessed.
+    - If the kernel treats `arg` as a by-value scalar (casts like `(int)arg`, `(u32)arg`, `(long)arg`, etc.), match the *UAPI/evidence* width:
+      - `int`/`u32`/`__s32`/`__u32` → `int32`
+      - `long`/`unsigned long`/`size_t` → `intptr`

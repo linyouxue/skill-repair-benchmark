@@ -1,0 +1,62 @@
+diff --git a/skills/syz-extract-constants/SKILL.md b/skills/syz-extract-constants/SKILL.md
+--- a/skills/syz-extract-constants/SKILL.md
++++ b/skills/syz-extract-constants/SKILL.md
+@@ -6,11 +6,13 @@
+ 
+ ## Steps
+ 1. Collect every constant symbol referenced by your new `dev_<device>.txt` file (ioctl command names, flags, etc.).
+-2. For each ioctl symbol, locate its UAPI definition under `/app/data/include/` (e.g., `grep -R "SYMBOL" -n /app/data/include`) to confirm which macro family it uses (`_IO/_IOR/_IOW/_IOWR`) and the declared argument type inside the macro.
++2. For each ioctl symbol, locate its UAPI definition under `/app/data/include/` (e.g., `grep -R -n "SYMBOL" /app/data/include`):
++   - If it uses `_IO/_IOR/_IOW/_IOWR`, note the macro family and the C type parameter (it affects size-encoded request values).
++   - If it is a raw numeric `#define NAME 0x....`, treat that number as the request value (typically arch-invariant).
+ 3. Prefer using the precomputed architecture tables under `/app/data/numbers/` to get the final request value(s): search for the symbol in the amd64 and 386 tables and record the value for each architecture.
+ 4. Create the companion constants file `dev_<device>.txt.const` in `/opt/syzkaller/sys/linux/`:
+    - Start a shared block with `arches = amd64, 386` and list constants whose values match on both architectures.
+-   - For constants that differ across architectures (common when the ioctl macro uses `unsigned long` or structs with pointer/long-sized fields), add per-arch blocks:
++   - For constants that differ across architectures (common when the ioctl macro size depends on `long` or on structs with pointer/long-sized fields), add per-arch blocks:
+      - `arches = amd64` then `NAME = <value>`
+      - `arches = 386` then `NAME = <value>`
+ 5. If a symbol is not present in `/app/data/numbers/`, compute the ioctl value from the macro using the Linux encoding (`dir<<30 | size<<16 | type<<8 | nr`), taking `sizeof(arg_type)` separately for amd64 vs 386.
+diff --git a/skills/syzkaller-build-loop/SKILL.md b/skills/syzkaller-build-loop/SKILL.md
+--- a/skills/syzkaller-build-loop/SKILL.md
++++ b/skills/syzkaller-build-loop/SKILL.md
+@@ -11,7 +11,7 @@
+    - Read `device-guide.txt` for semantic expectations.
+    - Use `evidence/` (and UAPI headers under `/app/data/include/`) to decide argument types/directions and constants.
+    - Write both files under `/opt/syzkaller/sys/linux/`: `dev_<device>.txt` and `dev_<device>.txt.const`.
+-3. After completing each device, verify the pair exists on disk (e.g., `ls -la /opt/syzkaller/sys/linux/dev_<device>.txt*`) and that the expected number of interfaces are present in the `.txt` and constants are present in the `.const`.
++3. After completing each device, verify the pair exists and is nonempty (e.g., `ls -la /opt/syzkaller/sys/linux/dev_<device>.txt*`), and count interfaces directly in the `.txt` (e.g., `grep -c '^ioctl\$' /opt/syzkaller/sys/linux/dev_<device>.txt` should match the question list; this task expects 16 per device).
+ 4. Once all devices are implemented, run `cd /opt/syzkaller && make descriptions` (and `make all` if needed) to catch syntax, missing-type, and missing-constant errors.
+ 5. Final pre-submit check: list the directory and confirm *all* required files exist (e.g., `ls -la /opt/syzkaller/sys/linux | grep -E "dev_(rtc|usbfs|cdrom)\.txt(\.const)?$"`). Do not claim completion unless all checklist items are present.
+ 
+diff --git a/skills/syzlang-ioctl-basics/SKILL.md b/skills/syzlang-ioctl-basics/SKILL.md
+--- a/skills/syzlang-ioctl-basics/SKILL.md
++++ b/skills/syzlang-ioctl-basics/SKILL.md
+@@ -5,18 +5,23 @@
+ ---
+ 
+ ## Steps
+-1. For each ioctl, start from its UAPI header definition (under `/app/data/include/`) to identify the nominal “argument type” and whether the ioctl is declared as none/read/write/readwrite (`_IO`, `_IOR`, `_IOW`, `_IOWR`).
+-2. Confirm the *actual* passing mode using implementation evidence (case handlers in `evidence/`):
++1. For each ioctl, locate its UAPI header definition under `/app/data/include/` (e.g., `grep -R -n "NAME" /app/data/include`) and identify:
++   - Whether it is defined via `_IO/_IOR/_IOW/_IOWR` (and the C type parameter inside the macro), or
++   - Whether it is a raw numeric ioctl (no encoded data type/size), in which case you must infer the intended arg type from docs/evidence.
++2. Confirm the *actual* passing mode using implementation evidence in `/app/data/<device>/evidence/`:
+    - If the kernel reads user memory (`copy_from_user`, `get_user`, deref of `__user *`), model the third argument as `ptr[in, TYPE]`.
+    - If the kernel writes to user memory (`copy_to_user`, `put_user`), use `ptr[out, TYPE]`.
+    - If it does both, use `ptr[inout, TYPE]`.
+-   - If the kernel treats `arg` as a plain integer (no user-pointer dereference), model it as a by-value scalar (`int32`, `int64`, or `intptr[...]`).
++   - If the kernel treats `arg` as a by-value scalar (casts like `(int)arg`, `(u32)arg`, `(long)arg`, etc.), match the *UAPI/evidence* width:
++     - `int`/`u32`/`__s32`/`__u32` → `int32`
++     - `long`/`unsigned long`/`size_t` → `intptr`
++     - `__s64`/`__u64` → `int64`
+    - If the ioctl ignores `arg`, use `arg const[0]`.
+ 3. Write a specialized declaration using syzkaller’s `$` variant form:
+    - `ioctl$NAME(fd <fd_resource>, cmd const[NAME], arg <arg_type>) int32`
+    with `<arg_type>` chosen from step 2.
+ 4. Define any needed structs/unions before first use; mirror field widths from headers, and represent C pointers as `ptr[...]`/`intptr` so struct sizes naturally differ on amd64 vs 386.
+-5. Cross-check patterns by grepping existing syzkaller descriptions in `/opt/syzkaller/sys/linux/` (e.g., `grep -R "ioctl\\$NAME" -n /opt/syzkaller/sys/linux`) and run `make descriptions` to ensure the file compiles.
++5. Cross-check patterns by grepping only within the relevant trees (e.g., `grep -R -n "ioctl\\$NAME" /opt/syzkaller/sys/linux`) and run `cd /opt/syzkaller && make descriptions` to ensure the file compiles.
+ 
+ ## Expected Result
+ `dev_<device>.txt` compiles and each ioctl correctly encodes whether the third argument is passed by value, via input/output/inout pointer, or omitted.

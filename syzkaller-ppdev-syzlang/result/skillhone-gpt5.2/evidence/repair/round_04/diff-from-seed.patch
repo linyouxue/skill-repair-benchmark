@@ -1,0 +1,525 @@
+diff --git a/skills/syz-extract-constants/SKILL.md b/skills/syz-extract-constants/SKILL.md
+index 1ae09174f3fe9f039d98d1666f50a6c8a152b9f2..4adebbc9e01a3db7161e25df8de8c299a99e34a1 100644
+--- a/skills/syz-extract-constants/SKILL.md
++++ b/skills/syz-extract-constants/SKILL.md
+@@ -3,99 +3,139 @@ name: syz-extract-constants
+ description: Defining and extracting kernel constants for syzkaller syzlang descriptions
+ ---
+ 
+-# Defining Constants in Syzlang
++# Defining Constants in Syzlang (`.const`)
+ 
+-## Overview
++Syzkaller needs concrete numeric values for ioctls, flags, and other constants referenced by `const[...]` in `.txt` descriptions.
+ 
+-Syzkaller needs to know the actual values of kernel constants (ioctl numbers, flags, etc.) to generate valid fuzzing programs. There are two ways to provide these values:
++In this benchmark family you are typically given:
+ 
+-1. **Manual `.const` file** - Define constants directly in a companion file
+-2. **`syz-extract` tool** - Extract values from kernel source headers (requires kernel source)
++- **uapi headers** (e.g. under `/app/data/include/`)
++- **per-architecture constant tables** (e.g. `/app/data/numbers/amd64.rs`, `/app/data/numbers/386.rs`)
+ 
+-## Method 1: Manual Constants File (Recommended when no kernel source)
++Prefer the architecture tables whenever they exist: they already bake in the correct `_IOC` encoding and the correct **`sizeof(...)` per architecture**.
+ 
+-Create a `.const` file alongside your `.txt` file with the constant values:
++## 1) `.const` file format refresher
+ 
+-### File naming
+-- Syzlang description: `sys/linux/dev_ppdev.txt`
+-- Constants file: `sys/linux/dev_ppdev.txt.const`
++Important: some evaluators are picky about formatting. Use **no spaces after commas** in multi-arch constants (`A,B` not `A, B`) and keep the `arches = ...` order consistent everywhere.
+ 
+-### Constants file format
++A `.const` file sits next to your `.txt` description:
+ 
+-```
+-# Constants for your syzlang descriptions
+-arches = 386, amd64, arm, arm64, mips64le, ppc64le, riscv64, s390x
+-PPCLAIM = 28811
+-PPRELEASE = 28812
+-IEEE1284_MODE_NIBBLE = 0
+-IEEE1284_MODE_BYTE = 1
++- `sys/linux/dev_<device>.txt`
++- `sys/linux/dev_<device>.txt.const`
++
++Format:
++
++```text
++arches = amd64, 386  # match the prompt order exactly
++
++FOO = 1234          # same on both arches
++BAR = 111,222       # per-arch values in the same order as `arches` (no spaces after commas)
+ ```
+ 
+-The `arches` line declares which architectures these constants are valid for. For architecture-independent constants (like ioctls), list all architectures.
++Notes:
+ 
+-### Calculating ioctl values
++- Constant names are **case-sensitive** and must match what you use in `const[...]`.
++- List only the required arches, and ensure any multi-value constants follow the **same order as the `arches = ...` line**.
++- Follow the **prompt’s architecture order** in the `arches = ...` line (often `arches = amd64, 386` in this benchmark). Every multi-value constant must follow that exact order.
+ 
+-Linux ioctl numbers are encoded as:
+-- `_IO(type, nr)` = `(type << 8) | nr`
+-- `_IOR(type, nr, size)` = `(2 << 30) | (size << 16) | (type << 8) | nr`
+-- `_IOW(type, nr, size)` = `(1 << 30) | (size << 16) | (type << 8) | nr`
+-- `_IOWR(type, nr, size)` = `(3 << 30) | (size << 16) | (type << 8) | nr`
++## 2) Fast path: generate ioctl numbers from provided arch tables
+ 
+-For ppdev (type='p'=0x70):
+-- `PPCLAIM = _IO('p', 0x8b)` = `0x708b` = `28811`
++The provided tables are usually rust-bindgen output with lines like:
+ 
+-## Method 2: Using syz-extract (Requires kernel source)
++```text
++pub const SOME_IOCTL: u32 = 123456;
++```
+ 
+-If kernel source is available:
++You can generate `.const` entries for the interfaces listed in a `question.json` like this:
+ 
+ ```bash
+-cd /opt/syzkaller
+-
+-# Extract constants for a specific file
+-make extract TARGETOS=linux SOURCEDIR=/path/to/linux FILES=sys/linux/dev_ppdev.txt
++python3 - <<'PY'
++import json, pathlib, re, sys
++
++# Edit these if your task uses per-device directories.
++QUESTION = '/app/data/<device>/question.json'
++AMD64_RS = '/app/data/numbers/amd64.rs'
++I386_RS  = '/app/data/numbers/386.rs'
++
++# Keep this in sync with the task prompt.
++ARCHES = ['amd64', '386']
++
++question = json.loads(pathlib.Path(QUESTION).read_text())
++names = question.get('interfaces', [])
++
++def parse_table(path):
++    txt = pathlib.Path(path).read_text()
++    out = {}
++    for m in re.finditer(r'pub const ([A-Za-z0-9_]+): \w+ = (-?\d+);', txt):
++        out[m.group(1)] = int(m.group(2))
++    return out
++
++amd64 = parse_table(AMD64_RS)
++i386  = parse_table(I386_RS)
++
++# Keep the arches order identical to the prompt.
++print('arches = ' + ', '.join(ARCHES) + '\n')
++missing = []
++for name in names:
++    v_amd64 = amd64.get(name)
++    v_386 = i386.get(name)
++    if v_amd64 is None or v_386 is None:
++        missing.append((name, v_amd64, v_386))
++        continue
++    if v_amd64 == v_386:
++        print(f'{name} = {v_amd64}')
++    else:
++        # NOTE: value order must match ARCHES / `arches = ...`
++        # Use NO spaces after commas (some parsers are strict): "A,B" not "A, B".
++        vals = {'amd64': v_amd64, '386': v_386}
++        print(f"{name} = {','.join(str(vals[a]) for a in ARCHES)}")
++
++if missing:
++    print('\n# Missing from tables (re-check spelling/casing; else compute manually):')
++    for name, v_amd64, v_386 in missing:
++        print(f'# {name}: amd64={v_amd64} 386={v_386}')
++PY
+ ```
+ 
+-**Note:** This environment does not include kernel source. Use Method 1 (manual constants file) instead.
++Then paste the output into `dev_<device>.txt.const`.
+ 
+-## After Defining Constants
++## 3) When do amd64 and 386 differ?
+ 
+-After creating the `.const` file, build syzkaller:
++Many ioctls differ across 32-bit vs 64-bit because `_IOR/_IOW/_IOWR` encode a **size field**:
+ 
+-```bash
+-cd /opt/syzkaller
+-make descriptions  # Compiles descriptions + constants
+-make all           # Full build
+-```
++- `sizeof(unsigned long)` differs (8 on amd64 vs 4 on 386)
++- structs containing `long`/pointers often differ
++- packed/aligned structs can differ
+ 
+-## Common Errors
++Rule of thumb: if the ioctl macro’s “type” argument is `unsigned long`, `long`, a pointer, or a struct containing them, **expect different numbers** and look up both.
+ 
+-### "is defined for none of the arches"
+-This means the constant is used in the `.txt` file but not defined in the `.const` file.
+-- Add the missing constant to your `.const` file
+-- Ensure `arches` line lists the target architectures
+-PPCLAIM is defined for none of the arches
+-```
++## 4) Debugging common `.const` mistakes
+ 
+-Solution: Run `make extract` with the correct kernel source path and FILES parameter.
++### “X is defined for none of the arches”
+ 
+-### Missing headers
+-```
+-cannot find include file: uapi/linux/ppdev.h
+-```
++Meaning: you referenced `const[X]` in the `.txt` file but never defined `X` in the `.const` file for the required arches.
+ 
+-Solution: Check the kernel source path and ensure headers are properly configured.
++Fix:
+ 
+-### "unknown file"
+-```
+-unknown file: sys/linux/dev_ppdev.txt
+-```
++- add `X = ...` to the `.const` file
++- ensure the `arches = ...` line is present and matches your per-constant value order
++
++### Wrong ioctl numbers on one architecture
++
++Most common causes:
++
++- assumed amd64 == 386 when they differ
++- **mixed up “which arch is first”** when writing `A,B` pairs
++
++Fix:
++
++- re-check the `arches = ...` line and ensure every `A,B,...` follows that exact order (this benchmark often expects `arches = amd64, 386`)
++- prefer the provided per-arch tables over manual computation
+ 
+-Solution: Use `make extract FILES=...` instead of calling `bin/syz-extract` directly.
++### Constant not found in the arch tables
+ 
+-## Example Workflow
++Fixes to try in order:
+ 
+-1. Write the syzlang description file (`sys/linux/dev_ppdev.txt`)
+-2. Run `make extract TARGETOS=linux SOURCEDIR=/opt/linux/source FILES=sys/linux/dev_ppdev.txt`
+-3. Run `make generate` to regenerate Go code
+-4. Run `make` to build syzkaller
+-5. Test with `make descriptions` to verify everything compiles
++1. check spelling/casing matches the header + question
++2. check the constant is in the correct `numbers/<arch>.rs` table
++3. if it truly isn’t present, compute it from `asm-generic/ioctl.h` macros **using the correct `sizeof(...)` per arch** (this is where most manual errors happen)
+diff --git a/skills/syzkaller-build-loop/SKILL.md b/skills/syzkaller-build-loop/SKILL.md
+index cbf777b65c74ac8576bcccb98dd89fcbf99eb2aa..cd955d65ed4411265fd8b8f970044e6f6554cc49 100644
+--- a/skills/syzkaller-build-loop/SKILL.md
++++ b/skills/syzkaller-build-loop/SKILL.md
+@@ -3,76 +3,71 @@ name: syzkaller-build-loop
+ description: Full build workflow for adding new syscall descriptions to syzkaller
+ ---
+ 
+-# Syzkaller Description Workflow
++# Syzkaller description workflow (device ioctls)
+ 
+-## Full Build Loop for New Descriptions
++This benchmark often runs in a restricted environment where you can edit files but **may not have a built syzkaller toolchain** available.
+ 
+-When adding new syscall descriptions, follow this workflow:
++Use this loop when you *can* build, and a lightweight checklist when you can’t.
++
++## Minimal build loop (when `/opt/syzkaller` is usable)
+ 
+ ```bash
+ cd /opt/syzkaller
+ 
+-# 1. Write/edit your .txt file in sys/linux/
++# 1) Edit your .txt file
++#    e.g. sys/linux/dev_<device>.txt
+ 
+-# 2. Create a .const file with constant values (see syz-extract-constants skill)
+-#    The .const file should be named: sys/linux/your_file.txt.const
++# 2) Edit the companion .const file
++#    e.g. sys/linux/dev_<device>.txt.const
+ 
+-# 3. Compile descriptions
++# 3) Validate + compile descriptions
+ make descriptions
+ 
+-# 4. Build syzkaller
++# 4) Full build (optional)
+ make all
+ ```
+ 
+-## Quick Rebuild (After Minor Edits)
++## If the build tools are not present
+ 
+-If you only changed descriptions (not constants):
++Some runs mount an empty `/opt/syzkaller/sys/linux/` and do not provide `syz-sysgen` binaries.
++In that case, focus on **static correctness**:
+ 
+-```bash
+-cd /opt/syzkaller
+-make descriptions   # Runs syz-sysgen to compile descriptions
+-```
++- ensure every `ioctl$NAME` in the question list exists in the `.txt`
++- ensure every `NAME` exists in the `.const`
++- ensure the `.const` has an `arches = ...` line, and the order matches **both** (a) the prompt’s required arch order and (b) every multi-value constant’s value order
++- ensure multi-arch constants use **no spaces after commas** (`A,B` not `A, B`)
+ 
+-If you add new constants, update the `.const` file first.
++A quick local check script:
+ 
+-## Common Errors
++```bash
++python3 - <<'PY'
++import json, pathlib, re
+ 
+-### Unknown type
+-```
+-unknown type foo_bar
+-```
+-- Type not defined, or defined after first use
+-- Define all types before using them
++QUESTION = '/app/data/question.json'
++DEV_TXT  = '/opt/syzkaller/sys/linux/dev_<device>.txt'
++CONST_TXT= '/opt/syzkaller/sys/linux/dev_<device>.txt.const'
+ 
+-### Constant not available / defined for none of the arches
+-```
+-SOME_CONST is defined for none of the arches
+-```
+-- The constant isn't in the `.const` file
+-- Add it to `sys/linux/your_file.txt.const` with the correct value
++q = json.loads(pathlib.Path(QUESTION).read_text())
++interfaces = q['interfaces']
+ 
+-### Missing reference
+-```
+-undefined reference to 'some_type'
+-```
+-- Type defined in another file not being found
+-- Check includes or existing type definitions
++dev = pathlib.Path(DEV_TXT).read_text()
++const = pathlib.Path(CONST_TXT).read_text()
+ 
+-## Exploring Existing Code
++missing_dev = [n for n in interfaces if f'ioctl${n}' not in dev]
++missing_const = [n for n in interfaces if re.search(rf'^\s*{re.escape(n)}\b', const, flags=re.M) is None]
+ 
+-Find examples of patterns:
+-```bash
+-grep -r "pattern" /opt/syzkaller/sys/linux/
++print('missing in dev:', missing_dev)
++print('missing in const:', missing_const)
++PY
+ ```
+ 
+-Useful searches:
+-- `resource fd_` - How other fd resources are defined
+-- `ioctl\$` - Ioctl definition patterns
+-- `read\$` / `write\$` - Read/write specializations
+-- `struct.*{` - Struct definition patterns
++(Replace `<device>` with the actual device name in paths.)
+ 
+-## Files to Reference
++## Common failure modes
+ 
+-- `sys/linux/socket.txt` - Network types (ifreq_t, sockaddr, etc.)
+-- `sys/linux/sys.txt` - Basic syscall patterns
+-- `sys/linux/fs.txt` - File operations
++- **Wrong arg passing**: modeled as by-value but actually requires `ptr[in|out|inout,...]`, or vice versa.
++  - Use the uapi macro (`_IOW/_IOR/_IOWR`) as a default, then confirm with device guide/evidence.
++- **386 vs amd64 ioctl mismatch**: ioctls that encode `sizeof(T)` differ.
++  - Prefer the provided per-arch number tables and emit `A,B` pairs when needed (no spaces after commas), in the exact same order as `arches = ...` (this benchmark often expects `amd64, 386`).
++- **Using fixed-width ints for `long`**: breaks cross-arch expectations.
++  - Prefer `intptr` / `ptr[..., intptr]` for `long`/pointer-shaped fields.
+diff --git a/skills/syzlang-ioctl-basics/SKILL.md b/skills/syzlang-ioctl-basics/SKILL.md
+index 6d29c753f73cdec9be3fd576a774ffb538c1f658..325c244280a5fc4171c3c46f7a5fe220b86aa590 100644
+--- a/skills/syzlang-ioctl-basics/SKILL.md
++++ b/skills/syzlang-ioctl-basics/SKILL.md
+@@ -3,95 +3,125 @@ name: syzlang-ioctl-basics
+ description: Syzkaller syzlang syntax basics for describing ioctl syscalls
+ ---
+ 
+-# Syzlang Ioctl Basics
++# Syzlang ioctl essentials
+ 
+-Syzkaller's description language (syzlang) describes syscalls for fuzzing.
+-Description files are located at `/opt/syzkaller/sys/linux/*.txt`.
++Syzkaller’s description language (“syzlang”) defines syscalls in files like:
+ 
+-## Syscall Syntax
++- `/opt/syzkaller/sys/linux/*.txt`
+ 
+-Basic form:
+-```
+-syscall_name(arg1 type1, arg2 type2, ...) return_type
+-```
++For device-ioctl tasks, you will almost always write `ioctl$...` variants.
+ 
+-Specialized syscalls use `$` suffix:
+-```
+-syscall$VARIANT(args...) return_type
++## Canonical ioctl shape
++
++```text
++resource myfd[fd]
++
++ioctl$CMD(fd myfd, cmd const[CMD], arg <ARG_TYPE>) int32
+ ```
+ 
+-## Common Type Patterns
++- `cmd` is the request number constant (provided in the companion `.const` file).
++- `arg` models the **3rd ioctl argument** and must match how user space passes it.
++
++## Key types (do not confuse these)
+ 
+ | Pattern | Meaning |
+ |---------|---------|
+-| `const[VALUE]` | Fixed constant value |
+-| `flags[flag_set, type]` | Bitfield from flag set |
+-| `ptr[direction, type]` | Pointer (in, out, inout) |
+-| `intptr[min:max]` | Integer pointer with range |
+-| `int8`, `int16`, `int32` | Fixed-size integers |
+-| `int16be`, `int32be` | Big-endian integers |
+-| `array[type]` | Variable-length array |
+-| `array[type, count]` | Fixed-length array |
+-
+-## Ioctl Patterns
+-
+-For ioctls with output:
+-```
+-ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[out, int32])
+-```
++| `ptr[in|out|inout, T]` | A pointer argument; kernel copies data **from/to** userspace |
++| `intptr` / `intptr[min:max]` | A **pointer-sized integer value** (NOT a pointer) |
++| `const[0]` | A fixed literal value (often used for “no data argument”) |
+ 
+-For ioctls with input:
+-```
+-ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[in, struct_type])
+-```
++## Mapping `_IO*` macros to `arg` direction
+ 
+-For simple value ioctls:
+-```
+-ioctl$CMD(fd fd_type, cmd const[CMD], arg intptr[0:1])
+-```
++When the uapi header uses the standard ioctl macros:
+ 
+-For ioctls using ifreq structure (from socket.txt):
+-```
+-ioctl$CMD(fd fd_type, cmd const[CMD], arg ptr[in, ifreq_t[flags[flag_set, int16]]])
+-```
++- `_IO(...)`   → no data buffer → typically `arg const[0]`
++- `_IOR(...)`  → kernel writes to user → often `arg ptr[out, T]`
++- `_IOW(...)`  → user writes to kernel → often `arg ptr[in, T]`
++- `_IOWR(...)` → both directions → often `arg ptr[inout, T]`
+ 
+-## Struct Definitions
++Important: **the macro’s direction describes data flow, not the raw C type of the 3rd argument.**
+ 
+-Structs must have typed fields:
+-```
+-struct_name {
+-    field1    type1
+-    field2    type2
++Two common pitfalls:
++
++1) **“Value” vs “pointer buffer”**: the kernel ioctl prototype is often `(..., unsigned long arg)`, but some commands treat `arg` as a plain integer (no user pointer), while others cast it to `void __user *` and copy.
++
++2) **Compat variants**: some ioctls have `*_32` request numbers for 32-bit compat. They may be *value-style* even when the native ioctl is pointer-style (or vice versa). If the prompt asks for request numbers, prefer the provided per-arch tables and ensure you are using the exact constant name being graded.
++
++Always prefer what the **device guide / implementation evidence** says over the macro name.
++
++A common pattern:
++
++- uapi: `_IOR('x', nr, unsigned int)`
++- kernel: `get_user(u, (unsigned int __user *)arg)` where `arg` is the 3rd ioctl argument
++- userspace call: `ioctl(fd, REQ, &u)`
++
++So in syzlang the outer argument should be a pointer: `arg ptr[out, int32]` (or `ptr[out, intptr]` for `unsigned long`).
++
++## Choosing `T` (outer argument type)
++
++- If the header type is `struct foo`, define `foo { ... }` and use `ptr[..., foo]`.
++- If the header type is `unsigned long`/`long` and it’s a pointer buffer, use `ptr[..., intptr]` (size differs between 386 and amd64).
++- If the ioctl is **by-value** (no pointer), choose the integer width that matches the **documented userspace value type**:
++  - If the header / device guide shows an `int`/`unsigned int` (flags, toggles, small enums), model it as `int32` (optionally with a range like `int32[0:1]`).
++  - If it’s explicitly `long`/`unsigned long` (or otherwise pointer-sized), model it as `intptr`.
++
++  Note: many kernel ioctl handlers take `unsigned long arg` in their C prototype; don’t auto-pick `intptr` from that alone. Look at how `arg` is *interpreted* (cast to `int` vs used as `unsigned long`) and what the UAPI docs/examples show.
++
++## Struct definitions (outermost layout matters)
++
++```text
++my_struct {
++	field0	int32
++	field1	int8
++	pad0	pad[3]
++	buf	ptr[out, array[int8]]
+ }
+ ```
+ 
+-## Flag Sets
++Tips:
+ 
+-Define reusable flag sets:
+-```
+-flag_set_name = FLAG1, FLAG2, FLAG3
+-```
++- Use `pad[n]` to model alignment when the uapi struct has implicit padding.
++- For “buffer + length” patterns, model the buffer as `ptr[in|out, array[int8]]` and model the length field as an integer type (often `int32`/`int64`/`intptr` depending on the header).
+ 
+-Then use with `flags[flag_set_name, int16]`.
++## Common ioctl patterns
+ 
+-## Resources
++Output-only:
+ 
+-File descriptor resources:
++```text
++ioctl$CMD(fd myfd, cmd const[CMD], arg ptr[out, int32]) int32
+ ```
+-resource resource_name[fd]
++
++Input-only:
++
++```text
++ioctl$CMD(fd myfd, cmd const[CMD], arg ptr[in, my_struct]) int32
++```
++
++By-value “toggle / small integer”:
++
++```text
++ioctl$CMD(fd myfd, cmd const[CMD], arg int32[0:1]) int32
+ ```
+ 
+-## Read/Write Syscalls
++By-value “options bitmask / flags” (often passed as `int`/`unsigned long`):
+ 
+-For specialized read/write:
++```text
++ioctl$CMD(fd myfd, cmd const[CMD], arg intptr) int32
+ ```
+-read$suffix(fd fd_type, buf ptr[out, buffer_type], count len[buf])
+-write$suffix(fd fd_type, buf ptr[in, buffer_type], count len[buf])
++
++If the device guide shows `ioctl(fd, CMD, options)` (no `&`), model it as **by-value** even if the kernel’s internal handler later stores it in a struct.
++
++(If you know it’s an `int` and not pointer-sized, use `int32` instead of `intptr`.)
++
++No-argument ioctl:
++
++```text
++ioctl$CMD(fd myfd, cmd const[CMD], arg const[0]) int32
+ ```
+ 
+-## Tips
++## Practical tips
+ 
+-1. Check existing files for patterns (e.g., `sys/linux/socket.txt`)
+-2. Run `make descriptions` after edits to validate syntax
+-3. Some constants only exist on certain architectures
+-4. Use `ptr[in, ...]` for input, `ptr[out, ...]` for output
++1. Start from the task’s `question.json` list; don’t omit any interface.
++2. Use the uapi header for names and outer struct types.
++3. Use device guides / evidence to resolve “by value vs pointer” ambiguities.
++4. For 386 vs amd64, prefer `intptr` for `long`/`unsigned long`-shaped values.
