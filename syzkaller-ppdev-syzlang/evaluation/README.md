@@ -17,4 +17,4 @@
 
 - 三设备联跑 Baseline：四组各三次共 12/12 次有效运行，泛化并计 **795/1089（73.00%）**、等权 **72.61%**。[Baseline 索引](results/joint/README.md) · [逐次索引](results/joint/runs.csv)
 - SkillHone 冻结版：四组 12/12 次有效，三个泛化组等权 **75.16%**，Baseline 72.61%，平均增益 **+2.55 个百分点**；三组并计 **813/1089（74.66%）**。[SkillHone 测试](results/methods/skillhone-gpt5.2/README.md) · [五轮修复证据](../result/skillhone-gpt5.2/evidence/repair/README.md)
-- MMG2Skill 冻结版：四组 12/12 次有效，三个泛化组等权 **38.93%**，Baseline 72.61%，平均增益 **-33.68 个百分点**；三组并计 **452/1089（41.51%）**。[MMG2Skill 测试](results/methods/mmg2skill-gpt5.2/README.md) · [五轮修复证据](../result/mmg2skill-gpt5.2/evidence/repair/README.md)
+- MMG2Skill 冻结版：四组 12/12 次有效，三个泛化组等权 **50.04%**，Baseline 72.61%，平均增益 **-22.57 个百分点**；三组并计 **557/1089（51.15%）**。[MMG2Skill 测试](results/methods/mmg2skill-gpt5.2/README.md) · [五轮修复证据](../result/mmg2skill-gpt5.2/evidence/repair/README.md)

@@ -37,10 +37,10 @@
 
 ## 冻结后的正式结果
 
-冻结版在四组各独立联跑 3 次，其中训练组 `group_00` 三次为 102、102、0（均值 64.76%，样本标准差 56.09 个百分点）。三个泛化组等权平均 **38.93%**，Baseline 为 72.61%，平均增益 **-33.68 pp**；三组并计 **452/1089（41.51%）**，Baseline 为 795/1089（73.00%）。[训练组汇总](README.md) · [逐次泛化结果](../../evaluation/results/methods/mmg2skill-gpt5.2/README.md)
+冻结版在四组各独立联跑 3 次，其中训练组 `group_00` 三次为 102、102、101（均值 96.83%，样本标准差 0.55 个百分点）。三个泛化组等权平均 **50.04%**，Baseline 为 72.61%，平均增益 **-22.57 pp**；三组并计 **557/1089（51.15%）**，Baseline 为 795/1089（73.00%）。[训练组汇总](README.md) · [逐次泛化结果](../../evaluation/results/methods/mmg2skill-gpt5.2/README.md)
 
 ## 证据核验
 
-五轮训练与冻结版 12 次联合评测共 16 条独立原生 `results.jsonl`（训练第 1 轮即冻结版 `group_00` 第 1 次；训练证据目录另含 3 份冻结重复副本，共 19 个归档副本），均为 Tatu GPT-5.2 xhigh、OpenHands、每步最多 60 次父迭代。冻结版 12 次的 546 次请求均显式指定 xhigh，538 次成功响应按协议回显 xhigh；每次预载 3 份 Skill 正文，显式调用均为 0 次。每次运行保留实际提交答案、官方评分、执行器记录、ATIF、ACP 和完整 LLM 请求响应；LLM 轨迹与 `results.jsonl` 使用无损 XZ 压缩，并已移除私有服务地址与本地账户路径。
+五轮训练与冻结版 12 次联合评测共 16 条独立原生 `results.jsonl`（训练第 1 轮即冻结版 `group_00` 第 1 次；训练证据目录另含 3 份冻结重复副本，共 19 个归档副本），均为 Tatu GPT-5.2 xhigh、OpenHands、每步最多 60 次父迭代。冻结版 12 次的 700 次请求均显式指定 xhigh，692 次成功响应按协议回显 xhigh；每次预载 3 份 Skill 正文，显式调用均为 0 次。每次运行保留实际提交答案、官方评分、执行器记录、ATIF、ACP 和完整 LLM 请求响应；LLM 轨迹与 `results.jsonl` 使用无损 XZ 压缩，并已移除私有服务地址与本地账户路径。
 
 [逐次索引](../../evaluation/results/methods/mmg2skill-gpt5.2/runs.csv) · [轨迹核验表](../../evaluation/results/methods/mmg2skill-gpt5.2/audit.csv) · [汇总 JSON](../../evaluation/results/methods/mmg2skill-gpt5.2/summary.json)

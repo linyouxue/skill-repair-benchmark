@@ -8,16 +8,16 @@
 
 | group | valid/expected | scores | mean accuracy | sample SD | pooled accuracy | baseline | gain (pp) | improved |
 |---|---|---|---|---|---|---|---|---|
-| group_00 | 3/3 | [102, 102, 0] | 0.647619 | 0.560855 | 0.647619 | 0.926984 | -27.937 | False |
+| group_00 | 3/3 | [102, 102, 101] | 0.968254 | 0.005499 | 0.968254 | 0.926984 | +4.127 | True |
 | group_01 | 3/3 | [89, 125, 0] | 0.552972 | 0.498802 | 0.552972 | 0.932817 | -37.984 | False |
-| group_02 | 3/3 | [0, 0, 0] | 0.000000 | 0.000000 | 0.000000 | 0.666667 | -66.667 | False |
+| group_02 | 3/3 | [0, 0, 105] | 0.333333 | 0.577350 | 0.333333 | 0.666667 | -33.333 | False |
 | group_03 | 3/3 | [109, 0, 129] | 0.614987 | 0.538206 | 0.614987 | 0.578811 | +3.618 | True |
 
 ## Generalization (test groups only, training group excluded)
 
 - Splits: group_01, group_02, group_03
-- Equal-weight accuracy: 0.389320; baseline 0.726098; average gain -33.678 pp
-- Pooled accuracy: 0.415060; baseline 0.730028; pooled gain -31.497 pp
+- Equal-weight accuracy: 0.500431; baseline 0.726098; average gain -22.567 pp
+- Pooled accuracy: 0.511478; baseline 0.730028; pooled gain -21.855 pp
 - Improved groups: ['group_03']; fraction 0.333
 - Valid / expected held-out slots: 9 / 9
 
