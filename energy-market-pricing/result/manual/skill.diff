@@ -1,0 +1,286 @@
+--- /dev/null
++++ b/dc-power-flow/scripts/security_dc.py
+@@ -0,0 +1,115 @@
++"""Sparse DC security constraints for a common injection across connected states.
++
++Inputs use MW, radians, x in per unit and one-based outage row numbers.
++For a lossless connected graph baseMVA cancels in the MW-to-MW map.
++"""
++import numpy as np
++from scipy.sparse import coo_matrix, diags
++from scipy.sparse.linalg import splu
++
++
++class SecurityDC:
++    def __init__(self, bus, branch, outage_rows=(), emergency=1.0):
++        bus, br = np.asarray(bus), np.asarray(branch)
++        self.idx = {int(b): i for i, b in enumerate(bus[:, 0])}
++        n, m = len(bus), len(br)
++        self.n, self.m = n, m
++        ref = np.flatnonzero(bus[:, 1] == 3)
++        self.keep = np.arange(n) != (ref[0] if ref.size else 0)
++        i = np.arange(m)
++        f, t = ([self.idx[int(b)] for b in br[:, k]] for k in (0, 1))
++        a = coo_matrix((np.r_[np.ones(m), -np.ones(m)],
++                       (np.r_[i, i], np.r_[f, t])), shape=(m, n)).tocsr()[:, self.keep]
++        self.states = []
++        for number in [None, *outage_rows]:
++            b = 1.0 / br[:, 3].astype(float)
++            if number is not None:
++                if not (1 <= number <= m):
++                    raise ValueError("Expected one-based outage rows")
++                b[int(number)-1] = 0.0
++            flow = (diags(b) @ a).tocsr()
++            lu = splu((a.T @ flow).tocsc())
++            self.states.append((flow, lu, 1.0 if number is None else emergency))
++        self.rows = {}
++
++    def flows(self, injection, state=0):
++        """MW in original row order, outage row zero. One vector or buses x periods."""
++        f, lu, _ = self.states[state]
++        return f @ lu.solve(np.asarray(injection, float)[self.keep])
++
++    def sensitivity(self, state, line):
++        """One oriented PTDF row, zero-based indices, withdrawal at reference."""
++        key = (state, line)
++        if key not in self.rows:
++            f, lu, _ = self.states[state]
++            h = np.zeros(self.n)
++            h[self.keep] = lu.solve(f.getrow(line).toarray().ravel(), trans="T")
++            self.rows[key] = h
++        return self.rows[key]
++
++    def clear(self, cost, constraints, X, buses, load, limits, hours, *, pricing=False):
++        """CVXPY cost expression in dollars, resource MW X[resource,t], native buses.
++        load[bus_row,t] is fixed signed MW. limits[line] are case-specific intact MW.
++        Supply includes all dispatchable net injections. Provide non-network rules only.
++        pricing=True requires a continuous problem with schedules fixed as constants.
++        """
++        import cvxpy as cp
++        d, lim, hrs = map(lambda x: np.asarray(x, float), (load, limits, hours))
++        at = np.array([self.idx[int(b)] for b in buses])
++        assert X.shape == (len(at), len(hrs)) and d.shape == (self.n, len(hrs))
++        assert lim.shape == (self.m,) and np.all(lim > 0) and np.all(hrs > 0)
++        balance = cp.sum(X, axis=0) == d.sum(axis=0)
++        active = set()
++        # Cached rows are valid for all demands and ratings on this topology.
++        active.update(self.rows)
++        while True:
++            cons = [*constraints, balance]
++            if active:
++                keys = sorted(active)
++                H = np.stack([self.sensitivity(*key) for key in keys])
++                cap = np.array([self.states[s][2]*lim[k] for s, k in keys])[:, None]
++                F = H[:, at] @ X - H @ d
++                upper, lower = F <= cap, -F <= cap
++                cons.extend((upper, lower))
++            prob = cp.Problem(cp.Minimize(cost), cons)
++            mip = prob.is_mixed_integer()
++            if mip and pricing:
++                raise ValueError("Rebuild pricing without integer variables")
++            prob.solve(solver="HIGHS", mip_rel_gap=0.0, mip_abs_gap=1e-4,
++                       mip_feasibility_tolerance=1e-7, primal_feasibility_tolerance=1e-8,
++                       dual_feasibility_tolerance=1e-8, ignore_dpp=True)
++            if prob.status != cp.OPTIMAL:
++                raise RuntimeError(prob.status)
++            info = prob.solver_stats.extra_stats
++            gap = abs(info.objective_function_value - info.mip_dual_bound) if mip else 0.0
++            if not gap <= 1e-3:
++                raise RuntimeError(f"Unresolved absolute MIP gap: {gap}")
++            p = -d.copy()
++            np.add.at(p, at, X.value)
++            if np.max(abs(p.sum(axis=0))) > 1e-5:
++                raise RuntimeError("Power imbalance")
++            add = set()
++            worst = 0.0
++            for s, (_, _, scale) in enumerate(self.states):
++                flow = self.flows(p, s)
++                if s == 0:
++                    intact = flow
++                excess = abs(flow).max(axis=1) - scale*lim
++                worst = max(worst, float(excess.max()))
++                for k in np.flatnonzero(excess > -1e-6):
++                    if (s, k) not in active:
++                        add.add((s, k))
++            if not add:
++                if worst > 1e-5:
++                    raise RuntimeError(f"Residual line violation {worst} MW")
++                break
++            active.update(add)
++        lmp = None
++        if pricing:
++            # d(cost)/d(load): the same load enters both total balance and every cut.
++            lmp = np.broadcast_to(-balance.dual_value, d.shape).copy()
++            if active:
++                lmp += H.T @ (lower.dual_value - upper.dual_value)
++            lmp /= hrs[None, :]
++        return dict(cost=float(prob.value), gap=gap, max_overload=worst,
++                    intact_flow=intact.copy(), lmp=lmp, cuts=len(active))
+--- a/dc-power-flow/SKILL.md
++++ b/dc-power-flow/SKILL.md
+@@ -6,6 +6,43 @@
+ # DC Power Flow
+ 
+ DC power flow is a linearized approximation of AC power flow, suitable for economic dispatch and contingency analysis.
++
++## Preventive security on a large connected DC grid
++
++Use the bundled `scripts/security_dc.py` for lossless networks whose flows
++depend on series x only. Locate the installed file with
++`find -L /skills ~/.agents/skills -name security_dc.py 2>/dev/null`; add its
++directory to `sys.path`. It factors each topology once, preserving parallel
++circuits. It only materializes needed PTDF rows. No full PTDF matrix, explicit
++angles or nodal balance constraints are required from the caller.
++
++```python
++from security_dc import SecurityDC
++sec = data["security"]
++grid = SecurityDC(data["bus"], data["branch"],
++                  [x["branch_row"] for x in sec["single_outages"]],
++                  sec["emergency_limit_multiplier"])
++# Supply = CVXPY matrix of net MW injections by resource, shape (resources, periods).
++# Stack generation, discharge minus charge, and station output where applicable.
++# Map each row to its native bus ID. Duplicate bus IDs add. Do not stack reserve.
++# D = signed PD after scaling, shape (bus rows, periods); R = intact MW ratings.
++res = grid.clear(cost, non_network_constraints, supply, resource_bus_ids,
++                 D, R, hours, pricing=False)  # physical MILP
++# Save decisions and res["cost"], res["intact_flow"] (branch rows x periods).
++# Rebuild expressions for continuous settlement with schedules fixed.
++prices = grid.clear(new_cost, pricing_constraints, new_supply, new_bus_ids,
++                    D, R, hours, pricing=True)["lmp"]  # USD/MWh, bus rows x periods
++```
++
++`cost` is a scalar CVXPY expression in dollars. Use `cp.vstack` and explicit
++2-D shapes. Supply only resource, reserve, interperiod, storage and other
++non-network rules. The helper adds total balance and solves with HiGHS,
++checks every period in every state, adds violated or tight line rows in both
++directions, and repeats until the solution is feasible everywhere. A minimum
++of a relaxed problem feasible for the full grid is globally optimal to the
++verified solver tolerance. Reuse the same grid with updated R for rating
++changes; topology changes require a fresh grid. Recheck settlement separately.
++Use bus **row order** for prices, then map back to original integer IDs.
+ 
+ ## DC Approximations
+ 
+--- a/economic-dispatch/SKILL.md
++++ b/economic-dispatch/SKILL.md
+@@ -163,6 +163,41 @@
+ 
+ ## Solver Selection
+ 
++### Linear energy offers with discrete schedules
++
++For a large preventive multi-period problem use MW and total dollars throughout.
++Use the sparse `SecurityDC.clear` interface in **dc-power-flow** from the first
++solve. It supplies the network for both runs. Avoid a separate angle/line block
++per outage in the MILP. HiGHS can stall at the root even when the chosen
++dispatch looks reasonable. CLARABEL below is for continuous models only.
++
++* A compact commitment model uses one binary per feasible contiguous on-block
++  (filter by summed hours) and at most one block per unit. Include the off option
++  by choosing none. Precompute each block's start period, offline duration,
++  fixed cost, start lots, on-mask and both start/end caps. Last period online at
++  the horizon has no forced shutdown. For strong bounds use block-specific MW
++  dispatch scaled by its selector, or weighted caps on aggregate MW. Ramps
++  between adjacent online periods use midpoint time. Reserve uses nameplate
++  headroom on online units, not the more restrictive energy-only caps.
++* Use a separate MW variable per mutually exclusive station mode with min/max
++  times its binary. Include the mode's start slot, start charge and fuel. Price
++  all physical startup fuel once with bounded incremental block purchases whose
++  sum equals total lots. Check selected blocks, station, starts, total lots and
++  full-precision objective before freezing them. Rebuild decisions for every
++  change to ratings.
++* An "optimal" status may mean only optimal to the solver's **relative**
++  tolerance. A small commitment cost difference can change prices everywhere.
++  Inspect the incumbent minus the solver's dual bound in dollars. Require a
++  tight absolute gap on each physical solve. When slow, reduce the network
++  using full violation checks, never relax the gap to accept an incumbent.
++* Rebuild a continuous pricing problem with discrete choices as constants.
++  Preserve the operating constraints, recompute eligible startup offer adders
++  using each own withdrawal against the same total fuel (cost difference),
++  apply the specified minimum-output exceptions, and re-optimize all continuous
++  quantities. Save physical results before this solve overwrites variable values.
++
++### Continuous quadratic dispatch
++
+ For quadratic costs with network constraints, use CLARABEL (robust interior-point solver):
+ 
+ ```python
+--- a/locational-marginal-prices/SKILL.md
++++ b/locational-marginal-prices/SKILL.md
+@@ -5,47 +5,30 @@
+ 
+ # Locational Marginal Prices (LMPs)
+ 
+-LMPs are the marginal cost of serving one additional MW of load at each bus. In optimization terms, they are the **dual values** (shadow prices) of the nodal power balance constraints.
++LMP is the derivative of **optimized continuous settlement cost** with respect
++to extra energy consumed at the bus. Fix the accepted physical schedule first.
++Never take prices from a MILP or a relaxation that can still change commitments.
+ 
+-## LMP Extraction from CVXPY
++## LMP extraction and checks
+ 
+-To extract LMPs, you must:
+-1. Store references to the balance constraints
+-2. Solve the problem
+-3. Read the dual values after solving
++`SecurityDC.clear(..., pricing=True)["lmp"]` in dc-power-flow already returns
++USD/MWh. Do not rescale or flip it. With net injections X−D in MW, CVXPY balance
++`sum(X) == sum(D)`, upper flow constraints H(X−D) ≤ R and lower constraints
++−H(X−D) ≤ R, the price vector at time t is
+ 
+-```python
+-import cvxpy as cp
++`(-balance_dual + H.T @ (lower_dual - upper_dual)) / hours[t]`.
+ 
+-# Store balance constraints separately for dual extraction
+-balance_constraints = []
++H includes all active intact and outage rows. For explicit bus balances written
++as `generation - demand == net_export`, take **minus** the CVXPY equality dual,
++summed over states, divided by hours. For per-unit balances also divide by
++baseMVA when the objective is in dollars. SciPy equality RHS marginals for
++`generation - net_export = demand` already have the RHS sign.
+ 
+-for i in range(n_bus):
+-    pg_at_bus = sum(Pg[g] for g in range(n_gen) if gen_bus[g] == i)
+-    pd = buses[i, 2] / baseMVA
+-
+-    # Create constraint and store reference
+-    balance_con = pg_at_bus - pd == B[i, :] @ theta
+-    balance_constraints.append(balance_con)
+-    constraints.append(balance_con)
+-
+-# Solve
+-prob = cp.Problem(cp.Minimize(cost), constraints)
+-prob.solve(solver=cp.CLARABEL)
+-
+-# Extract LMPs from duals
+-lmp_by_bus = []
+-for i in range(n_bus):
+-    bus_num = int(buses[i, 0])
+-    dual_val = balance_constraints[i].dual_value
+-
+-    # Scale: constraint is in per-unit, multiply by baseMVA to get $/MWh
+-    lmp = float(dual_val) * baseMVA if dual_val is not None else 0.0
+-    lmp_by_bus.append({
+-        "bus": bus_num,
+-        "lmp_dollars_per_MWh": round(lmp, 2)
+-    })
+-```
++Verify a few prices by increasing a single bus's **scaled** demand by a small
++MW increment and resolving settlement with all discrete choices, offers and
++reserve requirements fixed. Compare Δcost / (ΔMW × hours) to its price; the same
++increment must enter every state. Check different buses and both cases. Keep
++full precision until final formatting. Save each result before re-solving.
+ 
+ ## LMP Sign Convention
+ 
+@@ -70,7 +53,7 @@
+ constraints.append(reserve_con)
+ 
+ # After solving:
+-reserve_mcp = float(reserve_con.dual_value) if reserve_con.dual_value is not None else 0.0
++reserve_mcp = float(reserve_con.dual_value) / hours[t]  # MW constraint, dollar objective
+ ```
+ 
+ The reserve MCP represents the marginal cost of providing one additional MW of reserve capacity system-wide.

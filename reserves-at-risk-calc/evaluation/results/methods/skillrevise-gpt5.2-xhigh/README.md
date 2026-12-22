@@ -20,10 +20,8 @@ Three fresh held-out runs per split. Training used the prior frozen bundle; trai
 
 Missing source/JAR or workbook and unverified fields are listed in individual run.json. No evidence was reconstructed.
 
-## Zero outcomes and recovery
-- group_02 repeat 3: missing_workbook; all 43 items incorrect.
-- group_03 repeat 2: ok; all 43 items incorrect.
-
-Missing source/JAR or workbook and unverified fields are listed in individual run.json. No evidence was reconstructed.
-
 **Effort verification caveat:** All 18 original LLM trajectories report `response.body.reasoning.effort = high` for every serialized provider response. The batch requested xhigh in the LiteLLM deployment, but the outbound upstream request effort was not captured. Therefore these are historical scored runs with xhigh requested and high response echo, NOT confirmed xhigh measurements; exclude from verified-xhigh comparisons pending independent confirmation. No paid replay was performed.
+
+## Completion evidence correction
+
+All nine native result.json records report n_skill_invocations=0. Structured finish is determined from the last serialized LLM response output, not the ACP tool kind. Early end_turn without finish remains explicitly marked; the raw records do not establish the exact cause.

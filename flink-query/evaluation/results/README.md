@@ -47,3 +47,7 @@ Three held-out repeats per group; training is separate (previously selected froz
 Equal-weight held-out mean: 61.84%.
 
 **Effort verification caveat:** All 18 original LLM trajectories report `response.body.reasoning.effort = high` for every serialized provider response. The batch requested xhigh in the LiteLLM deployment, but the outbound upstream request effort was not captured. Therefore these are historical scored runs with xhigh requested and high response echo, NOT confirmed xhigh measurements; exclude from verified-xhigh comparisons pending independent confirmation. No paid replay was performed.
+
+## SkillRevise verified xhigh training retests
+
+repair: 99.85%, 99.85%, 99.85% (mean ± sample SD: 99.85% ± 0.00%). [Six-batch training evidence for this task](../../result/skillrevise-gpt5.2-xhigh/evidence/verified-xhigh-train-retests/README.md). Held-out results remain unverified xhigh, with high response echo.

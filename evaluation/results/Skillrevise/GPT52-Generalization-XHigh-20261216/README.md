@@ -21,3 +21,10 @@ Zeroes are scored outcomes. The combined third repeat recovered from a pre-promp
 - [Reserves](../../../../reserves-at-risk-calc/evaluation/results/methods/skillrevise-gpt5.2-xhigh/README.md)
 
 **Effort verification caveat:** All 18 original LLM trajectories report `response.body.reasoning.effort = high` for every serialized provider response. The batch requested xhigh in the LiteLLM deployment, but the outbound upstream request effort was not captured. Therefore these are historical scored runs with xhigh requested and high response echo, NOT confirmed xhigh measurements; exclude from verified-xhigh comparisons pending independent confirmation. No paid replay was performed.
+
+## Verified training repeats (six new runs)
+
+- [Flink repair](../../../../flink-query/result/skillrevise-gpt5.2-xhigh/evidence/verified-xhigh-train-retests/README.md): 99.85% ± 0.00%.
+- [Reserves train](../../../../reserves-at-risk-calc/result/skillrevise-gpt5.2-xhigh/evidence/verified-xhigh-train-retests/README.md): 33.33% ± 57.74%.
+
+Actual outbound fields and all serialized successful response echoes were xhigh. The existing held-out historical scores are not verified xhigh.

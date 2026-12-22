@@ -27,6 +27,8 @@
 
 四题共 22,952 项，训练 5,738 项，泛化测试 17,214 项。诊断仅使用 group_00 第 1 次有效运行 `energy-flex-group-00-r02`，得分 **2,976/5,738（51.86%）**。这条记录在查看 baseline 后选定，来自第二次试跑，已计入三次训练运行。泛化均值仅统计 group_01–03。
 
+[MMG2Skill 第 5 轮冻结版](result/mmg2skill-gpt5.2/README.md)每组各 3 次，训练均值 **33.58%**，泛化均值 **22.22%**，较原始 Skill 下降 33.33 个百分点。[评测结果](evaluation/results/methods/mmg2skill-gpt5.2/README.md)
+
 ## 同学接入
 
 先用[指定轨迹](diagnosis/README.md)诊断，仅在 group_00 验证修复和选版。冻结完整 Skill 后由评测侧分别导出三道测试题。以导出目录的父级作为 `tasks_root`，仅向模型提供当题题面和环境。GT、其他轨迹和测试反馈由评测侧保管。
@@ -41,3 +43,5 @@ python energy-market-pricing/evaluation/prepare_task.py --split group_01 --outpu
 **每组正确率 = 命中项数 ÷ 5,738。** 扩容前、后各 2,869 项，四组合计 22,952 项。按场景和原生节点编号匹配，价格绝对误差不超过 0.01 美元/MWh 得 1 分。漏报、重复和无效值只影响该场景的对应节点。成本、拥塞等字段仍需提交，最终得分只计节点电价。
 
 原始 Skill 和 [SkillHone 第 2 轮冻结版](result/skillhone-gpt5.2/README.md)均为每组 1 题、每题 3 次。训练组平均正确率从 **83.95%** 提高至 **94.45%**。三个泛化组等权平均均为 **55.56%**，只提高负荷和只换快照两组的变化幅度相同、方向相反。[各组成绩](evaluation/results/README.md)
+
+[人工修复 R1](result/manual/README.md)正式评测中训练组与三个泛化组各三次，均为 5,738/5,738，泛化均值 **100.00%**，较原始 Skill 提高 44.44 个百分点。[详细结果](evaluation/results/methods/manual/README.md)

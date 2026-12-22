@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
-SPLITS = ("train", "group_01", "group_02", "group_03", "group_04")
+SPLITS = ("train", "group_01", "group_02", "group_03")
 
 
 def prepare(split, output):
@@ -16,7 +16,7 @@ def prepare(split, output):
     reference = data / "verifier" / "expected_output.json"
     spec = json.loads(reference.read_bytes())
     papers = sorted(inputs.glob("paper*.pdf"))
-    if spec["split"] != split or {p.name for p in papers} != set(spec["papers"]):
+    if len(papers) != 3 or spec["split"] != split or {p.name for p in papers} != set(spec["papers"]):
         raise ValueError(f"Inputs and reference disagree for {split}")
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -33,10 +33,7 @@ def prepare(split, output):
     for name in ("score_accuracy.py", "test.sh"):
         shutil.copyfile(ROOT / "verifier" / name, verifier / name)
     (verifier / "test.sh").chmod(0o755)
-    prompt = (ROOT / "task.md").read_text(encoding="utf-8")
-    if len(papers) == 6:
-        prompt = prompt.replace("paper{1-3}.pdf", "paper{1-6}.pdf")
-    (output / "task.md").write_bytes(prompt.encode("utf-8"))
+    shutil.copyfile(ROOT / "task.md", output / "task.md")
     items = sum(len(p["regions"]) + 1 for p in spec["papers"].values())
     manifest = {"task_id": "paper-anonymizer", "split": split, "papers": len(papers),
                 "items": items, "output": "/root/redacted"}
