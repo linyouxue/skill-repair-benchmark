@@ -1,0 +1,389 @@
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -64,15 +64,16 @@
+ The detector returns well-formed JSON even when the baseline window was
+ contaminated by real content, which silently inflates the "opening"
+ duration. Never pipe `opening_duration` straight into pause-detector or
+-video-processor without a plausibility check — and never replace a
+-suspect value with a hand-picked timestamp.
++video-processor without running the branched procedure in
++`references/verify-opening-boundary.md`.
+ 
+-**The 20% figure below is a *suspicion trigger*, not a hard cap on the
+-final boundary.** When it (or any check) fires, the only sanctioned
+-responses are the branches in `references/verify-opening-boundary.md`
+-(Branch B retry → Branch C cap → Branch D nudge). Do not invent a
+-replacement boundary from an energy inflection, a single visual
+-glance, or round-number intuition.
++**There are exactly five sanctioned final boundary values** (A/B/C/D/E
++in the L3 file). Any other value — a hand-picked timestamp, an energy
++inflection, a round number, a visually-chosen frame, or a *re-run of
++the detector with different parameters to restore an earlier value* —
++is a forbidden shortcut. The 20% figure below is a **suspicion
++trigger**, not a hard cap; branches may legitimately produce an opening
++>20% when the retry defuses the suspicion.
+ 
+ Minimum checks after every run (dispatch to L3 on failure, do not
+ assert):
+@@ -82,31 +83,38 @@
+ op = json.load(open("silence.json"))["segments"]
+ en = json.load(open("energies.json"))
+ total = en["total_seconds"]
+-overall_mean = en["stats"]["mean"]
+ opening = op[0]["duration"] if op else 0
+ 
+-ratio_ok  = (opening / total) <= 0.20 if total else True
+-# threshold ≈ mean(first initial_window seconds) * multiplier; recompute
+-# in L3 and compare to overall mean.
++ratio_ok = (opening / total) <= 0.20 if total else True
+ if not ratio_ok:
+-    # DO NOT assert, DO NOT hand-pick a replacement. Read
+-    # references/verify-opening-boundary.md and run its branches.
++    # DO NOT assert, DO NOT hand-pick, DO NOT re-run with defaults.
++    # Read references/verify-opening-boundary.md and run its branches.
+     pass
+ ```
+ 
+-Decision rule when any check fails:
++**Required pre-write statement.** Before writing any value downstream
++(pause-detector `--start-time`, segment-combiner, video-processor),
++emit exactly one of these commitments in the trace:
+ 
+-1. **First**, run Branch B (retry `detect_silence.py` with stricter
+-   `--threshold-multiplier` ~1.15 and shorter `--initial-window` ~20),
+-   then re-run the three checks.
+-2. **Only if the retry also fails**, run Branch C (cap `opening_end` to
+-   `min(task_hint_or_90, int(0.20 * total_seconds))` and overwrite
+-   `silence.json` in place).
+-3. **If check3 is the only failure**, run Branch D (nudge boundary
+-   forward one second at a time until a 5-second window exceeds
+-   threshold).
+-4. Re-run all three checks on the corrected file before any downstream
+-   use.
++- `"Branch A: accepting detector output of N seconds (all checks pass)"`
++- `"Branch B: accepting retry output of N seconds (stricter params)"`
++- `"Branch C: applying cap of M seconds = min(task_hint, 0.20*total)"`
++- `"Branch D: nudged boundary to N seconds (check3 fix)"`
++- `"Branch E fallback: task cap of K seconds, mismatch recorded (B and C both failed)"`
++
++Any opening value that is not the output of one of these five branches
++is forbidden. Narrating frame contents and then choosing a number is
++not a branch — it is the shortcut that has failed this task three
++times.
++
++**Frame sampling is record-only.** It is NOT a branch and cannot
++override Branch B/C/D/E output. If frames disagree with a branch's
++numeric output, record the disagreement in the report and still use
++the branch number. Subjective judgments like "lecturer hasn't really
++started yet", "still crowd / setup / title card", or "teaching
++content hasn't visually begun" are not grounds to override — the
++branches target low-energy pre-roll removal, not the pedagogical
++start of the lecture.
+ 
+ Read `references/verify-opening-boundary.md` when the detector returns
+ an opening longer than ~15–20% of total duration, when threshold sits
+@@ -133,38 +141,47 @@
+ 
+ ## Common Pitfalls
+ 
+-- **Mishandling a suspect opening — both directions fail.** The
++- **Mishandling a suspect opening — three failure modes recur.** The
+   energy-threshold heuristic produces semantically wrong openings
+-  without any loud error. Two failure modes recur: (a) *trust-blindly*
+-  — pipe the first-run value straight downstream; (b) *reject-and-invent*
+-  — flag the value as implausible, then hand-pick a replacement from
+-  the earliest sharp energy drop, a round number, or a single frame
+-  glance. Both skip the branched remedy. Always run the plausibility
+-  checks, and on failure execute Branches B → C → D from
+-  `references/verify-opening-boundary.md` verbatim.
++  without any loud error. Three distinct shortcuts have failed this
++  task: (a) *trust-blindly* — pipe the first-run value straight
++  downstream without checks; (b) *reject-and-invent* — flag the value
++  as implausible, then hand-pick a replacement from an energy drop,
++  round number, or single frame; (c) *visual-override escape hatch* —
++  after Branch B produces a shorter boundary, sample frames,
++  subjectively judge "still pre-roll", and either revert or re-run
++  the detector to restore the longer value. All three skip the
++  branched remedy. Always execute Branches A → B → C → D → E from
++  `references/verify-opening-boundary.md` verbatim and emit the
++  required pre-write commitment.
++- **Re-running `detect_silence.py` with default parameters after
++  Branch B.** This is a reversion, not a branch. The default-parameter
++  output is exactly the value that failed Checks 1/2/3 at the start;
++  re-producing it does not revalidate it. If Branch B's stricter-param
++  retry still fails the checks, the next step is Branch C's cap or
++  Branch E's fallback — never a re-run with defaults.
++- **Frame sampling treated as an authorizing branch.** Frame sampling
++  is a *record-only* sanity step. If used, sample at `opening_end`,
++  `0.5 × opening_end`, and `1.5 × opening_end`, record what was
++  observed, and include observations in the report. It cannot
++  override a numeric branch output, cannot authorize reverting to an
++  earlier detector run, and cannot be used to justify "lecturer
++  hasn't started yet" as a boundary extension.
+ - **Paraphrasing the 20% suspicion trigger into a hard cap.** The rule
+   is "if opening/total > 20%, treat as *suspect* and run the branches,"
+-  not "the final boundary must be ≤ 20% of total." The branched
+-  procedure may legitimately return a boundary >20% (e.g., long title
+-  card confirmed by Branch B retry); conversely, Branch C's cap is
+-  task-driven, not a universal ceiling.
++  not "the final boundary must be ≤ 20% of total." Branch B may
++  legitimately return >20% when the retry defuses the suspicion;
++  Branch C's cap is task-driven, not a universal ceiling.
+ - **Earliest energy drop is almost never the content start.** Within a
+   pre-roll (music, title card, intro animation), several sharp energy
+   transitions occur — music fade, scene changes, logo cuts — well
+   before the lecturer begins. Picking the first inflection by eye
+   typically lands inside the opening, not at its end.
+-- **Claiming visual verification without evidence.** If frame sampling
+-  is used to confirm a boundary, actually sample at `opening_end`,
+-  `0.5 × opening_end`, and `1.5 × opening_end`, record what was
+-  observed, and include the observations in the report. Do not write
+-  "sampled frames" into a summary when the trace shows only numeric
+-  energy inspection.
+ - **Threshold too close to overall mean.** When
+   `threshold < ~2 × overall_mean_energy`, quiet real content falls
+   below threshold and gets absorbed into the "opening" — this is the
+-  mechanism Branch B's stricter params target. Re-run with a lower
+-  multiplier on a shorter, truly-silent initial window.
++  mechanism Branch B's stricter params target.
+ - **Ignoring task-description hints.** Phrases like "static frames
+   with noise", "title card", "short intro" supply the task_hint used
+-  in Branch C's cap. Extract them during planning, not after a check
+-  fails.
++  in Branch C's cap and Branch E's fallback. Extract them during
++  planning, not after a check fails.
+--- before/silence-detector/references/verify-opening-boundary.md
++++ after/silence-detector/references/verify-opening-boundary.md
+@@ -5,13 +5,21 @@
+ or video-processor). The detector returns well-formed JSON even when it
+ has over-trimmed, so a programmatic plausibility gate is required.
+ 
+-**The branches below are the only sanctioned responses to a failed
+-check.** Do not substitute a hand-picked timestamp — from an energy
+-inflection point, a round number, or a visual guess — for the output of
+-these branches. The 20% figure in Check 1 is a *suspicion trigger* that
+-dispatches to the branches, not a hard cap on the final boundary; the
+-branches may legitimately produce an opening >20% (e.g., long title
+-card confirmed by a stricter retry).
++**There are exactly five sanctioned final boundary values: Branches
++A/B/C/D/E below.** Any other value — a hand-picked timestamp, an
++energy inflection, a round number, a visually-chosen frame, or a
++re-run of the detector with different parameters to restore an earlier
++value — is a forbidden shortcut (see end of this file). The 20% figure
++in Check 1 is a *suspicion trigger* that dispatches to the branches,
++not a hard cap on the final boundary.
++
++**Required pre-write commitment.** Before writing any opening value
++into pause-detector / segment-combiner / video-processor input, state
++in the trace *which branch's output you are committing to*, using one
++of the five forms listed in L2 (SKILL.md "Verify Opening Boundary"
++section). Narrating observations and then picking a number without
++naming a branch is the exact shortcut this procedure is designed to
++prevent.
+ 
+ ## Trigger
+ 
+@@ -53,12 +61,9 @@
+ check1_ok = frac <= MAX_OPENING_FRACTION
+ 
+ # --- Check 2: threshold must sit clearly above overall mean ---
+-# If threshold is only slightly above mean, quiet real content gets eaten.
+ check2_ok = threshold >= 2.0 * overall_mean
+ 
+ # --- Check 3: spot-check energies around the boundary ---
+-# "Before" samples (just before opening_end) should be near baseline.
+-# "After" samples should clearly exceed threshold.
+ def window_mean(start, end):
+     s, e = max(0, start), min(len(energy_values), end)
+     return sum(energy_values[s:e]) / max(1, e - s)
+@@ -75,13 +80,14 @@
+ 
+ ## Runtime branches
+ 
+-Choose exactly one branch based on which checks passed. **Branch B must
+-be attempted before Branch C** — do not jump straight to a cap, and do
+-not invent a replacement boundary outside these branches.
++Choose exactly one branch and emit the matching pre-write commitment
++in the trace before writing any downstream input. The branches are
++numbered; **you may not skip a branch** (Branch C requires Branch B
++first; Branch E requires both B and C first).
+ 
+ **Branch A — all three checks pass → accept.**
+-Commit `opening_end` as the boundary for pause-detector `--start-time`
+-and downstream cut.
++Commit: `"Branch A: accepting detector output of N seconds (all checks pass)"`.
++Pass `opening_end` to pause-detector `--start-time`.
+ 
+ **Branch B — check1 fails (opening too long) OR check2 fails
+ (threshold too close to overall mean) → retry with stricter parameters
+@@ -96,70 +102,120 @@
+     --output silence.json
+ ```
+ 
+-Lowering `--initial-window` shrinks the baseline toward truly-silent
+-early seconds; lowering `--threshold-multiplier` toward 1.1–1.2 prevents
+-the threshold from drifting above quiet real content. Re-run the full
+-algorithm above after the retry. If all three checks now pass, accept
+-the retry's `opening_end` even if it is still above 20% — Check 1 is a
+-suspicion trigger, and the retry has defused the suspicion.
+-
+-**Branch C — Branch B's retry still fails OR task gives a hard
+-qualitative hint ("~30 s intro") → cap and move on.**
+-Only enter this branch after Branch B has been attempted (or when the
+-task hint is explicit enough to short-circuit the retry). Set
+-`opening_end` to the smaller of (a) the task-specified cap (e.g. `30`,
+-`60`, `90`) and (b) `0.20 * total_seconds`. Rewrite `silence.json` in
+-place so downstream stages see the capped boundary:
++Then re-run the full algorithm. If all three checks now pass, commit:
++`"Branch B: accepting retry output of N seconds (stricter params)"`
++and use that boundary.
++
++If some checks still fail *and the retry's opening is substantially
++shorter than the first run*, Branch B's output is still the preferred
++input to Branch C/E — a shorter energy-derived boundary is more
++trustworthy than the suspect default-parameter output. **Do not
++re-run `detect_silence.py` with default parameters** to restore the
++earlier longer boundary (this is a forbidden shortcut; see below).
++
++**Branch C — Branch B's retry still fails all three checks OR task
++gives a hard qualitative hint ("~30 s intro") → cap and move on.**
++Only enter after Branch B has been attempted (or when the task hint is
++explicit enough to short-circuit). Set `opening_end` to the smaller of
++(a) the task-specified cap and (b) `0.20 * total_seconds`. If the task
++gives no numeric cap, use `90` as the default hint ceiling. Rewrite
++`silence.json` in place:
+ 
+ ```python
+-cap = min(90, int(0.20 * total_seconds))   # or task-specified value
++cap = min(task_hint_or_90, int(0.20 * total_seconds))
+ silence["segments"] = [{"start": 0, "end": cap, "duration": cap}]
+ silence["total_duration_seconds"] = cap
+ json.dump(silence, open("silence.json", "w"))
+ ```
+ 
+-**Branch D — check3 fails only (fraction and threshold look fine but the
+-boundary is in the middle of a quiet stretch) → nudge boundary.**
++Commit: `"Branch C: applying cap of M seconds = min(task_hint, 0.20*total)"`.
++
++**Branch D — check3 fails only (fraction and threshold look fine but
++the boundary is in the middle of a quiet stretch) → nudge boundary.**
+ Walk forward from `opening_end` one second at a time until a 5-second
+ window exceeds `threshold`; use that index as the corrected boundary.
+-Update `silence.json` as in Branch C.
++Update `silence.json` as in Branch C. Commit:
++`"Branch D: nudged boundary to N seconds (check3 fix)"`.
++
++**Branch E — Branches B and C have both been applied and the three
++checks still fail → task-cap fallback with recorded mismatch.**
++The opening is undetectable from energy alone. Fall back to the
++task-specified cap verbatim; if the task gives no cap, use `0`
++(remove no opening) rather than any larger guessed value. Rewrite
++`silence.json` to that value, record the unresolved mismatch in the
++final report (which checks failed, what Branches B and C produced,
++what cap was applied), and proceed. Commit:
++`"Branch E fallback: task cap of K seconds, mismatch recorded (B and C both failed)"`.
++
++Branch E's cap is the only sanctioned response to persistent failure.
++Do not revert to the original detector output, do not re-run with
++default parameters, do not substitute a hand-picked or
++visually-chosen timestamp.
++
++## Verification step (post-correction)
++
++After applying any branch other than A, re-run the three checks on the
++updated `silence.json`:
++
++```python
++# Re-load corrected silence.json and recompute check1, check2, check3.
++# Branch B: if all three now pass, commit Branch B and proceed.
++# Branch B: if any still fails, proceed to Branch C (not back to defaults).
++# Branch C: if any still fails after cap, proceed to Branch E.
++# Branch D: all three must pass; if not, treat as check1/check2 failure
++#           and go to Branch B.
++# Branch E: checks may still fail — this is expected; record mismatch
++#           in report, use the cap, do not escalate further.
++```
++
++Next corrective action by failure mode:
++
++- Checks fail after Branch B retry → Branch C (not a defaults re-run).
++- Checks fail after Branch C cap → Branch E (not a hand-picked value).
++- Branch E's cap feels "too short" visually → still use Branch E.
++  Record the frame observation in the report; do not increase the cap.
+ 
+ ## Forbidden shortcuts
+ 
+-These shortcuts have produced task failures and are explicitly out of
+-scope:
+-
+-- Picking the earliest sharp energy drop (e.g., 2270 → 311) as the
++These shortcuts have each produced task failures at this anchor and
++are explicitly out of scope. If you find yourself about to do one,
++stop and apply the next sanctioned branch instead.
++
++- **Picking the earliest sharp energy drop** (e.g., 2270 → 311) as the
+   boundary. Within a pre-roll, several such drops occur (music fade,
+   scene cut, logo end) before real content starts; the first drop
+   almost always lands *inside* the opening.
+-- Hand-picking a round number (60, 75, 90) that is not the output of
+-  Branch C's `min(task_hint, 0.20 * total)` formula.
+-- Treating Check 1's 20% as a hard cap on the final value and
++- **Hand-picking a round number** (60, 75, 90) that is not the output
++  of Branch C's `min(task_hint, 0.20 * total)` formula or Branch E's
++  task-cap fallback.
++- **Treating Check 1's 20% as a hard cap** on the final value and
+   truncating `opening_end` to `0.20 * total_seconds` without first
+   running Branch B.
+-- Claiming visual-frame verification in the summary without an actual
+-  frame-sampling step in the trace. If frame sampling is used, sample
+-  at `opening_end`, `0.5 × opening_end`, and `1.5 × opening_end`,
+-  record what each frame contains, and include the observations
+-  verbatim in the report.
+-
+-## Verification step (post-correction)
+-
+-After applying any branch other than A, re-run the three checks on the
+-updated `silence.json`. All three must pass before proceeding.
+-
+-```python
+-# Re-load corrected silence.json and recompute check1, check2, check3.
+-# If any check still fails after one retry + one cap, STOP and surface
+-# the mismatch — do not run pause-detector or video-processor yet.
+-```
+-
+-**Corrective action on persistent failure:** if the three checks still
+-do not all pass after one Branch B retry and one Branch C cap, treat
+-the opening as undetectable from energy alone. Fall back to the
+-task-specified cap verbatim (or `0` if no cap is given) and record the
+-unresolved mismatch in the report so a human can confirm. Do not
+-silently pipe an unverified boundary into pause-detector or
+-video-processor, and do not substitute a hand-picked timestamp for the
+-cap.
++- **Re-running `detect_silence.py` with default parameters after
++  Branch B produced a shorter boundary.** This is a reversion, not a
++  branch. The default-parameter output is exactly the value that
++  failed Checks 1/2/3 at the start; re-producing it does not
++  revalidate it. The sanctioned successor to a failed Branch B is
++  Branch C's cap, then Branch E's fallback — never a defaults re-run.
++- **Using frame sampling as an authorizing branch.** Frame sampling
++  is a *record-only sanity step*. If used, sample at `opening_end`,
++  `0.5 × opening_end`, and `1.5 × opening_end`, record what each
++  frame contains, and include the observations verbatim in the
++  report. Frame sampling CANNOT override Branch B/C/D/E numeric
++  output, CANNOT authorize reverting to an earlier detector run, and
++  CANNOT be used to pick a new boundary.
++- **Subjective "lecture hasn't started yet" judgments.** Observations
++  like "lecturer walking across the room", "still crowd / setup",
++  "title card still showing", "teaching content hasn't visually
++  begun" are NOT grounds to override a numeric branch output. The
++  branches target *low-energy pre-roll removal*, not *the
++  pedagogical start of the lecture*. Branch B's shorter boundary is
++  correct for the task even if the lecturer is visually still
++  setting up — the setup footage is content for this skill's
++  purposes, because its audio energy exceeds threshold.
++- **Narrating observations instead of committing to a branch.**
++  Writing a paragraph about what frames show, what energies look
++  like, or what the "right" answer feels like, and then writing a
++  number into pause-detector input without naming which branch
++  produced it, is the shortcut this entire procedure prevents. The
++  five pre-write commitment strings in L2 are mandatory.

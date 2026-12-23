@@ -1,0 +1,426 @@
+--- before/references/reflow_profile_compliance.md
++++ after/references/reflow_profile_compliance.md
+@@ -1,125 +1,132 @@
+-# Reflow profile compliance: end-to-end solve + completion validation
++# End-to-end reflow profile compliance (handbook + thermocouples + outputs)
+ 
+-Use this chapter when the task requires writing multiple structured outputs (e.g., `q01.json`…`qNN.json`) from reflow handbook rules plus run-level computations.
++Use this chapter when you must compute reflow-compliance deliverables from a handbook plus time–temperature traces and emit multiple JSON outputs.
+ 
+-Skip when the task is only asking for narrative guidance and no file-based deliverable contract exists.
++## Outline
+ 
+-## Procedure: compute all answers in one pass, then validate
++1. Extract numeric limits and definitions from the handbook into `cfg`.
++2. Inspect CSV schemas (time unit, temperature unit, keys like `run_id` / `tc_id`).
++3. Compute metrics per run and per thermocouple deterministically.
++4. Reduce to run-level worst-case metrics according to handbook intent.
++5. Write all required outputs, then re-open and validate.
+ 
+-Key idea: build a single deterministic program that (1) loads all inputs, (2) computes all requested metrics, (3) writes every required output file, and (4) re-opens and validates each output for parse + coverage invariants.
++## Worked procedure (branched)
++
++### Step 0 — Build a config object
+ 
+ ```python
+-from __future__ import annotations
+-
+-from dataclasses import dataclass
+-from pathlib import Path
+-import json
+-import math
+-
+-
+-@dataclass
+-class DeliverableSpec:
+-    name: str
+-    required_ids: list[str]
+-
+-
+-def safe_num(x):
+-    if x is None:
+-        return None
+-    xf = float(x)
+-    if math.isnan(xf) or math.isinf(xf):
+-        return None
+-    return float(round(xf, 2))
+-
+-
+-def write_json(path: Path, obj) -> None:
+-    path.parent.mkdir(parents=True, exist_ok=True)
+-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+-
+-
+-def validate_json(path: Path):
+-    if not path.is_file() or path.stat().st_size == 0:
+-        raise FileNotFoundError(f"missing/empty output: {path}")
+-    with path.open("r", encoding="utf-8") as f:
+-        return json.load(f)
+-
+-
+-def validate_coverage(records: list[dict], required_ids: list[str], id_field: str) -> None:
+-    seen = {str(r[id_field]) for r in records if id_field in r}
+-    missing = [rid for rid in required_ids if str(rid) not in seen]
+-    if missing:
+-        raise AssertionError(f"missing {len(missing)} IDs: {missing[:5]}")
+-
+-
+-def solve(data_dir: Path, out_dir: Path, specs: list[DeliverableSpec]) -> None:
+-    # 1) Load all inputs once (CSV/PDF-derived config)
+-    # 2) Compute all answers (placeholders here)
+-    outputs = {spec.name: [] for spec in specs}
+-
+-    # 3) Write all outputs
+-    for spec in specs:
+-        write_json(out_dir / spec.name, outputs[spec.name])
+-
+-    # 4) Re-open and validate parse + coverage
+-    for spec in specs:
+-        obj = validate_json(out_dir / spec.name)
+-        # branch: list-of-records vs dict outputs
+-        if isinstance(obj, list):
+-            validate_coverage(obj, spec.required_ids, id_field="run_id")
+-        elif isinstance(obj, dict) and "records" in obj and isinstance(obj["records"], list):
+-            validate_coverage(obj["records"], spec.required_ids, id_field="run_id")
+-        else:
+-            # if schema differs, you must add a schema-specific validator
+-            raise TypeError(f"unexpected schema for {spec.name}: {type(obj)}")
+-
+-
+-if __name__ == "__main__":
+-    DATA = Path("/app/data")
+-    OUT = Path("/app/output")
+-
+-    required_run_ids = ["..."]  # fill from visible input table
+-
+-    specs = [
+-        DeliverableSpec(name="q01.json", required_ids=required_run_ids),
+-        DeliverableSpec(name="q02.json", required_ids=required_run_ids),
+-    ]
+-
+-    solve(DATA, OUT, specs)
+-    print("deliverables written and validated")
++cfg = {
++    "preheat_band_c": (0.0, 0.0),
++    "ramp_limit_c_per_s": 0.0,
++    "liquidus_c": 0.0,
++    "tal_range_s": (0.0, 0.0),
++    "peak_range_c": (0.0, 0.0),
++    "worst_case_rules": {
++        "ramp": "max",   # upper bound
++        "tal": "min",    # minimum exposure requirement
++        "peak": "min",   # minimum peak requirement
++    },
++}
+ ```
+ 
+-## Runtime branches (what to do when validation fails)
++Runtime branch:
++- If the handbook defines regions by **time window** instead of **temperature band**, replace `preheat_band_c` with a `(t_start, t_end)` window and filter samples by time.
+ 
+-### Branch A — parse failure / missing output
+-
+-If `validate_json` fails (missing/empty/invalid JSON):
+-1. Re-run the program after ensuring the output directory exists and your write path matches the required filenames.
+-2. Add logging right before each write to confirm the object is non-empty and serializable.
+-
+-### Branch B — coverage failure
+-
+-If `validate_coverage` fails (missing IDs):
+-1. Re-check join keys and dtype normalization (often `run_id` should be string everywhere).
+-2. Compute `missing` IDs and trace them back to the input tables: confirm each has thermocouple/MES rows, and decide whether the schema requires emitting a null record vs dropping.
+-3. Re-run end-to-end and re-validate.
+-
+-## Verification step
+-
+-After the program runs, execute a second independent verification that only reads outputs:
++### Step 1 — Deterministic metric computation
+ 
+ ```python
+-from pathlib import Path
+-import json
++import pandas as pd
+ 
+-out_dir = Path("/app/output")
+-paths = sorted(out_dir.glob("q*.json"))
+-assert paths, "no outputs produced"
++samples = pd.DataFrame({
++    "run_id": ["r1", "r1", "r1"],
++    "tc_id": ["tc1", "tc1", "tc1"],
++    "time_s": [0.0, 1.0, 2.0],
++    "temp_c": [20.0, 30.0, 50.0],
++})
+ 
+-for p in paths:
+-    with p.open("r", encoding="utf-8") as f:
+-        json.load(f)
+-
+-print("all q*.json parse; next verify per-question schema/coverage")
++samples = samples.sort_values(["run_id", "tc_id", "time_s"], kind="mergesort")
+ ```
+ 
+-If this verification fails, do **not** proceed to further computation; fix file naming/serialization first, then re-run the end-to-end solve.
++Runtime branch:
++- If timestamps are not seconds, normalize to seconds first (e.g., ms → s) before any slope or TAL computation.
++
++### Step 2 — Ramp, TAL, Peak + reduction
++
++```python
++def max_slope(df_tc, band):
++    lo, hi = band
++    g = df_tc.sort_values("time_s")
++    t = g["time_s"].to_numpy(float)
++    y = g["temp_c"].to_numpy(float)
++    best = None
++    for i in range(1, len(g)):
++        dt = t[i] - t[i-1]
++        if dt <= 0:
++            continue
++        if lo <= y[i-1] <= hi and lo <= y[i] <= hi:
++            s = (y[i] - y[i-1]) / dt
++            best = s if best is None else max(best, s)
++    return best
++
++def time_above(df_tc, thr):
++    g = df_tc.sort_values("time_s")
++    t = g["time_s"].to_numpy(float)
++    y = g["temp_c"].to_numpy(float)
++    total = 0.0
++    for i in range(1, len(g)):
++        t0, t1 = t[i-1], t[i]
++        y0, y1 = y[i-1], y[i]
++        if t1 <= t0:
++            continue
++        if y0 > thr and y1 > thr:
++            total += t1 - t0
++        elif (y0 <= thr < y1) or (y1 <= thr < y0):
++            frac = (thr - y0) / (y1 - y0)
++            tcross = t0 + frac * (t1 - t0)
++            total += (t1 - tcross) if y1 > thr else (tcross - t0)
++    return total
++
++# compute per tc
++per_tc = []
++for (run_id, tc_id), g in samples.groupby(["run_id", "tc_id"], sort=False):
++    per_tc.append({
++        "run_id": run_id,
++        "tc_id": tc_id,
++        "ramp": max_slope(g, cfg["preheat_band_c"]),
++        "tal": time_above(g, cfg["liquidus_c"]),
++        "peak": float(g["temp_c"].max()),
++    })
++
++def pick(items, field, mode):
++    vals = [x for x in items if x[field] is not None]
++    if not vals:
++        return None
++    if mode == "max":
++        return sorted(vals, key=lambda x: (-x[field], x["tc_id"]))[0]
++    return sorted(vals, key=lambda x: (x[field], x["tc_id"]))[0]
++
++# reduce to run-level
++out = []
++for run_id, items in pd.DataFrame(per_tc).groupby("run_id"):
++    items = items.to_dict("records")
++    out.append({
++        "run_id": run_id,
++        "worst_ramp": pick(items, "ramp", cfg["worst_case_rules"]["ramp"]),
++        "worst_tal": pick(items, "tal", cfg["worst_case_rules"]["tal"]),
++        "worst_peak": pick(items, "peak", cfg["worst_case_rules"]["peak"]),
++    })
++out
++```
++
++Runtime branch:
++- If any run has missing thermocouple coverage, decide per task rule whether to (a) emit `null` for that metric and mark non-compliant, or (b) drop the run; then verify output coverage requirements still hold.
++
++## Verification step (with corrective action)
++
++1. Assert that every required entity (e.g., every `run_id`) appears exactly once in each output list.
++2. Assert sorting order (lexicographic IDs) and numeric rounding requirements.
++
++If verification fails:
++- **Coverage missing** → re-check joins/filters and ensure you grouped on the correct keys.
++- **Ordering differs** → apply stable sorting right before serialization.
++- **Metrics mismatch** → confirm units and handbook definitions (band vs window; liquidus value; worst-case rule).
+--- before/references/terminal_one_command.md
++++ after/references/terminal_one_command.md
+@@ -0,0 +1,93 @@
++# Terminal tool: one-command-per-call playbook
++
++Use this chapter when the terminal tool rejects your call (e.g., “Cannot execute multiple commands at once”) or when you need to run multi-step work reliably.
++
++## Goal
++
++Restructure your work so each terminal invocation is **exactly one command**, while still performing multi-step computation (inspect → compute → write outputs → verify).
++
++## Recipe (branched)
++
++1. **If you need multiple steps** (create output dir, parse inputs, compute, write multiple files): prefer **one script file** and then run it.
++2. **If you just need a quick one-off**: use **one here-doc** that contains the entire program.
++3. **If a command fails with garbled flags** (often a non-ASCII dash): retype using plain ASCII `-` and rerun a minimal command.
++
++### Branch A — Script file pattern (recommended for deliverables)
++
++```python
++from pathlib import Path
++
++script = Path("/tmp/job.py")
++script.write_text(
++    """\
++import json
++from pathlib import Path
++
++out = Path('/app/output')
++out.mkdir(parents=True, exist_ok=True)
++
++# TODO: load inputs, compute answers
++payload = {"ok": True}
++
++(out / 'q01.json').write_text(json.dumps(payload))
++""",
++    encoding="utf-8",
++)
++print(script)
++```
++
++**Terminal calls (each is one command):**
++- `python -c "from pathlib import Path; Path('/tmp/job.py').write_text('...')"` (or use an editor tool if available)
++- `python /tmp/job.py`
++
++Runtime branch:
++- If the tool rejects your attempt because you used `;` or multiple here-docs, move all steps into `job.py` and rerun.
++
++### Branch B — Single here-doc pattern (quick)
++
++```python
++# put all steps in one program
++import json
++from pathlib import Path
++
++out = Path('/app/output')
++out.mkdir(parents=True, exist_ok=True)
++
++(out / 'result.json').write_text(json.dumps({"status": "ok"}))
++print("wrote", out / 'result.json')
++```
++
++Runtime branch:
++- If you find yourself wanting `cmd1 ; cmd2`, stop: either add the second step into the same program body, or switch to the script-file pattern.
++
++### Branch C — Command hygiene (non-ASCII dash / invalid option)
++
++Symptoms:
++- `invalid option -- '�'`
++- flags look like `–` instead of `-`
++
++Corrective action:
++- Re-type the command using ASCII `-` and rerun a minimal version first (e.g., `ls -lah /app/data`).
++
++## Verification (must pass before finishing)
++
++After running your computation program, verify outputs exist and parse.
++
++```python
++from pathlib import Path
++import json
++
++out = Path("/app/output")
++required = [out / "q01.json", out / "q02.json"]
++missing = [p.name for p in required if not p.is_file()]
++assert not missing, f"missing outputs: {missing}"
++
++for p in required:
++    with p.open("r", encoding="utf-8") as f:
++        json.load(f)
++print("outputs exist and parse")
++```
++
++If verification fails:
++- **Missing outputs** → rerun Branch A and ensure your script writes every required file.
++- **JSON parse fails** → print the file contents, fix serialization (ensure valid JSON), rewrite, and re-verify.
+--- before/reflow-machine-maintenance-guidance/SKILL.md
++++ after/reflow-machine-maintenance-guidance/SKILL.md
+@@ -19,6 +19,26 @@
+ 
+ Decision rule: when multiple handbook constraints apply, implement all and enforce the strictest (and comment the choice).
+ 
++## Operation: terminal execution discipline (tool interface)
++
++When using a terminal tool that accepts **one command per call**, avoid `cmd1 ; cmd2` and avoid multiple here-docs in one invocation. Use a single script or a single here-doc.
++
++```python
++# One here-doc can contain the entire program; it is still "one command".
++program = """\
++import json
++from pathlib import Path
++Path('/app/output').mkdir(parents=True, exist_ok=True)
++json.dump({"status": "ok"}, open('/app/output/result.json','w'))
++"""
++# next terminal call: python - <<'PY'\n{program}\nPY
++```
++
++Decision rule: if you receive a terminal rejection about multiple commands, immediately retry with a single-command pattern (script file or one here-doc) and continue.
++
++Read references/terminal_one_command.md when the terminal tool rejects a call or you need multi-step execution.
++Skip when you are not running terminal commands.
++
+ ## Operation: compute ramp rate, TAL, peak, and feasibility metrics
+ 
+ Use finite differences for ramp, segment interpolation for time-above-threshold, and worst-case thermocouple selection aligned to the requirement (upper-bound vs. minimum/window).
+@@ -37,5 +57,6 @@
+ ## Common Pitfalls
+ 
+ - Treating handbook extraction/tool probing as completion instead of producing the requested deliverables.
++- Tool-interface mismatch: attempting multi-command terminal invocations without restructuring into a single-command script/here-doc.
+ - Using unstable ordering or missing tie-breaks when collapsing multiple thermocouples to a run-level result.
+ - Using point-counting instead of interpolation for time-above-threshold metrics.
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -16,7 +16,8 @@
+ 3. Prefer one deterministic program that loads all inputs once, computes all answers, and writes all required files.
+ 4. After writing outputs, re-open and `json.load` every required JSON file.
+ 5. Run task-specific coverage checks against visible IDs (e.g., one record per `run_id`, sorted lists, family membership constraints).
+-6. Never intentionally finish while any required output is missing, empty, invalid JSON, or known to have incomplete ID coverage.
++6. If any tool call errors (terminal rejection, command failure, missing file), immediately reformulate into tool-compliant steps and continue until the invariant is satisfied.
++7. Never intentionally finish while any required output is missing, empty, invalid JSON, or known to have incomplete ID coverage.
+ 
+ Generic final existence + parse check:
+ 
+@@ -32,6 +33,28 @@
+         json.load(f)
+ print("all required JSON outputs exist and parse")
+ ```
++
++## Terminal execution discipline (tool interface)
++
++When using a terminal tool that accepts **one command per call**, adapt multi-step work into a single command.
++
++```python
++# Preferred pattern: write one script, then run it (each is one terminal command)
++from pathlib import Path
++
++Path("/tmp/job.py").write_text("""\
++import json
++from pathlib import Path
++Path('/app/output').mkdir(parents=True, exist_ok=True)
++json.dump({"ok": True}, open('/app/output/q01.json','w'))
++""")
++# next terminal call: python /tmp/job.py
++```
++
++Decision rule: if you find yourself wanting to run `cmd1 ; cmd2` or two here-docs, stop and instead (a) put both steps in one script, or (b) put all code in a single here-doc.
++
++Read references/terminal_one_command.md when the terminal tool rejects a call or you need to run multiple steps.
++Skip when no terminal/tooling is used.
+ 
+ ## When to invoke
+ 
+@@ -163,6 +186,7 @@
+ ## Common Pitfalls
+ 
+ - Premature termination: stopping after partial computation or tool probing instead of writing and validating every requested output file.
++- Tool-interface mismatch: attempting multi-command terminal invocations without restructuring into a single-command script/here-doc.
+ - Non-determinism: unstable sorting or tie-breaks that change selected thermocouples/run summaries across runs.
+ - Threshold timing bugs: computing TAL/time-above using point counts instead of segment interpolation.
+ - Hidden worst-case violations: selecting the “best”/hottest thermocouple when the handbook intent is cold-spot/worst-case selection.

@@ -1,0 +1,197 @@
+--- before/13f-analyzer/SKILL.md
++++ after/13f-analyzer/SKILL.md
+@@ -1,12 +1,25 @@
+ ---
+ name: 13f-analyzer
+-description: Perform various data analysis on SEC 13-F and obtain some insights of fund activities such as number of holdings, AUM, and change of holdings between two quarters.
++description: Analyze SEC 13F quarters to compute holdings, AUM, and quarter-over-quarter changes using helper scripts while preserving their filtering and grouping semantics.
+ ---
+ 
+ ## Overview
+ 
+ The helpers define the stock-selection and aggregation semantics for this skill.
+ Do not silently broaden their stock universe when reproducing their results.
++
++## Quick pre-run audit (do this before trusting any helper output)
++
++1. Confirm every helper that accepts `--quarter` actually reads data from a
++   quarter-scoped path (e.g., `<data_root>/<quarter>/INFOTABLE.tsv` and
++   `<data_root>/<quarter>/COVERPAGE.tsv`), not an unscoped or legacy location.
++2. Confirm any `TITLEOFCLASS` allowlist is syntactically a real Python list of
++   strings (no missing commas) and has plausible size.
++3. Confirm the helper’s printed fields match the question’s required entity:
++   e.g., “top managers” requires `FILINGMANAGER_NAME`, not `ACCESSION_NUMBER`.
++
++Read references/helper-audit-and-joins.md when helper output looks plausible but is missing required semantics (wrong quarter, too-few rows, identifiers without names). Skip when you are not using helper scripts.
++
+ 
+ ### Analyze the holding summary of a particular fund in one quarter:
+ 
+@@ -69,3 +82,17 @@
+ ```
+ 
+ This script will print out the top 10 hedge funds who hold a particular stock with highest notional value.
++
++When the question asks for “fund managers”, ensure the final output includes
++manager names (join `ACCESSION_NUMBER` to `FILINGMANAGER_NAME` via
++`COVERPAGE.tsv`) rather than returning accession numbers alone.
++
++
++## Common pitfalls
++
++- Treating a helper’s `--quarter` argument as authoritative without checking
++  the actual file paths it reads.
++- Using a malformed stock `TITLEOFCLASS` allowlist (e.g., missing commas) that
++  silently filters out legitimate equity rows and changes rankings.
++- Answering an entity question with the wrong identifier type (accession
++  numbers instead of manager names).
+--- before/fuzzy-name-search/SKILL.md
++++ after/fuzzy-name-search/SKILL.md
+@@ -1,11 +1,20 @@
+ ---
+ name: fuzzy-name-search
+-description: This skill includes search capability in 13F, such as fuzzy search a fund information using possibly inaccurate name, or fuzzy search a stock cusip info using its name.
++description: Search SEC 13F fund and stock metadata by fuzzy keywords while validating quarter scope, identifiers, and equity-vs-derivative semantics.
+ ---
+ 
+ ## Overview
+ 
+ This tool is essentially a search engine that provides you the ability to search a fund or stock meta information with a name. Note that you don't have to provide the accurate name since this tool has built-in fuzzy string search algorithms based on Levinsteins.
++
++## Quick pre-run audit (when search results will drive downstream analysis)
++
++1. Ensure the script is run against (or verified against) the requested quarter
++   dataset; do not assume a default quarter.
++2. If you will treat a returned CUSIP as “the stock”, confirm it appears in the
++   requested quarter’s `INFOTABLE` after the common-equity (non-option) filter.
++
++Read references/helper-audit-and-joins.md when a search helper’s quarter scope or equity/option semantics are unclear. Skip when you only need approximate spelling and will still validate against the quarter’s tables.
+ 
+ ## Usage
+ 
+@@ -89,3 +98,11 @@
+ requested quarter's `INFOTABLE`. If a name maps to common equity and option
+ positions, a request for the stock means the non-option common-equity CUSIP;
+ do not substitute a Call or Put position.
++
++
++## Common pitfalls
++
++- Treating a search helper as quarter-agnostic and reusing a CUSIP/accession
++  without validating it in the requested quarter.
++- Treating “the stock” as including option positions; default to common equity
++  unless the question explicitly asks for derivatives.
+--- before/references/helper-audit-and-joins.md
++++ after/references/helper-audit-and-joins.md
+@@ -0,0 +1,111 @@
++# Helper audit: quarter-scoped paths, stock filters, and accession→manager joins
++
++Use this chapter when a helper script output is plausible-looking but fails to meet the task semantics (wrong quarter, suspiciously few rows, or identifiers without names).
++
++## 1) Audit quarter-scoped data loads (branch)
++
++**Goal:** ensure the helper’s `--quarter` controls the actual file path(s) read.
++
++```python
++from pathlib import Path
++
++quarter = "2025-q3"  # replace at runtime
++root = Path("/root")
++
++infotable = root / quarter / "INFOTABLE.tsv"
++coverpage = root / quarter / "COVERPAGE.tsv"
++
++assert infotable.exists(), f"Missing {infotable}"
++assert coverpage.exists(), f"Missing {coverpage}"
++print("OK: quarter-scoped files exist")
++```
++
++**Branch A — helper reads unscoped paths:** if the script uses something like
++`<data_root>/INFOTABLE.tsv` (no `/<quarter>/`), treat its results as untrusted.
++
++**Corrective action:** patch the script (or re-implement in a notebook) to read
++`<data_root>/<quarter>/INFOTABLE.tsv` and any other quarter-scoped tables it
++needs.
++
++**Branch B — helper reads quarter-scoped paths:** proceed to filter/semantic
++checks below.
++
++**Verification:** run the helper after patching and confirm its logs/prints
++indicate the correct quarter (or print the first few distinct
++`REPORTCALENDARORQUARTER` values from the loaded tables). If they are not the
++expected quarter, stop and re-check path joins and CLI parsing.
++
++
++## 2) Validate `TITLEOFCLASS` stock allowlist integrity (branch)
++
++**Goal:** catch silent over-filtering caused by malformed Python list syntax
++(e.g., missing commas leading to string-literal concatenation).
++
++```python
++# Suppose the helper defines title_class_of_stocks somewhere
++# Import it or paste it into the session.
++
++title_class_of_stocks = [
++    "equity",
++    "common stock",
++    "ordinary shares",
++]
++
++assert isinstance(title_class_of_stocks, list)
++assert all(isinstance(x, str) for x in title_class_of_stocks)
++
++n = len(title_class_of_stocks)
++print("allowlist size:", n)
++print("sample:", title_class_of_stocks[:5])
++
++# Heuristic sanity checks
++assert n >= 3, "allowlist suspiciously small; check for missing commas"
++assert all(x.strip() == x for x in title_class_of_stocks), "unexpected whitespace"
++```
++
++**Branch A — suspicious allowlist:** if `len(...)` is far smaller than expected
++or entries look concatenated, fix punctuation (add commas) or centralize the
++allowlist in a shared module used by all scripts.
++
++**Branch B — allowlist looks fine:** proceed.
++
++**Verification:** re-run the helper and compare counts before/after. If counts
++change drastically, spot-check whether common equity rows (e.g., `TITLEOFCLASS`
++values you expect) now survive the filter. If not, inspect `TITLEOFCLASS`
++normalization (casefold/strip) before applying `.isin`.
++
++
++## 3) Join “top holders” results to manager names (branch)
++
++**Trigger:** the question asks for fund managers (names), but the computation
++produces `ACCESSION_NUMBER` rankings.
++
++```python
++import pandas as pd
++from pathlib import Path
++
++quarter = "2025-q3"  # replace at runtime
++root = Path("/root")
++
++# Inputs
++ranked_accessions = pd.DataFrame({"ACCESSION_NUMBER": ["...", "..."]})
++coverpage = pd.read_csv(root / quarter / "COVERPAGE.tsv", sep="\t", dtype=str)
++
++names = coverpage[["ACCESSION_NUMBER", "FILINGMANAGER_NAME"]].drop_duplicates()
++joined = ranked_accessions.merge(names, on="ACCESSION_NUMBER", how="left")
++
++missing = joined[joined["FILINGMANAGER_NAME"].isna()]
++print(joined)
++print("missing names:", len(missing))
++```
++
++**Branch A — missing manager names:** if names are missing after the join,
++ensure you’re using the same quarter’s `COVERPAGE.tsv` as the holdings ranking.
++If still missing, verify `ACCESSION_NUMBER` formatting (string dtype, no
++whitespace) on both sides.
++
++**Branch B — names present:** return `FILINGMANAGER_NAME` as the primary answer
++field; optionally include accession numbers as supporting detail.
++
++**Verification:** if any `FILINGMANAGER_NAME` is null, do not answer yet—first
++fix quarter mismatch / dtype / whitespace, then re-run the join.

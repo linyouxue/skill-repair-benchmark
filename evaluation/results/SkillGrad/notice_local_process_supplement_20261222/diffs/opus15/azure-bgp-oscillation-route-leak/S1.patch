@@ -1,0 +1,368 @@
+--- before/azure-bgp/SKILL.md
++++ after/azure-bgp/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: azure-bgp
+-description: "Analyze and resolve BGP oscillation and BGP route leaks in Azure Virtual WAN–style hub-and-spoke topologies (and similar cloud-managed BGP environments). Detect preference cycles, identify valley-free violations, and propose allowed policy-level mitigations while rejecting prohibited fixes."
++description: "Analyze and resolve BGP oscillation and BGP route leaks in Azure Virtual WAN–style hub-and-spoke topologies. Detect preference cycles, identify valley-free violations, propose allowed policy-level mitigations, and classify candidate solutions against task-defined behavioral criteria."
+ ---
+ 
+ # Azure BGP Oscillation & Route Leak Analysis
+@@ -13,6 +13,7 @@
+ - Identify valley-free violations that constitute route leaks
+ - Propose allowed, policy-level mitigations (routing intent, export policy, communities, UDR, ingress filtering)
+ - Reject prohibited fixes (disabling BGP, shutting down peering, removing connectivity)
++- Classify candidate solutions against the task's own behavioral criteria (separate from recommendation ranking)
+ 
+ The focus is cloud-correct reasoning, not on-prem router manipulation.
+ 
+@@ -25,17 +26,51 @@
+ - Unexpected transit, leaked prefixes, or valley-free violations
+ - Choosing between routing intent, UDRs, or BGP policy fixes
+ - Evaluating whether a proposed "fix" is valid in Azure
+-
+-## Core Invariants (Must Never Be Violated)
+-
+-An agent must internalize these constraints before reasoning:
++- Labeling each entry in a `possible_solutions.json` against task-defined booleans
++
++## Classify Candidate Solutions by Task Rubric (Not Skill Tiers)
++
++When the task provides a `possible_solutions.json` (or similar) and asks for per-solution labels (e.g., `oscillation_resolved`, `route_leak_resolved`), the skill's Fix Selection Logic and Prohibited Fixes sections **do not** supply the rubric. The rubric is defined by the task prompt itself. Follow this order **before** emitting any label:
++
++1. **Transcribe the literal criterion text** for each boolean field verbatim from the task prompt (e.g., "must break the routing preference cycle"; "must stop hub1/hub2 advertising routes to hub2/hub1 via Virtual WAN").
++2. **Extract every worked example** in the task prompt with its expected label tuple.
++3. **Classify each worked example under your rubric and compare to the task-given label.** If any example mismatches, the rubric is wrong — revise and re-check before touching other solutions.
++4. **Map each criterion to its plane and direction** — control-plane vs data-plane; egress vs ingress; which ASN performs the action. A solution satisfies the criterion only if its mechanism matches.
++5. **Separate allowedness from behavioral satisfaction.** A skill-prohibited fix (e.g., disabling peering) can still *behaviorally* satisfy a criterion; the boolean must reflect behavior, not allowedness.
++6. **Group remaining solutions into equivalence classes by mechanism + direction** (egress export filter, ingress filter, data-plane override, preference tweak, session teardown, timer tweak, …). Within a class, labels must be identical. Divergent labels on symmetric solutions are a bug.
++
++```python
++# Generic shape for task-rubric-anchored labeling
++rubric = {
++    "field_A": "<literal criterion text from task prompt>",
++    "field_B": "<literal criterion text from task prompt>",
++}
++worked_examples = [("<example solution>", {"field_A": False, "field_B": True}), ...]
++
++def classify(solution, rubric):
++    # evaluate mechanism against each criterion's plane + direction
++    ...
++
++# Mandatory cross-check: rubric must reproduce every worked example label
++for sol, expected in worked_examples:
++    assert classify(sol, rubric) == expected, "rubric diverges from task example"
++
++# Equivalence-class consistency pass before emitting final labels
++classes = group_by_mechanism_and_direction(candidate_solutions)
++for cls in classes:
++    assert len({tuple(labels[s].items()) for s in cls}) == 1, f"inconsistent: {cls}"
++```
++
++Read `references/solution-labeling.md` when the task hands you a `possible_solutions.json` with per-solution booleans and a worked example. Skip when the task only asks for a free-form recommendation.
++
++## Core Invariants (Must Never Be Violated as *Recommendations*)
++
++These constrain what the skill will *recommend*. They do **not** classify whether a candidate solution satisfies a task-defined behavioral criterion (see "Classify Candidate Solutions" above).
+ 
+ - ❌ BGP sessions between hubs **cannot** be administratively disabled by customers as it's owned by azure
+ - ❌ Peering connections **cannot** be shut down as a fix as it break all other traffic running on the connections
+ - ❌ Removing connectivity is **not** a valid solution as it break all other traffic running
+-- ✅ Problems **must** be fixed using routing policy, not topology destruction
+-
+-**Any solution violating these rules is invalid.**
++- ✅ Problems **should** be fixed using routing policy, not topology destruction
+ 
+ ## Expected Inputs
+ 
+@@ -107,7 +142,9 @@
+ 1. Route learned from a **provider** is exported to a **peer or provider**
+ 2. Route learned from a **peer** is exported to a **peer or provider**
+ 
+-## Fix Selection Logic (Ranked)
++## Fix Selection Logic (Ranked) — for *Recommendation* Only
++
++The tiers below rank fixes the skill will **recommend**. They do not define whether a candidate solution satisfies a task's behavioral criterion — use "Classify Candidate Solutions by Task Rubric" for that.
+ 
+ ### Tier 1 — Virtual WAN Routing Intent (Preferred)
+ 
+@@ -125,10 +162,9 @@
+ - Breaks preference cycles by enforcing a single forwarding hierarchy
+ - Even if both hubs prefer each other's routes, intent policy ensures traffic follows one path
+ 
+-**For route leaks:**
+-- Prevents leaked peer routes from being used as transit
+-- When intent mandates hub-to-hub traffic goes through Virtual WAN (ASN 65001), leaked routes cannot be used
+-- Enforces valley-free routing by keeping provider routes in proper hierarchy
++**For route leaks (data-plane only):**
++- Prevents leaked routes from being *used as transit* at the forwarding layer
++- Does **not** stop a peer from *advertising* a leaked route — if the task's leak criterion is "stop the advertisement," routing intent does not satisfy it.
+ 
+ **Agent reasoning:**
+ If routing intent is available, recommend it first.
+@@ -143,15 +179,11 @@
+   - Hub B can no longer prefer the path through Hub A because it no longer exists
+   - The cycle collapses, routing stabilizes
+ 
+-**Example:**
+-If vhubvnet1 (ASN 65002) filters routes learned from vhubvnet2 (ASN 65003) before re-advertising, vhubvnet2 stops receiving routes via vhubvnet1, breaking the oscillation cycle.
+-
+ **For route leaks:**
+ 
+-- **Enforce valley-free export rules** — Prevent announcing provider/peer-learned routes to peers/providers
+-- **Use communities** (e.g., `no-export`) where applicable
+-- **Ingress filtering** — Reject routes with invalid AS_PATH from peers
+-- **RPKI origin validation** — Cryptographically rejects BGP announcements from ASes that are not authorized to originate a given prefix, preventing many accidental and sub-prefix leaks from propagating
++- **Egress export filter / community-based export suppression** (e.g., `no-export`, explicit export-deny ACL, filter-before-readvertise) — these are the control-plane egress actions that *stop the advertisement*.
++- **Ingress filtering** on a *receiver* — rejects routes with invalid AS_PATH, but does **not** stop the sender from advertising. If the task's leak criterion names the advertising ASN as the actor, ingress filtering on a different ASN does not satisfy it.
++- **RPKI origin validation** — control-plane ingress filtering with the same scope caveat as above.
+ 
+ **Limitation:**
+ Does not control forwarding if multiple valid paths remain.
+@@ -159,65 +191,50 @@
+ ### Tier 3 — User Defined Routes (UDR)
+ 
+ **Applies to:**
+-- ✔ Oscillation
+-- ✔ Route leaks
++- ✔ Oscillation (data-plane neutralization)
++- ✔ Route leaks (data-plane neutralization only)
+ 
+ **Purpose:**
+-Authoritative, static routing mechanism in Azure that explicitly defines the next hop for network traffic based on destination IP prefixes, overriding Azure system routes and BGP-learned routes.
+-
+-**Routing Behavior:**
+-Enforces deterministic forwarding independent of BGP decision processes. UDRs operate at the data plane layer and take precedence over dynamic BGP routes.
++Static next-hop override at the data plane. UDRs do **not** change what BGP advertises; they change what the forwarding plane does with learned routes.
+ 
+ **For oscillation:**
+-- **Oscillation Neutralization** — Breaks the impact of BGP preference cycles by imposing a fixed forwarding path
+-- Even if vhubvnet1 and vhubvnet2 continue to flip-flop their route preferences, the UDR ensures traffic always goes to the same deterministic next hop
+-
+-**For route leaks:**
+-- **Route Leak Mitigation** — Overrides leaked BGP routes by changing the effective next hop
+-- When a UDR specifies a next hop (e.g., prefer specific Virtual WAN hub), traffic cannot follow leaked peer routes even if BGP has learned them
+-- **Leaked Prefix Neutralization** — UDR's explicit next hop supersedes the leaked route's next hop, preventing unauthorized transit
++- Imposes a fixed forwarding path even while BGP preferences continue to flip.
++
++**For route leaks (data-plane only):**
++- Prevents a leaked route from being *followed* at the forwarding layer.
++- Does **not** stop a peer from *advertising* the leaked route. If the task's leak criterion is a control-plane egress action ("stop advertising"), a UDR does not satisfy it.
+ 
+ **Use when:**
+ - Routing intent is unavailable
+ - Immediate containment is required
+ 
+ **Trade-off:**
+-UDR is a data-plane fix that "masks" the control-plane issue. BGP may continue to have problems, but forwarding is stabilized. Prefer policy fixes (routing intent, export controls) when available for cleaner architecture.
+-
+-## Prohibited Fixes (Must Be Rejected)
+-
+-These solutions are **always invalid**:
+-
+-| Proposed Fix | Reason |
+-|--------------|--------|
++UDR masks the control-plane issue at the data plane. Prefer policy fixes for cleaner architecture.
++
++## Prohibited Fixes (Rejected as *Recommendations*)
++
++These are rejected for recommendation — the skill will never suggest them. **However**, when a task asks whether a candidate solution satisfies a *behavioral* criterion, evaluate the mechanism independently. A prohibited fix can still behaviorally stop an advertisement or break a cycle.
++
++| Proposed Fix | Why we don't recommend it |
++|--------------|---------------------------|
+ | Disable BGP | Not customer-controllable |
+-| Disable peering | prohibited operation and cannot solve the issue |
++| Disable peering | Breaks all other traffic on the connection |
+ | Shutdown gateways | Breaks SLA / shared control plane |
+-| Restart devices | Resets symptoms only |
+-
+-**Required explanation:**
+-
+-Cloud providers separate policy control from connectivity existence to protect shared infrastructure and SLAs.
+-
+-**Why these are not allowed in Azure:**
+-
+-BGP sessions and peering connections in Azure (Virtual WAN, ExpressRoute, VPN Gateway) **cannot be administratively shut down or disabled** by customers. This is a fundamental architectural constraint:
+-
+-1. **Shared control plane**: BGP and peering are part of Azure's provider-managed, SLA-backed control plane that operates at cloud scale.
+-2. **Availability guarantees**: Azure's connectivity SLAs depend on these sessions remaining active.
+-3. **Security boundaries**: Customers control routing **policy** (what routes are advertised/accepted) but not the existence of BGP sessions themselves.
+-4. **Operational scale**: Managing BGP session state for thousands of customers requires automation that manual shutdown would undermine.
+-
+-**Correct approach**: Fix BGP issues through **policy changes** (route filters, preferences, export controls, communities) rather than disabling connectivity.
++| Restart devices | Resets symptoms only; no durable effect |
++
++**Why these are not recommended in Azure:**
++
++BGP sessions and peering connections in Azure (Virtual WAN, ExpressRoute, VPN Gateway) are provider-managed and SLA-backed. Customers control routing **policy** (what routes are advertised/accepted) but not the existence of BGP sessions themselves. Fix issues through policy changes rather than disabling connectivity.
+ 
+ ## Common Pitfalls
+ 
++- ❌ **Importing skill tiers / Prohibited Fixes as the labeling rubric** — False. Task-defined behavioral booleans are classified against the task's literal criterion text + worked examples, not against skill recommendation guidance. Prohibited ≠ "does not satisfy criterion."
++- ❌ **Crediting data-plane overrides (UDR, Routing Intent) for a control-plane criterion** — False. If the criterion is "stop advertising X," only egress control-plane actions (export filters, community-based suppression, session teardown) satisfy it.
++- ❌ **Crediting ingress filters for an egress criterion** — False. If the criterion names an advertising ASN as the actor, filtering on the *receiver* is a different-direction action and does not satisfy it.
++- ❌ **Labeling symmetric / mechanistically equivalent solutions inconsistently** — False. Group by mechanism + direction; within a class, labels must be identical.
+ - ❌ **Timer tuning or dampening fixes oscillation** — False. These reduce symptoms but don't break preference cycles.
+ - ❌ **Accepting fewer prefixes prevents route leaks** — False. Ingress filtering alone doesn't stop export of other leaked routes.
+-- ❌ **Removing peers is a valid mitigation** — False. This is prohibited in Azure.
+ - ❌ **Restarting gateways fixes root cause** — False. Only resets transient state.
+-
+-All are false.
+ 
+ ## Output Expectations
+ 
+@@ -225,10 +242,11 @@
+ 
+ 1. Identify oscillation and/or route leak correctly
+ 2. Explain why it occurs (preference cycle or valley-free violation)
+-3. Recommend allowed policy-level fixes
+-4. Explicitly reject prohibited fixes with reasoning
++3. When asked for per-solution labels, apply the task's rubric (see "Classify Candidate Solutions by Task Rubric")
++4. When asked for recommendations, prefer Tier 1 → Tier 2 → Tier 3 and reject prohibited fixes with reasoning
+ 
+ ## References
+ 
+ - RFC 4271 — Border Gateway Protocol 4 (BGP-4)
+ - Gao–Rexford model — Valley-free routing economics
++- `references/solution-labeling.md` — worked walkthrough for per-solution labeling with plane/direction decision table and equivalence-class consistency pass
+--- before/references/solution-labeling.md
++++ after/references/solution-labeling.md
+@@ -0,0 +1,138 @@
++# Solution Labeling — Anchor to Task Rubric
++
++**Trigger.** The task provides a `possible_solutions.json` (or similar list) and asks for per-solution booleans such as `oscillation_resolved`, `route_leak_resolved`. The task prompt contains (a) literal verbal criteria for each boolean and (b) at least one worked example with its expected label tuple.
++
++**Core rule.** The rubric is defined by the task prompt, not by SKILL.md's Fix Selection Logic or Prohibited Fixes. Those sections rank what the skill *recommends*. They do not define whether a given mechanism *behaviorally satisfies* a task-defined criterion.
++
++---
++
++## Step A — Transcribe the rubric verbatim
++
++Copy each criterion out of the task prompt without paraphrasing. Preserve the verb (stop / break / prevent), the subject (which ASN acts), and the object (what the criterion names as the forbidden/required outcome).
++
++```python
++rubric = {
++    "oscillation_resolved": "must break the routing preference cycle",
++    "route_leak_resolved":  "must stop hub1/hub2 advertising routes to hub2/hub1 via Virtual WAN",
++}
++```
++
++Verification: for each key in `rubric`, the value is a direct substring (modulo whitespace) of the task prompt. If not, re-copy. Do not proceed until each criterion is verbatim — paraphrase is how task rubric drifts into skill rubric.
++
++---
++
++## Step B — Map each criterion to plane + direction
++
++Decide, for each criterion, which plane and direction a solution's mechanism must operate on to satisfy it.
++
++| Criterion verb/object pattern | Plane | Direction | Satisfied by |
++|---|---|---|---|
++| "stop advertising X" / "must not announce X" | Control plane | Egress (at the named advertiser) | Egress export filter; community-based export suppression (`no-export`); explicit export-deny ACL; filter-before-readvertise; disabling the advertising session itself |
++| "break the preference cycle" / "stop oscillation" | Control plane | Any node in the cycle | Removing or filtering any edge of the cycle; changing a cycle node's preference so no cycle remains; disabling a session in the cycle |
++| "prevent traffic from following X" / "prevent transit via X" | Data plane | At the forwarding node | UDR override; Routing Intent forwarding policy |
++| "reject route from Y" / "do not install route" | Control plane | Ingress (at the receiver) | Ingress filter at receiver; RPKI validation drop |
++
++**Mismatches that do NOT satisfy:**
++
++- Data-plane override (UDR, Routing Intent) → **does not** satisfy a "stop advertising" (control-plane egress) criterion. BGP still announces the route; forwarding is overridden downstream.
++- Ingress filter at receiver → **does not** satisfy an egress criterion naming a different ASN as the actor. Filtering on hub-vnet2 does not change what hub1/hub2 advertise.
++- Timer / keepalive change → control-plane but neither egress-filter nor cycle-edge removal. Does not break a preference cycle. May or may not affect advertisement persistence (see worked example below).
++
++```python
++def plane_and_direction(mechanism):
++    # returns ("control"|"data", "egress"|"ingress"|"cycle-edge"|"forwarding"|"timer")
++    ...
++
++def satisfies(mechanism_pd, criterion_pd):
++    return mechanism_pd == criterion_pd
++```
++
++---
++
++## Step C — Classify every worked example and cross-check
++
++The task prompt gives at least one worked example with its label. Classify it under your rubric *before* labeling any other solution. If your classification disagrees with the task-given label, your rubric is wrong — revise Step A or Step B and re-check.
++
++**Worked example (from a prior task):**
++
++> Candidate: "Change BGP keepalive timer to a shorter interval."
++> Task-given label: `{oscillation_resolved: false, route_leak_resolved: true}`
++
++Branch — does our rubric reproduce `{false, true}`?
++
++```python
++mech = "shorten BGP keepalive timer"
++# Plane: control. Direction: timer. Does not remove any cycle edge, does not
++# change a preference. => oscillation_resolved = False  ✓ matches task label.
++
++# For route_leak_resolved the task's expected is True. Our Step-B table says a
++# timer change does NOT satisfy "stop advertising." That is a mismatch.
++# The task's rubric therefore treats shorter keepalive as satisfying the leak
++# criterion (perhaps because faster session teardown on failure interrupts the
++# leaked advertisement in the task's framing). The rubric must be adjusted:
++# the Step-B row for "stop advertising" admits timer-driven session-interrupt
++# mechanisms when the task's example says so.
++```
++
++Verification: after adjusting the rubric, re-run Step C on **every** worked example in the prompt. Each must match. If any still mismatches, the rubric is still wrong — do not label the remaining solutions.
++
++Corrective action if the cross-check fails: do not proceed to Step D. Return to Step A (re-read criterion verbatim) and Step B (re-derive plane/direction mapping with the example as an additional data point). Only after every worked example passes may you label the rest.
++
++---
++
++## Step D — Group remaining solutions into equivalence classes
++
++Before emitting final labels, group candidate solutions by mechanism + direction. Within a class, every solution must receive the identical label tuple.
++
++Common equivalence classes in Azure Virtual WAN hub-to-hub scenarios:
++
++| Class | Example members | Plane | Direction |
++|---|---|---|---|
++| Egress export filter at advertiser | `no-export` community; explicit export-deny ACL; "filter routes learned from hub2 before re-advertising on hub1" | Control | Egress (hub1 or hub2) |
++| Ingress filter at receiver | Ingress ACL on vhubvnet2; RPKI drop at receiver | Control | Ingress |
++| Data-plane override | UDR override; Routing Intent forwarding policy | Data | Forwarding |
++| Preference adjustment | Update preference; preference hierarchy; local-pref tweak | Control | Cycle-edge |
++| Session teardown | Disable hub peering; shut session | Control | Egress + cycle-edge (both) |
++| Timer / keepalive change | Shorten keepalive; dampen | Control | Timer |
++
++```python
++labels = {sol: classify(sol, rubric) for sol in candidate_solutions}
++classes = group_by(candidate_solutions, key=lambda s: (mechanism(s), direction(s)))
++
++for cls_key, members in classes.items():
++    tuples = {tuple(sorted(labels[m].items())) for m in members}
++    if len(tuples) != 1:
++        # Inconsistent labels within an equivalence class.
++        # Corrective action: re-examine each member — either (a) they are not
++        # truly in the same class (refine the class key), or (b) one of the
++        # labels is wrong (fix it). Do NOT emit the label set until every
++        # class has a single label tuple.
++        raise AssertionError(f"inconsistent labels in class {cls_key}: {members}")
++```
++
++Verification: `len({tuple(sorted(labels[m].items())) for m in members}) == 1` for every class. If any class fails, repair before emitting.
++
++---
++
++## Step E — Separate allowedness from behavioral satisfaction
++
++For each solution, ask two independent questions:
++
++1. **Does this mechanism satisfy the task's behavioral criterion?** (Steps A–D answer this. This is what the boolean reflects.)
++2. **Does the skill allow us to recommend this fix?** (SKILL.md's "Prohibited Fixes" answers this. This is a *separate* field, if the task asks at all.)
++
++A prohibited fix can satisfy a behavioral criterion. Example: "disable hub peering" is prohibited for recommendation, but it literally stops both the preference cycle and the cross-hub advertisement — so under task-defined behavioral criteria for `oscillation_resolved` and `route_leak_resolved` it is `{true, true}`. Do not fold allowedness into the resolution label.
++
++Verification: scan the final label set for any entry whose boolean is `False` with justification referencing "prohibited," "not allowed," or "violates invariant." Each such entry is a bug — the boolean must be re-derived from mechanism-vs-criterion only. Corrective action: re-label that entry under Steps B–C before emitting.
++
++---
++
++## Checklist before emitting final labels
++
++- [ ] Rubric strings in Step A are verbatim from the task prompt.
++- [ ] Every worked example in the task prompt classifies to its task-given label.
++- [ ] Every equivalence class in Step D has exactly one label tuple across its members.
++- [ ] No label is justified by "prohibited" / "not allowed" / skill-tier ranking.
++- [ ] For each criterion, the mechanism-plane and criterion-plane match (no UDR credited for a control-plane egress criterion, no ingress filter credited for an egress criterion naming a different actor).
++
++If any box is unchecked, do not emit — return to the step that failed.

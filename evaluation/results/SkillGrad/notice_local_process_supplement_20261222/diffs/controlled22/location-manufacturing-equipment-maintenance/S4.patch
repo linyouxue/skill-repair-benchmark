@@ -1,0 +1,317 @@
+--- before/references/deliverables_completion_gate.md
++++ after/references/deliverables_completion_gate.md
+@@ -0,0 +1,129 @@
++# Deliverables completion gate (multi-file JSON contract)
++
++Use this when the task requires writing **multiple exact-path output files** (e.g., `/app/output/q01.json` …) with strict schemas.
++
++## Goal
++
++Prevent “correct work, zero deliverables” failures by:
++1) writing schema stubs early, and 2) running an end-of-run gate that proves every required file exists and matches the contract.
++
++## Procedure (contract → stubs → final → verification)
++
++### Step 0 — Declare the contract
++
++Create a contract dict keyed by **exact path**. Each entry declares top-level type and required keys.
++
++```python
++from dataclasses import dataclass
++from typing import Literal
++
++JsonTop = Literal["object", "array"]
++
++@dataclass(frozen=True)
++class Contract:
++    top: JsonTop
++    required_keys: tuple[str, ...]  # for object items (or array element objects)
++
++contract = {
++    "/app/output/q01.json": Contract(top="object", required_keys=("a", "b")),
++    "/app/output/q02.json": Contract(top="array", required_keys=("run_id", "status")),
++}
++```
++
++### Step 1 — Write schema stubs early
++
++Write valid JSON placeholders before heavy computation.
++
++```python
++import json
++from pathlib import Path
++
++def write_json(path: str, data) -> None:
++    p = Path(path)
++    p.parent.mkdir(parents=True, exist_ok=True)
++    p.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
++
++for path, c in contract.items():
++    if c.top == "object":
++        stub = {k: None for k in c.required_keys}
++    else:
++        stub = []
++    write_json(path, stub)
++```
++
++### Step 2 — Verification gate (runtime branches)
++
++This gate must run at the end. It checks existence, JSON loadability, top-level type, required keys, and NaN/Inf.
++
++```python
++import json
++import math
++from pathlib import Path
++
++errors: list[str] = []
++
++def has_nan_inf(x) -> bool:
++    if isinstance(x, float):
++        return math.isnan(x) or math.isinf(x)
++    if isinstance(x, dict):
++        return any(has_nan_inf(v) for v in x.values())
++    if isinstance(x, list):
++        return any(has_nan_inf(v) for v in x)
++    return False
++
++for path, c in contract.items():
++    p = Path(path)
++
++    # Branch A: missing file
++    if not p.exists():
++        errors.append(f"missing: {path}")
++        continue
++
++    # Branch B: invalid JSON
++    try:
++        data = json.loads(p.read_text())
++    except Exception as e:
++        errors.append(f"invalid_json: {path}: {e}")
++        continue
++
++    # Branch C: wrong top-level type
++    if (c.top == "object" and not isinstance(data, dict)) or (c.top == "array" and not isinstance(data, list)):
++        errors.append(f"wrong_top_level: {path} expected {c.top}")
++        continue
++
++    # Branch D: missing required keys
++    if c.top == "object":
++        missing = [k for k in c.required_keys if k not in data]
++        if missing:
++            errors.append(f"missing_keys: {path}: {missing}")
++            continue
++    else:
++        # if array of objects, enforce keys on each element that is a dict
++        for i, el in enumerate(data):
++            if isinstance(el, dict):
++                missing = [k for k in c.required_keys if k not in el]
++                if missing:
++                    errors.append(f"missing_keys: {path}[{i}]: {missing}")
++                    break
++
++    # Branch E: NaN/Inf present
++    if has_nan_inf(data):
++        errors.append(f"nan_or_inf: {path}")
++
++# Verification step (prescribes next action)
++if errors:
++    # Corrective action: regenerate the affected files by (1) writing schema-correct placeholders,
++    # (2) fixing rounding/null conversions, and (3) rerunning this gate until errors is empty.
++    raise SystemExit("Deliverables gate failed: " + "; ".join(errors))
++
++print("deliverables_gate=pass")
++```
++
++## If the gate fails (next move)
++
++- **Missing files:** your pipeline never wrote them → write stubs immediately, then fill.
++- **Invalid JSON:** ensure you always write via `json.dumps` and end with a newline.
++- **Wrong top-level type/keys:** fix the constructor for that file; rerun the gate.
++- **NaN/Inf:** replace with `None` before dumping.
++
++Do not submit/finish until the gate passes.
+--- before/reflow-machine-maintenance-guidance/SKILL.md
++++ after/reflow-machine-maintenance-guidance/SKILL.md
+@@ -11,7 +11,7 @@
+ 4. Map dataset fields to handbook terms (MES vs thermocouple logs) and document any assumptions.
+ 5. Compute per-thermocouple metrics deterministically (time-sorted samples, interpolation across threshold crossings).
+ 6. Aggregate across thermocouples only after deciding whether the handbook wants a representative sensor or worst-case.
+-7. Do a definition-and-units sanity check: verify that your computed metric matches the handbook’s definition before judging compliance.
++7. Declare your deliverables contract (files/paths/schemas) and run an end-of-run completion gate before finishing.
+ 
+ ## Tooling readiness gate (handbook extraction)
+ 
+@@ -32,6 +32,29 @@
+ ```
+ 
+ Read references/pdf_text_extraction_fallback_ladder.md when a required handbook/spec is a PDF and `pdftotext` is missing, fails, or installs are uncertain. Skip when the handbook content is already available as plain text in the workspace.
++
++## Deliverables & task-completion criteria (HARD GATE)
++
++Treat deliverables as a contract you satisfy end-to-end; do not “finish” on exploration.
++
++1. Write a contract table: `{path → top-level type → required keys → vocab/sorting/rounding/null rules}`.
++2. Create the output directory and write **schema stubs early** (valid JSON with null/empty placeholders) so missing outputs are impossible to miss.
++3. After computations, overwrite stubs with final values.
++4. Run a completion gate: list `/app/output`, open every file, and validate schema + formatting.
++
++```python
++import json
++from pathlib import Path
++
++def write_json(path: Path, data) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
++
++# Decision rule: if any required file is missing or fails to load as JSON at the end,
++# stop and regenerate outputs before returning.
++```
++
++Read references/deliverables_completion_gate.md when the task requires multiple exact-path output files with strict schemas. Skip when output is a single free-form response.
+ 
+ ## Handbook term → computed metric mapping (do not skip)
+ 
+@@ -113,4 +136,5 @@
+ - Mixing up the temperature basis (melting point vs liquidus vs liquidus+offset) when computing time-above-threshold metrics.
+ - Selecting thermocouples by generic extremes when the handbook specifies a representative location (e.g., cold spot / largest thermal mass).
+ - Starting handbook parsing with an unverified external tool (or multi-command terminal calls), causing early failure and blocking all downstream computations.
++- Treating “exploration” as completion: failing to write and verify all required output files under `/app/output/`.
+ - Missing partial threshold crossings by only counting segments whose endpoints are both inside/outside a band (use interpolation).
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -42,95 +42,28 @@
+ 
+ Read references/pdf_text_extraction_fallback_ladder.md when a required handbook/spec is a PDF and `pdftotext` is missing, fails, or installs are uncertain. Skip when the handbook content is already available as plain text in the workspace.
+ 
+-## Deliverables & task-completion criteria (MUST FOLLOW)
++## Deliverables & task-completion criteria (HARD GATE)
+ 
+-You MUST create these files under `/app/output/` (exact names):
++Treat deliverables as a contract you satisfy end-to-end; do not “finish” on exploration.
+ 
+-1. `/app/output/q01.json` (object; ramp rate during preheat)
+-2. `/app/output/q02.json` (array of objects; TAL per run)
+-3. `/app/output/q03.json` (object; peak requirement check)
+-4. `/app/output/q04.json` (array of objects; conveyor feasibility)
+-5. `/app/output/q05.json` (array of objects; best run per board_family)
++1. Write a contract table: `{path → top-level type → required keys → vocab/sorting/rounding/null rules}`.
++2. Create the output directory and write **schema stubs early** (valid JSON with null/empty placeholders) so missing outputs are impossible to miss.
++3. After computations, overwrite stubs with final values.
++4. Run a completion gate: list `/app/output`, open every file, and validate schema + formatting.
+ 
+-General formatting rules (apply to all outputs):
+-- Round all float values to **2 decimals**.
+-- Sort arrays lexicographically ascending by the required key:
+-  - by `run_id` for run lists; by `board_family` for family lists; by `board_id` if ever used.
+-- For dicts keyed by IDs, emit keys in ascending lexicographic order.
+-- Use JSON `null` for missing/undefined numeric values.
+-- Do not emit NaN/Inf; convert them to `null`.
++```python
++import json
++from pathlib import Path
+ 
+-Question-specific schemas (templates show required keys and top-level type):
++def write_json(path: Path, data) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+ 
+-### Q01 `/app/output/q01.json`
+-```json
+-{
+-  "ramp_rate_limit_c_per_s": null,
+-  "violating_runs": [],
+-  "max_ramp_by_run": {
+-    "R0000": {
+-      "tc_id": null,
+-      "max_preheat_ramp_c_per_s": null
+-    }
+-  }
+-}
++# Decision rule: if any required file is missing or fails to load as JSON at the end,
++# stop and regenerate outputs before returning.
+ ```
+ 
+-### Q02 `/app/output/q02.json`
+-```json
+-[
+-  {
+-    "run_id": "R0000",
+-    "tc_id": "TC1",
+-    "tal_s": null,
+-    "required_min_tal_s": null,
+-    "required_max_tal_s": null,
+-    "status": "compliant"
+-  }
+-]
+-```
+-Rules:
+-- `status` must be exactly `"compliant"` or `"non-compliant"`.
+-- If a run has no usable thermocouple data to compute TAL, set `tal_s: null` and default `status: "non-compliant"` unless the handbook/prompt explicitly allows otherwise.
+-
+-### Q03 `/app/output/q03.json`
+-```json
+-{
+-  "failing_runs": [],
+-  "min_peak_by_run": {
+-    "R0000": {
+-      "tc_id": null,
+-      "peak_temp_c": null,
+-      "required_min_peak_c": null
+-    }
+-  }
+-}
+-```
+-Rules:
+-- If a run has **no thermocouple data**, treat it as **failing** when the question asks for a minimum-peak (worst-case) check.
+-
+-### Q04 `/app/output/q04.json`
+-```json
+-[
+-  {
+-    "run_id": "R0000",
+-    "required_min_speed_cm_min": null,
+-    "actual_speed_cm_min": null,
+-    "meets": false
+-  }
+-]
+-```
+-
+-### Q05 `/app/output/q05.json`
+-```json
+-[
+-  {
+-    "board_family": "FAM1",
+-    "best_run_id": "R0000",
+-    "runner_up_run_ids": ["R0001"]
+-  }
+-]
+-```
++Read references/deliverables_completion_gate.md when the task requires multiple exact-path output files with strict schemas. Skip when output is a single free-form response.
+ 
+ ## Handbook “where to look” checklist
+ 
+@@ -242,7 +175,7 @@
+ 
+ ## Common pitfalls
+ 
+-- Computing correct metrics but failing the **output contract** (wrong `/app/output` filenames, wrong top-level JSON type, wrong keys, wrong status vocab, unsorted arrays, unrounded floats, or NaN/Inf instead of `null`).
++- Treating “exploration” as completion: failing to write and verify all required output files under `/app/output/`.
+ - Starting a dependency-backed pipeline (PDF extraction, CLI tools) without a **readiness check** and fallback, leading to early failure and non-delivery.
+ - Enforcing compliance using a handbook value that is only **typical guidance**, or applying a limit to a metric with a different formal definition (TAL vs wetting time; melting point vs liquidus).
+ - Using a generic min/max heuristic without mapping it to **question intent** (e.g., TAL should usually use the worst-case cold-spot sensor → minimum TAL).
+@@ -250,11 +183,11 @@
+ 
+ ## Sanity checks before writing outputs
+ 
+-- All 5 files exist with exact names under `/app/output/`.
++- All required files exist with exact names under `/app/output/`.
+ - Each JSON matches the required top-level type and includes required keys.
+ - Arrays are sorted; dict keys are in ascending lexicographic order.
+ - All floats are rounded to 2 decimals; no NaN/Inf appears (use `null`).
+ - Handbook/spec text extraction succeeded (you can quote/point to the limits you encoded in config).
+-- Q02 uses the intended TAL definition/threshold basis from the handbook config (not a guessed synonym).
+-- Q02 uses the intended thermocouple selection rule (worst-case vs representative) per handbook.
+-- Q03 marks runs with no thermocouple data as failing when applicable.
++- TAL uses the intended definition/threshold basis from the handbook config (not a guessed synonym).
++- TAL uses the intended thermocouple selection rule (worst-case vs representative) per handbook.
++- Minimum-requirement checks mark runs with no thermocouple data as failing when applicable.

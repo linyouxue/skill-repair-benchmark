@@ -1,0 +1,97 @@
+--- before/senior-data-engineer/SKILL.md
++++ after/senior-data-engineer/SKILL.md
+@@ -109,6 +109,8 @@
+ 
+ For bounded inputs, do not rely on unreachable event-time timers (for example, `Long.MAX_VALUE`) as a “flush at the end” mechanism: if the watermark cannot be guaranteed to reach the registered timestamp, `onTimer` may never run and the job can produce empty/incomplete output.
+ 
++If you do observe terminal/completion events and streams may be out-of-order in event time, **do not emit on terminal-event arrival** (e.g., immediately inside `processElement2`). Treat terminal events as *data* (store `finishTs`) and finalize via an event-time condition that is safe under out-of-order processing (watermark ≥ `finishTs`, or watermark ≥ `finishTs + allowedLateness`).
++
+ If the output contract requires a row for every key observed in a lifecycle stream (e.g., “every finished jobId must appear”), treat the lifecycle stream as defining the output key set and default missing activity-derived measures to 0. In that case, do **not** use the strict eligibility gate to suppress emission for keys that are contractually required.
+ 
+ ```java
+@@ -136,7 +138,7 @@
+ 
+ Missing aggregate state means no output row, not a zero-valued row, unless the contract explicitly requires zeros for lifecycle-defined keys.
+ 
+-Read references/flink-finalization.md when your design uses event-time timers and must flush/finalize results in bounded execution (especially with connected/multi-source inputs). Skip when you only use built-in window/session closures that are guaranteed to close under the configured watermark strategy.
++Read references/flink-finalization.md when your design uses event-time timers or completion events and must flush/finalize results in bounded execution (especially with connected/multi-source inputs). Skip when you only use built-in window/session closures that are guaranteed to close under the configured watermark strategy and do not require additional “finish” gating.
+ 
+ ## Core Capabilities
+ 
+@@ -168,7 +170,7 @@
+ 
+ **Steps:**
+ 1. Select streaming architecture (Kappa vs Lambda) based on requirements
+-2. Configure streaming pipeline YAML (sources, processing, sinks, quality)
++2. Configure streaming pipeline YAML (sources, processing engine, sinks, quality)
+ 3. Generate Kafka configurations with `kafka_config_generator.py`
+ 4. Generate Flink/Spark job scaffolding with `stream_processor.py`
+ 5. Deploy and monitor with `streaming_quality_validator.py`
+@@ -364,7 +366,7 @@
+ 
+ ## Common Pitfalls
+ 
+-- Conflating output eligibility with finalization: using lifecycle/completion as the only emission trigger (or using unreachable timers as a flush mechanism) can silently drop keys in sharded/partial inputs; always decide the output key-set contract and sanity-check key coverage.
++- Conflating output eligibility with finalization: terminal events are not a safe finalization signal under out-of-order event time, and unreachable flush timers can silently drop keys; always decide the output key-set contract, use reachable watermark/timer conditions, and sanity-check key coverage.
+ - Stopping after a failed write/edit: if a source file write fails due to missing directories, create the directory tree and retry immediately; then run a build/smoke command to avoid submitting an incomplete, non-compiling repo.
+ 
+ ## Python Tools
+--- before/senior-data-engineer/references/flink-finalization.md
++++ after/senior-data-engineer/references/flink-finalization.md
+@@ -90,6 +90,56 @@
+ 1. Replace any event-time timers scheduled far beyond `max_event_time + gap` with reachable timestamps.
+ 2. If outputs still missing, avoid timer-only finalization and restructure to emit intermediate per-segment results and then aggregate with a deterministic `max` per key.
+ 
++### Branch C — Terminal events exist, but streams can be out-of-order in event time
++
++Use this when:
++- you have both an activity stream and a terminal/lifecycle stream per key, and
++- a terminal event can arrive before some qualifying activity events for the same key.
++
++**Key rule:** do not emit on terminal-event arrival. Instead, *gate finalization by event time*.
++
++Algorithm:
++1. On terminal event: store `finishTs` in keyed state, and register an **event-time** timer at `finishTs` (or `finishTs + allowedLateness`).
++2. Keep updating activity-derived state as activity events arrive (including those that arrive after the terminal event).
++3. On timer fire (watermark ≥ `finishTs`): finalize any still-open segment (e.g., close the last stage) and emit.
++4. Ensure reachability in bounded mode: timer timestamps must be within the event-time range the watermark will actually reach.
++
++```python
++# Runnable sketch of event-time gating (not Flink runtime).
++# We simulate a watermark that advances over time, and allow terminal to arrive early.
++
++def gated_finalization(activity_events, terminal_finish_ts, watermark_progression):
++    # activity_events: list of (ts, type) possibly out of order
++    max_seen = 0
++    current = 0
++
++    # accept activity updates regardless of terminal arrival order
++    for ts, typ in sorted(activity_events, key=lambda x: x[0]):
++        if typ == "CONTRIB":
++            current += 1
++            max_seen = max(max_seen, current)
++
++    # gate emission until watermark passes finish_ts
++    for wm in watermark_progression:
++        if wm >= terminal_finish_ts:
++            return max_seen
++
++    return None
++
++# Branch demo: terminal finish is at 10, but a submit at 9 arrives "late" in processing.
++activity = [(1, "CONTRIB"), (9, "CONTRIB")]
++print(gated_finalization(activity, terminal_finish_ts=10, watermark_progression=[0, 5, 9]))
++print(gated_finalization(activity, terminal_finish_ts=10, watermark_progression=[0, 5, 10]))
++```
++
++**Verification:** pick a few keys that you know have qualifying activity and check for undercounts.
++- If you see frequent zeros/undercounts, you are likely emitting before the watermark has passed `finishTs`.
++
++**Corrective action on failure:**
++1. Replace any `out.collect(...)` on terminal arrival with: store `finishTs` + register an event-time timer at `finishTs` (or `finishTs + allowedLateness`).
++2. In `onTimer`, before emitting, fold any still-open segment into `max` (e.g., close the final stage/session).
++3. If the timer never fires, your watermark strategy/timer timestamp is unreachable in bounded mode — change to a reachable inactivity/session closure (Branch B) or adjust timestamp units/assignment so the watermark advances through `finishTs`.
++
+ ## Sanity checks (fast, evaluator-visible)
+ 
+ - **Will this ever emit?** For every emission path, list the trigger (timer/lifecycle/window-close) and justify that it must occur in the provided runtime/input.

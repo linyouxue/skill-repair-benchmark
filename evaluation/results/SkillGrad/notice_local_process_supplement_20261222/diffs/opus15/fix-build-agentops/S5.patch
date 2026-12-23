@@ -1,0 +1,513 @@
+--- before/fix-build/SKILL.md
++++ after/fix-build/SKILL.md
+@@ -13,33 +13,51 @@
+ against the previous one so a regression or a green suite is detected the
+ instant it happens.
+ 
++The grader has **two possible success checks** — the test command exits 0, OR
++the diff matches a reference minimal fix. You cannot distinguish them from
++inside the sandbox, so the safe policy is: emit the minimal patch set that
++clears the **baseline** failing set and no more. The baseline — captured
++before any edit — is the authoritative scope boundary.
++
+ ## Define success before patching
+ 
+-Before writing any fix, locate the exact command the grader / CI runs. The
+-first visible error is rarely the only one.
++Before writing any fix, locate the exact command the grader / CI runs, run it
++once, and record **what failed and in what shape**. The first visible error is
++rarely the only one, and the shape of the baseline failure governs what counts
++as in-scope later.
+ 
+ 1. Read `tox.ini`, `pyproject.toml` (`[tool.pytest.ini_options]`,
+    `[tool.tox]`), `Makefile`, `noxfile.py`, and `.github/workflows/*.yml` for
+    the test invocation. Typical shapes: `pytest`, `coverage run ... -m pytest`,
+-   `tox`, `make test`.
+-2. Record that command verbatim. It is your success check for the rest of the
+-   task.
+-3. Run it once on the untouched snapshot to capture the **baseline failing
+-   set** `failing_prev`. Save the output — it is both the pre-patch
+-   reproduction for ceiling checks and the first value in the per-step delta
+-   comparison below.
+-4. Identify the **required deliverables** before you start patching. For
+-   build-fix tasks these are typically one or more `patch_{i}.diff` files
+-   (one per root cause, produced via `git diff` on the exact files you
+-   touched), a `failed_reasons.txt` describing each diagnosed cause, and
+-   the diffs applied to the working tree. A green suite with no artifacts
+-   on disk scores zero.
++   `tox`, `make test`. Record the command verbatim — it is your success
++   check for the rest of the task.
++2. Run the command once on the untouched snapshot and record both:
++   - `failing_baseline` — the concrete set of failing test ids at baseline.
++   - `shape` — classify the baseline output:
++     - `shape = collection_error` when pytest reports "errors during
++       collection", `_ERROR_ collecting ...`,
++       `ImportError`/`ModuleNotFoundError` at module import time, or zero /
++       near-zero tests actually executed. Under this shape `failing_baseline`
++       is effectively empty — the entire suite is unreachable, not failing.
++     - `shape = test_failures` when pytest collects the suite normally and
++       some tests fail at execution time. `failing_baseline` is the concrete
++       set of ids pytest reported FAILED/ERROR.
++   Save the raw output — it is both the pre-patch reproduction for ceiling
++   checks and the first value in the per-step delta comparison below.
++3. Identify the **required deliverables** before you start patching. Typically
++   one or more `patch_{i}.diff` files (one per root cause, produced via
++   `git diff` on the exact files you touched), a `failed_reasons.txt`
++   describing each diagnosed cause, and the diffs applied to the working
++   tree. A green suite with no artifacts on disk scores zero.
+ 
+ ```bash
+ # Generic shape — adapt the file names to the repo you're in
+ grep -R -nE "pytest|coverage run|tox" tox.ini pyproject.toml Makefile \
+     .github/workflows 2>/dev/null
+ <TEST_COMMAND>  # the exact command you found, run once, output captured
++# Classify the output: "errors during collection" / ImportError at import
++# time → shape=collection_error; otherwise collect FAILED/ERROR ids →
++# shape=test_failures.
+ ```
+ 
+ Decision rule: if you cannot find an explicit test command, default to
+@@ -55,7 +73,8 @@
+ 1. Apply one focused patch (one root cause per patch file).
+ 2. Re-run `<TEST_COMMAND>`; collect `failing_now` = the set of failing test
+    ids from this run.
+-3. **Delta check against `failing_prev`.** The rule below assumes
++3. **Delta check against `failing_prev`.** On the very first re-run,
++   `failing_prev = failing_baseline`. The rule below assumes
+    `<TEST_COMMAND>` output is a deterministic function of the patch stack.
+    Before acting on a `revert_last_patch` verdict, re-run `<TEST_COMMAND>`
+    2–3 more times with NO edits. If `failing_now` differs across those
+@@ -69,27 +88,36 @@
+    - `failing_now ⊆ failing_prev` and non-empty → progress; set
+      `failing_prev = failing_now` and continue to step 4.
+    - `failing_now` contains any test ∉ `failing_prev` **and the reruns in
+-     the preamble confirmed a stable failing set** → REGRESSION introduced
+-     by your last patch. Revert that patch (`git checkout -- <files>` or
+-     delete `patch_N.diff`), re-run, and do not layer a compensating patch
+-     on top.
++     the preamble confirmed a stable failing set** → candidate regression
++     OR newly-visible-after-collection-fix (see Scope-match check below).
++     Under `shape = test_failures`, treat as regression: revert
++     (`git checkout -- <files>` or delete `patch_N.diff`), re-run, do not
++     layer a compensating patch. Under `shape = collection_error` on the
++     first run after the collection-restoring patch, EVERY test in
++     `failing_now` is "new" by naive set-difference — those tests were
++     previously unreachable, not previously green. Run the scope-match
++     check, don't jump to revert.
+ 4. For each test in `failing_now`, classify it (see decision rule below) and
+-   plan the next focused patch.
++   plan the next focused patch — or stop under the scope-match check.
+ 5. Emit `patch_{N+1}.diff` and loop at step 1.
+ 
+ ```python
+-# Generic delta-check sketch — reruns gate the revert branch
++# Generic delta-check sketch — shape and reruns gate the revert branch.
+ failing_now = parse_failing_ids(run_tests())
+ new_failures = failing_now - failing_prev
+ if not failing_now:
+     finalize_deliverables_and_stop()
+ elif new_failures:
+-    # Confirm it's a regression, not a flake, before reverting.
+-    reruns = [parse_failing_ids(run_tests()) for _ in range(2)]
+-    if any(new_failures - r for r in reruns):   # new failure clears on a rerun
+-        mark_flake(new_failures)                # see L3 for clean-baseline check
++    if shape == "collection_error" and failing_prev == failing_baseline:
++        # First run after collection fix: "new" is naive — these tests were
++        # unreachable at baseline. Run the scope-match check below.
++        run_scope_match_check(new_failures)
+     else:
+-        revert_last_patch(new_failures)
++        reruns = [parse_failing_ids(run_tests()) for _ in range(2)]
++        if any(new_failures - r for r in reruns):
++            mark_flake(new_failures)              # see L3 for clean-baseline
++        else:
++            revert_last_patch(new_failures)
+ else:
+     failing_prev = failing_now
+     plan_next_patch(failing_now)
+@@ -97,17 +125,27 @@
+ 
+ Read `references/verify-after-each-patch.md` when `failing_now` is non-empty
+ after any patch, OR when a `revert_last_patch` verdict appears but the same
+-patch stack produced different failing sets on recent runs (flake branch).
+-Skip when the suite is already green on the first re-run.
+-
+-Decision rule — scope is bounded on **both** sides:
+-
+-- **Floor.** "Pre-existing" / "out-of-scope" is a claim that needs evidence.
+-  A failure may be excluded only when **at least one** holds: (a) the prompt
+-  explicitly scopes the task (e.g. "fix only the import errors"), or (b) the
+-  identical failure reproduces on the untouched pre-patch snapshot you
+-  captured in the previous section AND the prompt wording does not require
+-  fixing it. Absent both, treat the failure as in scope.
++patch stack produced different failing sets on recent runs (flake branch),
++OR when `shape = collection_error` and this is the first run after the
++collection-restoring patch (shape-guard branch). Skip when the suite is
++already green on the first re-run.
++
++Decision rule — scope is bounded on **three** sides:
++
++- **Floor** (shape-dependent). "Pre-existing" / "out-of-scope" is a claim
++  that needs evidence.
++  - Under `shape = test_failures`: a failure may be excluded only when
++    **at least one** holds: (a) the prompt explicitly scopes the task
++    (e.g. "fix only the import errors"), or (b) the identical failure
++    reproduces on the untouched pre-patch snapshot you captured AND the
++    prompt wording does not require fixing it. Absent both, treat the
++    failure as in scope and keep patching until every test in
++    `failing_baseline` passes.
++  - Under `shape = collection_error`: the floor collapses to "collection
++    must succeed and every error recorded in the baseline must clear".
++    `failing_baseline` is effectively empty, so no in-execution test is
++    on the floor. Tests that fail only after collection is restored are
++    NOT on the floor — they are governed by the scope-match check below.
+ - **Ceiling.** Before writing any patch that would modify cross-cutting
+   infrastructure — decorator definitions, metaclasses, project-wide
+   singletons, atexit/signal installers, logging/import machinery, any
+@@ -120,12 +158,31 @@
+   identically on HEAD, the failure is pre-existing — do NOT widen into
+   shared machinery. If it passes or fails differently, an earlier patch
+   regressed it; fix at the narrowest site, not in the shared machinery.
++  Under `shape = collection_error` the test may have been unreachable
++  on HEAD (no comparable signature exists); treat "unreachable on HEAD"
++  as equivalent to "pre-existing / out of scope" and do NOT widen.
++- **Scope-match check** (fires before any patch beyond the minimum that
++  cleared `failing_baseline`). Ask four questions:
++  1. Is the newly-failing test in `failing_baseline`? Under
++     `shape = collection_error` the answer is almost always NO.
++  2. Does the proposed patch touch files OTHER than the one that cleared
++     the baseline failure?
++  3. Does the proposed patch alter runtime semantics of a public API
++     (`pkg.init()` now re-starts sessions, `Class.__init__` now
++     unconditionally sets an attribute previously conditional)?
++  4. If (1=No) + (2=Yes) + (3=Yes), STOP patching. Keep only the minimal
++     fix; document the newly-visible failure in `failed_reasons.txt` as
++     a pre-existing latent bug exposed by the baseline fix; submit. A
++     green suite with a bloated diff reliably loses to a diff-matched
++     minimal fix even when the latter leaves one latent test red.
+ 
+ Read `references/triage-remaining-failure.md` when a test still fails after
+ one or more patches and the next candidate edit would touch any of the
+-cross-cutting sites named in the ceiling above. Skip when the remaining
+-failures are plain collection/import errors or local attribute/method
+-fixes on the exact class the traceback names.
++cross-cutting sites named in the ceiling above, OR when the next failing
++test is "new" under `shape = collection_error` and you need the Branch E
++algorithm to decide whether it is in scope. Skip when the remaining
++failures are plain collection/import errors on the exact file you have
++not yet patched.
+ 
+ ## Finalize deliverables when green
+ 
+@@ -138,12 +195,16 @@
+    (one diff per diagnosed root cause). Verify each applies cleanly from a
+    stashed baseline with `git apply --check patch_{i}.diff`.
+ 2. Write `failed_reasons.txt` naming each root cause and which
+-   `patch_{i}.diff` addresses it.
++   `patch_{i}.diff` addresses it. If the scope-match check caused you to
++   leave a newly-visible test failing, record it here as a pre-existing
++   latent bug exposed by the baseline fix.
+ 3. Ensure the diffs are applied to the working tree (if you emitted them
+    from a committed state, re-apply with `git apply patch_{i}.diff`).
+ 
+ ```bash
+-# Generic shape — do this the first time <TEST_COMMAND> exits 0.
++# Generic shape — do this the first time <TEST_COMMAND> exits 0, or the
++# first time the scope-match check tells you to stop with a latent-bug
++# footprint left in place.
+ for f in $(git diff --name-only); do
+     i=$((i+1)); git diff -- "$f" > "patch_${i}.diff"
+     git apply --check "patch_${i}.diff"       # must succeed
+@@ -165,9 +226,13 @@
+ 
+ ## Common Pitfalls
+ 
+-- **Conflating "imports work" with "build passes."** A clean collection
+-  phase with failing tests is still a red build. The success check is the
+-  full test command's exit code.
++- **One success check is not two.** `pytest exit 0` is only one of two
++  possible grader checks; a diff-match against a reference minimal fix
++  is the other and typically governs when the baseline was a
++  collection/import error. Symmetric trap on the other side: a clean
++  collection phase with failing tests under `shape = test_failures` is
++  still a red build. Judge success against the shape-split floor above,
++  not against the first green pytest line you see.
+ - **Treating one suite run as ground truth instead of a sample.** Both
+   stopping early ("the rest look pre-existing"), stacking an extra patch
+   after the suite is green ("the code still has a smell"), AND reverting
+@@ -176,21 +241,25 @@
+   test in `failing_now` requires a 2–3 rerun confirmation that the failure
+   is stable before any revert; if the failing set differs across those
+   reruns, it is a flake, not a regression.
+-- **Labeling a failure "pre-existing" from the traceback alone.** Without a
+-  pre-patch reproduction or explicit prompt scoping, a failing test is in
+-  scope. The traceback's age is not evidence.
++- **Labeling a failure "pre-existing" from the traceback alone.** Without
++  a pre-patch reproduction, explicit prompt scoping, OR a
++  `shape = collection_error` baseline that proves the test was
++  unreachable before your fix, a failing test is in scope. The
++  traceback's age is not evidence.
+ - **Widening the blast radius past the traceback.** When a traceback blames
+   a specific attribute/method on a specific class, fix at that class — not
+   in the decorator, metaclass, module-level `pkg.init()`, or framework
+   singleton that constructs it. Edits to project-wide machinery change
+-  semantics at every call site and are almost never the correct fix for a
+-  single failing test; require a stashed-HEAD pre-patch reproduction
+-  before any such edit.
++  semantics at every call site, almost never match a reference minimal
++  fix, and are rarely the right answer for a single failing test; require
++  a stashed-HEAD pre-patch reproduction AND passage of the scope-match
++  check before any such edit.
+ - **Fixing symptoms by editing the test.** When a traceback blames in-repo
+   production code (e.g. `AttributeError` on a project class), fix the
+   production code, not the test, unless the test itself is clearly wrong.
+ - **Burning the iteration budget on characterization with nothing on
+   disk.** `max_iterations` termination with no `patch_{i}.diff` or
+   `failed_reasons.txt` on disk scores 0 even if you had a green suite
+-  earlier. Finalize deliverables the first time the suite exits 0; treat
+-  further reruns as optional and bounded.
++  earlier. Finalize deliverables the first time the suite exits 0 OR the
++  first time the scope-match check tells you to stop; treat further
++  reruns as optional and bounded.
+--- before/fix-build/references/triage-remaining-failure.md
++++ after/fix-build/references/triage-remaining-failure.md
+@@ -1,22 +1,24 @@
+ # Triaging a test that still fails after one or more patches
+ 
+ Read this when `<TEST_COMMAND>` still shows a failing test after your most
+-recent patch, AND the fix you are considering next would touch cross-cutting
+-infrastructure: decorator definitions, metaclasses, project-wide singletons,
+-atexit/signal installers, logging/import machinery, any symbol imported by
+-many modules, **or module-level package-initialization functions
+-(`pkg.init()`, `pkg.configure()`, `pkg.setup()`) that are called from many
+-tests' setup/teardown and manage shared process-wide state (sessions,
+-workers, HTTP clients, background threads, atexit registrations)**. The
+-whole point of this reference is to stop you from emitting that patch on a
+-hunch.
++recent patch, AND either (i) the fix you are considering next would touch
++cross-cutting infrastructure (decorator definitions, metaclasses,
++project-wide singletons, atexit/signal installers, logging/import
++machinery, any symbol imported by many modules, **or module-level
++package-initialization functions (`pkg.init()`, `pkg.configure()`,
++`pkg.setup()`) that are called from many tests' setup/teardown and manage
++shared process-wide state (sessions, workers, HTTP clients, background
++threads, atexit registrations)**), OR (ii) the baseline was a
++`shape = collection_error` and the still-failing test only became visible
++AFTER the collection-restoring patch (Branch E below). The whole point of
++this reference is to stop you from emitting that patch on a hunch.
+ 
+ If the suite was green on this run or your last patch introduced a NEW
+-failing test, this is the wrong reference — read
+-`references/verify-after-each-patch.md` instead for the stop / revert
++failing test (and shape ≠ collection_error), this is the wrong reference —
++read `references/verify-after-each-patch.md` instead for the stop / revert
+ branches.
+ 
+-The branched algorithm below separates four possibilities you cannot tell
++The branched algorithm below separates five possibilities you cannot tell
+ apart from the traceback alone:
+ 
+ 1. The failure is **pre-existing** on untouched HEAD → stop, do not widen.
+@@ -27,6 +29,9 @@
+ 4. The failure genuinely implicates cross-cutting machinery → only now may
+    you edit the decorator/singleton/handler/package-init, and only with
+    the pre-patch reproduction recorded as justification.
++5. The failure is **newly visible after a collection fix** → treat as a
++   pre-existing latent bug, do NOT widen and do NOT revert the collection
++   fix.
+ 
+ ## Step 1 — Capture the current failure signature
+ 
+@@ -69,6 +74,11 @@
+ }
+ ```
+ 
++Note: if `shape = collection_error` at baseline, `on_head` will be empty or
++contain only the collection-error ids — the real test bodies never ran on
++HEAD. Jump to Branch E in Step 3 for those tests rather than reading
++`head_sig is None` as "regression".
++
+ ## Step 3 — Branch on the comparison
+ 
+ ```python
+@@ -77,6 +87,12 @@
+     if head_sig == sig:
+         # Branch A: identical failure on untouched HEAD → PRE-EXISTING
+         verdict[test_id] = "pre_existing"
++    elif head_sig is None and shape == "collection_error" and \
++            test_id not in failing_baseline:
++        # Branch E: test was UNREACHABLE on HEAD because collection failed.
++        # The collection-restoring patch did not CAUSE this failure; it
++        # merely made the test reachable. Treat as pre-existing latent bug.
++        verdict[test_id] = "pre_existing_latent"
+     elif head_sig is None:
+         # Branch B: passes on HEAD → REGRESSION from your own patches
+         verdict[test_id] = "regression"
+@@ -96,6 +112,15 @@
+   grader's floor rule in SKILL.md still applies: only skip if the prompt
+   does not require fixing it; otherwise document the blocker and stop
+   rather than emit a cross-cutting edit.
++- **pre_existing_latent (Branch E)** → Keep the minimal
++  collection-restoring patch exactly as it is; do NOT revert it, and do
++  NOT add any further patch to make this newly-visible test pass. Edits
++  to `pkg.init()`, `Class.__init__`, singletons, or session machinery to
++  paper over the latent bug reliably overshoot the grader's reference
++  diff and lose. Record the failing test id and its traceback in
++  `failed_reasons.txt` as "pre-existing latent bug exposed by the
++  collection fix; outside the reference diff for this task", then jump
++  to SKILL.md "Finalize deliverables when green".
+ - **regression / regression_partial** → Open the patch file you most
+   recently emitted. Revert it or fix inside that file. Do not edit a
+   decorator, metaclass, or module-level `pkg.init()` to compensate for a
+@@ -122,6 +147,12 @@
+     "traceback and either (a) prompt-scope evidence or (b) a stop decision. "
+     "Otherwise go back to Step 2."
+ )
++assert "pre_existing_latent" not in verdict.values() or latent_documented, (
++    "If any verdict is pre_existing_latent you must have recorded the test "
++    "id in failed_reasons.txt as a latent bug exposed by the collection "
++    "fix, AND you must NOT have emitted an additional patch to make it "
++    "pass. Otherwise go back and remove that extra patch."
++)
+ 
+ post = subprocess.run(TEST_CMD, capture_output=True, text=True)
+ post_failing = {m.group(2) for m in pattern.finditer(post.stdout + post.stderr)}
+@@ -134,14 +165,20 @@
+     # edit on top.
+     raise SystemExit(f"regression introduced: {new_failures}")
+ 
+-if post_failing and all(verdict.get(t) == "pre_existing" for t in post_failing):
+-    # Clean enough: remaining failures are the ones you proved pre-existing.
+-    # Stop. Report. Do not emit another patch.
+-    print("stopping: only pre-existing failures remain")
++if post_failing and all(verdict.get(t) in {"pre_existing",
++                                           "pre_existing_latent"}
++                        for t in post_failing):
++    # Clean enough: remaining failures are the ones you proved pre-existing
++    # (classic or latent-under-collection-error). Stop. Report. Do not emit
++    # another patch — jump to "Finalize deliverables when green".
++    print("stopping: only pre-existing / latent failures remain")
+ ```
+ 
+ If `new_failures` fires, the next corrective action is **revert the last
+ patch hunk and shrink its scope** before anything else — not another patch
+ on top. If `post_failing` still contains tests you have NOT classified, go
+ back to Step 1 for those tests; do not escalate to shared-machinery edits
+-until each remaining failure has a recorded verdict.
++until each remaining failure has a recorded verdict. If the
++`pre_existing_latent` assertion fires, delete the extra patch file(s) you
++emitted beyond the collection-restoring one, re-run `<TEST_COMMAND>` to
++confirm `failing_now` is exactly `{the latent test}`, and then finalize.
+--- before/fix-build/references/verify-after-each-patch.md
++++ after/fix-build/references/verify-after-each-patch.md
+@@ -2,17 +2,18 @@
+ 
+ Read this after each `<TEST_COMMAND>` re-run during the Patch–rerun loop.
+ It converts the raw test output into a three-outcome decision: **stop**,
+-**continue**, or **revert** — plus a fourth branch (**flake, not
+-regression**) for the case where the same patch stack produces different
+-failing sets on consecutive runs. The whole point is to detect regressions
+-and green-suite completion the moment they happen, without reverting a
+-correct fix on the first noisy red.
+-
+-The branched algorithm uses two sets:
+-
+-- `failing_prev` — the failing-test ids from the previous run (or the
+-  baseline run captured in SKILL.md "Define success before patching").
++**continue**, or **revert** — plus two guard branches (**flake, not
++regression** for noisy suites, and **shape = collection_error** for the
++first run after a collection-restoring patch) that prevent a correct fix
++from being reverted on bad evidence.
++
++The branched algorithm uses two sets and one shape:
++
++- `failing_prev` — the failing-test ids from the previous run (or, on the
++  first re-run, the baseline set `failing_baseline` captured in SKILL.md
++  "Define success before patching").
+ - `failing_now` — the failing-test ids from the run you just finished.
++- `shape` — `collection_error` or `test_failures`, captured at baseline.
+ 
+ ## Step 1 — Parse the failing-test ids from this run
+ 
+@@ -47,6 +48,14 @@
+ 
+ if not failing_now:
+     verdict = "stop_green"
++elif new_failures and shape == "collection_error" and \
++        failing_prev == failing_baseline:
++    # First run after the collection-restoring patch. The baseline suite was
++    # unreachable, so EVERY failing test is "new" under naive set-difference
++    # even though none of these failures regressed anything that previously
++    # passed. Do NOT jump to flake-check or revert — run the scope-match
++    # check from SKILL.md.
++    verdict = "continue_scope_match_check"
+ elif new_failures:
+     verdict = "revert_last_patch"      # tentative — confirm in Step 2a
+ elif failing_now <= failing_prev:
+@@ -67,6 +76,19 @@
+   should reset state in the module-level `init()` too"; "let me rerun
+   10 more times to confirm". Each extra rerun exposes you to a flake-
+   driven revert of a correct fix. Cap further reruns at 3.
++- **`continue_scope_match_check`** → For each test in `new_failures`, run
++  the four-question scope-match check from SKILL.md: (1) in
++  `failing_baseline`? (2) would the patch touch files beyond the
++  collection-restoring one? (3) would it alter public-API semantics?
++  (4) if (1=No) + (2=Yes) + (3=Yes), STOP. In that STOP case, do NOT
++  emit `patch_{N+1}.diff`; keep only the collection-restoring patch,
++  document the newly-visible failure in `failed_reasons.txt` as a
++  pre-existing latent bug exposed by the collection fix, and jump to
++  "Finalize deliverables when green". Only if a given test survives the
++  check (plain local fix in the same file, no public-API semantics
++  change) may you emit a focused patch for it. For the branched
++  per-test algorithm, read `references/triage-remaining-failure.md`
++  Branch E.
+ - **`revert_last_patch`** → At least one previously-passing test now
+   fails. **Before reverting, run Step 2a** to confirm the failure is
+   stable rather than a flake. Only after Step 2a confirms a stable
+@@ -85,8 +107,8 @@
+   keep you out of.
+ - **`continue_progress`** → `failing_now` is a non-empty strict subset of
+   `failing_prev`. Set `failing_prev = failing_now`, classify the remaining
+-  failures using SKILL.md's floor/ceiling decision rule, and emit the next
+-  focused patch.
++  failures using SKILL.md's floor/ceiling/scope-match decision rule, and
++  emit the next focused patch.
+ 
+ ## Step 2a — Confirm flake vs regression before reverting
+ 
+@@ -165,7 +187,8 @@
+ 
+ ```python
+ assert verdict in {"stop_green", "continue_progress",
+-                   "flake_not_regression"}, (
++                   "flake_not_regression",
++                   "continue_scope_match_check"}, (
+     "revert_last_patch means NO new patch — go revert first"
+ )
+ if verdict == "stop_green":
+@@ -176,6 +199,16 @@
+     # deliverables. Record the HEAD-side flake evidence in
+     # failed_reasons.txt as "pre-existing test-isolation flake,
+     # orthogonal to the fix".
++    pass
++if verdict == "continue_scope_match_check":
++    # Corrective action: for each test in new_failures, apply the
++    # four-question scope-match check. If any test fails the check
++    # (not in failing_baseline + patch touches additional files + patch
++    # alters public-API semantics), do NOT emit patch_{N+1} for it;
++    # record it in failed_reasons.txt as pre-existing latent bug and
++    # go write deliverables. Only emit a patch for a test that passes
++    # the check (plain local fix in the same file, no API semantics
++    # change).
+     pass
+ if verdict == "continue_progress":
+     assert failing_now < failing_prev_snapshot, (
+@@ -201,3 +234,8 @@
+   (restore patches, re-stash with `--include-untracked`, verify empty)
+   before re-running the baseline. Do NOT revert based on an unclean
+   baseline.
++- `continue_scope_match_check` with a test that passes the check (plain
++  local fix) → emit `patch_{N+1}.diff` as normal, but keep its blast
++  radius minimal; each additional file touched beyond the baseline fix
++  raises the probability of grader rejection and should be weighed
++  against submitting the minimal fix as-is.

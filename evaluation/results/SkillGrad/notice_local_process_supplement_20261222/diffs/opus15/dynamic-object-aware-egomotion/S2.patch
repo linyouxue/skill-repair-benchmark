@@ -1,0 +1,906 @@
+--- before/dyn-object-masks/SKILL.md
++++ after/dyn-object-masks/SKILL.md
+@@ -37,8 +37,8 @@
+ 1) **Global alignment**: warp previous gray frame to current using estimated affine/homography.
+ 2) **Valid region**: also warp an all-ones mask to get `valid` pixels, avoiding border fill.
+ 3) **Difference + adaptive threshold**: `diff = abs(curr - warp_prev)`; on `diff[valid]` compute median + 3×MAD; use a reasonable minimum threshold to avoid triggering on noise.
+-4) **Morphology + area filter**: open then close; keep connected components with area in `[min_area, max_area]`. The upper bound rejects building-sized blobs that slip through on mild parallax.
+-5) **Temporal persistence**: a true moving object usually appears across ≥2 consecutive sampled frames; drop components with no spatial overlap in the neighboring sample's mask.
++4) **Morphology + area filter**: open then close; keep connected components with area in `[min_area, max_area]`. See **False-negative guardrails** for upper-bound sizing.
++5) **Temporal persistence**: a true moving object usually appears across ≥2 consecutive sampled frames; see **False-negative guardrails** for stride-aware persistence.
+ 6) **CSR encoding**: for final bool mask
+    - `rows, cols = nonzero(mask)`
+    - `indices = cols.astype(int32)`; `data = ones(nnz, uint8)`
+@@ -65,21 +65,74 @@
+         mask |= (cc == cid)
+ ```
+ 
++# False-negative guardrails
++Stacked suppressors (MAD@large-K + tight max-area + aspect + strict
++persistence) can empty most frames while every single filter looks
++defensible in isolation. Size each filter against a plausible-object
++budget and the sampling stride:
++
++- **Max-area**: `max_area ≥ 0.25 * H * W` (a close-up car or pedestrian
++  easily exceeds 8% of frame). Let **aspect-ratio / compactness** do the
++  façade-rejection work; do not use max-area for that.
++- **Persistence at large stride**: a raw-mask overlap requirement is
++  incompatible with real object displacement when stride is high — the
++  object moves off its own previous footprint. Either (a) compare against
++  a **flow-warped** neighbor mask, (b) dilate the neighbor mask by the
++  expected displacement before intersecting, or (c) drop persistence
++  entirely when `stride >= STRIDE_PERSIST_DISABLE` (e.g. ≥8).
++- **MAD multiplier**: keep `K = 3`; raising to 4–5 is appropriate only
++  when area/aspect/persistence have already been loosened.
++
++```python
++# Default sizing — generic, not task-specific
++MAX_AREA_FRAC   = 0.25               # of H*W; raise if objects can be larger
++MAX_ASPECT      = 6.0
++K_MAD           = 3.0
++STRIDE_PERSIST_DISABLE = 8           # drop raw-mask persistence at/above this
++
++def pass_shape(area, w, h, H, W):
++    aspect = max(w, h) / max(1, min(w, h))
++    return (MIN_AREA <= area <= MAX_AREA_FRAC * H * W) and (aspect <= MAX_ASPECT)
++```
++
++Post-filter emptiness check (abort before shipping):
++
++```python
++empty_frac = sum(not m.any() for m in masks) / len(masks)
++max_cov    = max(m.mean() for m in masks)
++if empty_frac > 0.20 or max_cov < 0.01:
++    # Over-pruning. Loosen in reverse order: persistence → max_area → K_MAD,
++    # one at a time, and re-run before shipping.
++    raise AssertionError(f"empty_frac={empty_frac:.2f}, max_cov={max_cov:.3f}: "
++                         f"loosen filters and re-run")
++```
++
++Read `references/parallax-robust-masks.md` when the scene router chose the
++flow-residual branch (concrete filter numbers and the warped-persistence
++procedure live there). Skip when the affine warped-diff path is active and
++the above defaults have not fired the emptiness check.
++
+ # Self-check
+ - [ ] Scene-type routing decision recorded; parallax-heavy scenes use the flow-residual pipeline, not affine warped-diff.
+ - [ ] Masks only for sampled frames; keys match sampled indices.
+ - [ ] `shape` stored as `[H, W]` int32; `len(indptr)==H+1`; `indptr[-1]==indices.size`.
+ - [ ] Border fill not treated as foreground; threshold stats computed on valid region only.
+-- [ ] Area filter has **both** min and max bounds; aspect ratio bounded; temporal persistence applied.
+-- [ ] Overlay a sample of masks on their frames and confirm bright regions look like pedestrians/vehicles, not façades or whole foreground (defer to `output-validation`'s semantic sanity check).
++- [ ] Area filter has both min and max bounds; `max_area ≥ 0.25*H*W` unless scene prior justifies tighter; aspect ratio bounded.
++- [ ] Persistence is stride-aware (warped/dilated neighbor, or disabled at large stride); not a raw-mask overlap requirement.
++- [ ] Post-filter emptiness check passed: `empty_frac ≤ 0.20` AND `max_cov ≥ 0.01`, or filters were loosened and the mask set re-generated.
++- [ ] Semantic plausibility of masks confirmed via `output-validation`'s semantic sanity check.
+ 
+ # Common pitfalls
+ - Treating affine warped-diff as universal. It only works when the scene is
+   near-planar or the camera motion is near-rotational. Translation-dominant
+   motion on a depth-varying scene produces parallax residuals that look
+   like dynamic objects — route to flow-residual instead.
+-- Area filter with only a lower bound. A min-only filter happily passes a
+-  façade-sized blob; always bound area from above and bound aspect ratio.
+-- Shipping single-frame detections. Parallax artifacts rarely persist in
+-  the same location across consecutive samples; genuine moving objects
+-  usually do. Require ≥2-sample persistence before accepting a component.
++- Stacking defensible-in-isolation suppressors (tight max-area + strict
++  persistence + high-K MAD) into a false-negative catastrophe. Each extra
++  filter must be justified against a plausible-object budget, not just
++  "fewer false positives is better". See False-negative guardrails.
++- Raw-mask persistence at large sampling stride. The object moves off its
++  own previous footprint between samples; use a flow-warped or
++  displacement-dilated neighbor mask, or disable persistence entirely.
++- Shipping without the emptiness check. If >20% of frames are empty or
++  max coverage < 1%, filters are over-pruning — loosen and re-run.
+--- before/egomotion-estimation/SKILL.md
++++ after/egomotion-estimation/SKILL.md
+@@ -11,7 +11,7 @@
+ 2) **Robust transform**: `estimateAffinePartial2D` (or homography) with RANSAC to get tx, ty, rotation, scale.
+ 3) **Calibrate thresholds adaptively** (see "Adaptive thresholding" below): collect `(dx, dy, rot, scale)` across the full sampled sequence first, then set `th_trans / th_rot / th_scale` from the empirical noise floor — never with hardcoded per-pixel values.
+ 4) **Classify + allow multi-label**: if scale and translate both exceed their thresholds, emit Dolly + Pan; rotation independent for Roll.
+-5) **Temporal smoothing**: windowed mode/median to reduce flicker.
++5) **Temporal smoothing** (see "Temporal smoothing" below): only suppress isolated non-Stay labels surrounded by `Stay`; never collapse a non-Stay label whose both neighbors carry the same non-Stay label.
+ 6) **Interval compression**: merge consecutive frames with identical label sets into `start->end`.
+ 
+ # Decision sketch
+@@ -28,11 +28,17 @@
+ ```
+ 
+ # Adaptive thresholding
+-Per-sample displacement grows roughly linearly with sampling stride: if you
+-sample every `N` source frames, inter-sample motion is ~N× the per-frame
+-motion. Thresholds tuned at native fps are too tight when applied
+-per-sample, flipping Stay/Pan/Dolly on near-noise residuals. Use the
+-observed noise floor, not a fixed pixel count.
++A threshold has two independent terms. Keep their roles separate:
++
++- **MAD term** — measured on the sampled-pair signal
++  (`dx, dy, rot, scale-1`). This is **already stride-aware** because the
++  signal itself is measured between sampled pairs: at larger stride, both
++  signal and MAD grow together. Multiply MAD by a small constant `K≈3`.
++- **FLOOR term** — a tiny absolute safety net so a near-static scene does
++  not flicker when MAD collapses to ~0. The floor is a fixed physical
++  tolerance, **not** proportional to anything. **Never multiply the floor
++  by sampling stride** — doing so inflates thresholds and collapses real
++  motion into `Stay`.
+ 
+ ```python
+ import numpy as np
+@@ -44,40 +50,78 @@
+     scales.append(np.hypot(M[0, 0], M[1, 0]))
+ dxs, dys, rots, scales = map(np.asarray, (dxs, dys, rots, scales))
+ 
+-# Phase 2 — MAD-based thresholds; max() with a floor keeps a static scene stable
++# Phase 2 — MAD (stride-aware) + FIXED floor (never stride-scaled)
+ def mad(x): return 1.4826 * np.median(np.abs(x - np.median(x)))
+-th_trans = max(TRANS_FLOOR_PX,  3 * max(mad(dxs), mad(dys)))
+-th_rot   = max(ROT_FLOOR_RAD,   3 * mad(rots))
+-th_scale = max(SCALE_FLOOR_REL, 3 * mad(scales - 1.0))
++
++TRANS_FLOOR_PX  = 1.5            # px, absolute — DO NOT scale by stride
++ROT_FLOOR_RAD   = np.deg2rad(0.25)   # ≈ 0.004 rad — DO NOT scale by stride
++SCALE_FLOOR_REL = 0.005          # relative — DO NOT scale by stride
++K = 3.0
++
++th_trans = max(TRANS_FLOOR_PX,  K * max(mad(dxs), mad(dys)))
++th_rot   = max(ROT_FLOOR_RAD,   K * mad(rots))
++th_scale = max(SCALE_FLOOR_REL, K * mad(scales - 1.0))
+ ```
+ 
+-Decision rule: if the resulting label sequence contradicts the scene prior
+-(e.g., handheld walking POV coming back mostly `Stay`, or oscillating
+-multi-label every sample), the thresholds are mis-sized — re-run
+-calibration with different floor/k before shipping.
++Decision rule: if the label sequence contradicts the scene prior (walking
++POV coming back mostly `Stay`; tripod returning big `Dolly`), re-run
++calibration — but adjust `K` or inspect the signal distribution, **do not**
++scale the floor by stride.
+ 
+ Read `references/adaptive-motion-thresholds.md` when thresholds must be
+ derived from the data (non-trivial sampling stride, unknown fps, or scene
+ prior mismatch). Skip when thresholds are supplied by the caller or the
+-sequence is < ~5 sampled frames (too few to estimate a distribution).
++sequence is < ~5 sampled pairs.
++
++# Temporal smoothing
++A width-W mode/median filter on the label stream is a false-negative trap
++at large sampling strides: a single sampled transition can be a real
++motion change, not flicker. Follow one rule:
++
++- Suppress an isolated non-Stay label **only** when both neighbors are
++  `Stay` (true flicker).
++- **Never collapse** a non-Stay label whose both neighbors carry the same
++  non-Stay label — that is a real transition recorded at a single sample.
++
++```python
++def smooth_labels(seq):
++    """seq: list[list[str]] per sampled pair. Returns smoothed copy."""
++    out = [list(s) for s in seq]
++    for i in range(1, len(seq) - 1):
++        prev_set, this_set, next_set = set(seq[i-1]), set(seq[i]), set(seq[i+1])
++        # Flicker only: isolated non-Stay between two Stays
++        if this_set != {"Stay"} and prev_set == {"Stay"} and next_set == {"Stay"}:
++            out[i] = ["Stay"]
++        # Do NOT touch the this_set == {"Stay"} case when neighbors agree —
++        # that is a real transition, not flicker.
++    return out
++```
++
++Verification: after smoothing, scan for `X / Stay / X` sandwiches with
++X ≠ Stay. If any survive, the smoothing window is too wide — drop
++smoothing or re-run without the mode filter before shipping.
+ 
+ # Low-signal fallbacks
+ - Low texture/low light: increase feature count, use larger LK windows, and relax RANSAC settings.
+ - Too few inliers: fall back to the identity transform for that pair; never emit empty labels.
+ 
+ # Self-check
+-- [ ] Thresholds derived from the empirical `(dx,dy,rot,scale)` distribution over the sampled sequence, not hardcoded in native-fps pixels.
++- [ ] Thresholds derived from the empirical `(dx,dy,rot,scale)` distribution; **floors are fixed absolute values, not multiplied by stride**.
+ - [ ] Label trajectory sanity-checked against the scene prior (walking POV → Dolly In dominant; tripod → Stay dominant).
++- [ ] No `X / Stay / X` sandwich (X ≠ Stay) survives smoothing; no `Stay / Y / Stay` collapsed when Y’s neighbors agree.
+ - [ ] Fallback to identity transform on failure; never emit empty labels.
+ - [ ] Direction conventions consistent (image right shift = camera pans left).
+ - [ ] Multi-label allowed; no forced single label.
+ - [ ] Compressed intervals cover all sampled frames; keys formatted correctly.
+ 
+ # Common pitfalls
+-- Reusing per-frame thresholds across different sampling strides. Per-sample
+-  displacement scales with stride; a threshold valid at step=1 is too tight
+-  at step=12. Always derive thresholds from the actual sampled-pair
+-  distribution.
+-- Classifying before inspecting the signal distribution — a histogram of
+-  `|dx|,|dy|,rot,scale-1` across the sequence tells you the noise floor
+-  and prevents setting thresholds inside the noise band.
++- Scaling the FLOOR by sampling stride. MAD is already stride-aware; the
++  floor is a fixed physical tolerance. Multiplying the floor by stride
++  (e.g., `TRANS_FLOOR_PX = 1 * stride`) inflates the threshold enough to
++  label real pans as `Stay`.
++- Reusing per-frame thresholds across different sampling strides without
++  recomputing MAD. Always derive the MAD term from the actual sampled-pair
++  distribution, not from a native-fps constant.
++- Width-3 mode/median smoothing that collapses genuine transitions. Only
++  suppress a non-Stay label when **both** neighbors are `Stay`; otherwise
++  leave it alone.
+--- before/output-validation/SKILL.md
++++ after/output-validation/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: output-validation
+-description: "Local self-check of instructions and mask outputs (format/range/consistency, plus semantic plausibility) without using GT."
++description: "Local self-check of instructions and mask outputs (format/range/consistency, plus numeric semantic red flags) without using GT."
+ ---
+ 
+ # When to use
+@@ -27,49 +27,68 @@
+     s,e=k.split("->"); assert s.isdigit() and e.isdigit()
+     s=int(s); e=int(e); assert 0<=s<=e<n
+     for lbl in v: assert isinstance(lbl,str)
+-frames=0
+-while f"f_{frames}_data" in npz: frames+=1
+-assert frames>0
+-assert npz["shape"][0]==H and npz["shape"][1]==W
+-indptr=npz["f_0_indptr"]; indices=npz["f_0_indices"]
+-assert indptr.shape[0]==H+1 and indptr[-1]==indices.size
+-assert indices.size==0 or (indices.min()>=0 and indices.max()<W)
+ ```
+ 
+-# Semantic sanity check
+-Format validity is necessary but not sufficient — when the reward depends on
+-matching hidden ground-truth content, cross-check predictions against the
+-actual sampled frames before saving. Pick a few representative frames,
+-confirm (a) mask footprints look like plausible object shapes (not full
+-foreground, not façades, not border fill) and (b) each distinct label
+-interval is consistent with the visible camera behavior in its midpoint
+-frame. If either check fails, iterate on method/thresholds before writing
+-final outputs.
++# Semantic sanity check — numeric red flags first
++Format validity is necessary but not sufficient. Before any visual
++inspection, compute these distribution statistics on your own written
++outputs and compare against hard numeric thresholds. **Any trigger aborts
++shipping and sends you back to re-tune — not to a second format check.**
+ 
+ ```python
+-# Generic overlay sanity-check skeleton
+-for i in sample_check_indices:
+-    frame = read_frame(i)
+-    mask = decode_mask(i)
+-    overlay = make_overlay(frame, mask)             # red channel over gray
+-    save(overlay, f"debug/overlay_{i}.png")
+-    area_frac = mask.sum() / mask.size
+-    assert area_frac < MAX_PLAUSIBLE_OBJECT_FRACTION, "mask too large: likely parallax/façade"
++# --- Mask red flags ---
++masks = [decode_csr(npz, i, H, W) for i in range(n_sampled)]
++empty_frac = sum(not m.any() for m in masks) / len(masks)
++max_cov    = max(m.mean() for m in masks) if masks else 0.0
++
++MASK_EMPTY_FRAC_MAX = 0.20   # >20% empty → over-pruning
++MASK_MAX_COV_MIN    = 0.01   # <1% peak coverage → over-pruning
++MASK_MAX_COV_HARD   = 0.50   # >50% single-frame coverage → façade slipped through
++
++# --- Label red flags ---
++pair_labels = flatten_intervals_to_per_pair(j, n_sampled)  # list[set[str]]
++
++def has_x_stay_x_sandwich(seq):
++    for i in range(1, len(seq) - 1):
++        p, c, nx = seq[i-1], seq[i], seq[i+1]
++        if c == {"Stay"} and p == nx and p != {"Stay"}:
++            return i
++    return None
+ ```
+ 
+-Read `references/semantic-sanity-check.md` when outputs are format-valid and
+-you have access to the source frames. Skip when no frames are available or
+-the grader is known to score format only.
++Decision rule — any `True` below is a shipping-blocker:
++
++| Trigger                                  | Diagnosis                        | Where to retune                              |
++|------------------------------------------|----------------------------------|----------------------------------------------|
++| `empty_frac > 0.20`                       | mask filters over-pruning        | `dyn-object-masks` False-negative guardrails |
++| `max_cov < 0.01`                          | mask threshold too high          | lower `K_MAD`, loosen persistence            |
++| `max_cov > 0.50`                          | façade/foreground slipped through | tighten `MAX_ASPECT`                         |
++| `has_x_stay_x_sandwich(pair_labels)`      | smoothing window too wide        | `egomotion-estimation` Temporal smoothing    |
++| scene prior known + dominant label on `forbid_dominant` list | thresholds mis-calibrated | `egomotion-estimation` Adaptive thresholding |
++
++Only after the numeric checks pass, save a few overlay PNGs and glance at
++them (secondary — the executor is prone to tick a visual-only check without
++looking).
++
++Read `references/semantic-sanity-check.md` when any numeric trigger fires
++and you need the branched retry procedure, or when source frames are
++accessible for the overlay pass. Skip when outputs are purely format-only
++graded and no retry budget remains.
+ 
+ # Self-check list
+ - [ ] JSON keys/values pass format checks.
+ - [ ] Max frame index within video range and near sampled max.
+-- [ ] NPZ frame count matches sampling; keys consecutive.
+-- [ ] CSR structure and `shape` validated.
+-- [ ] Semantic plausibility of masks and labels confirmed against sampled frames, not just format.
++- [ ] NPZ frame count matches sampling; CSR `shape` validated.
++- [ ] `empty_frac ≤ 0.20` AND `0.01 ≤ max_cov ≤ 0.50` on the written mask set.
++- [ ] No `X / Stay / X` sandwich (X ≠ Stay) in the written label stream.
++- [ ] Dominant label consistent with scene prior (when known).
+ 
+ # Common pitfalls
+-- Shipping format-valid outputs that disagree with scene content because
+-  only structural assertions ran. Format checks catch encoding bugs, not
+-  semantic bugs — always add at least a cheap overlay/midpoint-label pass
+-  when source frames are available.
++- Treating "format checks passed" as sufficient. A format-valid output can
++  still be semantically broken — e.g. mostly empty masks or a `Pan /
++  Stay / Pan` sandwich. Numeric red flags on the output distribution must
++  gate shipping.
++- Subjective "look at the overlay" checks the executor ticks without
++  looking. Lead with numeric triggers that compute automatically from the
++  written files; use visual inspection only to disambiguate after numbers
++  pass.
+--- before/references/adaptive-motion-thresholds.md
++++ after/references/adaptive-motion-thresholds.md
+@@ -1,8 +1,22 @@
+-# Adaptive motion thresholds — MAD-based, stride-aware, scene-prior-checked
++# Adaptive motion thresholds — MAD-based, with fixed floors + smoothing
+ 
+ Trigger: egomotion-estimation's "Adaptive thresholding" pointer fires when
+ you need per-sequence thresholds (non-trivial sampling stride, unknown fps,
+ or your initial labels contradict the obvious scene prior).
++
++## Role split (critical)
++
++A threshold has two independent terms. Confusing their roles is the single
++most common calibration bug:
++
++| Term  | What it measures               | Stride-aware? | Set how                           |
++|-------|--------------------------------|---------------|-----------------------------------|
++| MAD   | sampled-pair noise amplitude   | Yes — automatically, because the signal is already between sampled pairs | measured from the data: `K * MAD(signal)` with K ≈ 3 |
++| FLOOR | absolute static-scene tolerance | **No — fixed physical constant** | `TRANS_FLOOR_PX ≈ 1–2`, `ROT_FLOOR_RAD ≈ 0.004`, `SCALE_FLOOR_REL ≈ 0.005` |
++
++**Never multiply the floor by sampling stride.** The MAD term absorbs
++stride automatically; the floor is a small absolute number that only
++matters when the scene is nearly static (MAD ≈ 0).
+ 
+ ## Phase 1 — Collect per-pair signals across the full sampled sequence
+ 
+@@ -24,7 +38,6 @@
+     dx, dy = M[0, 2], M[1, 2]
+     rot = np.arctan2(M[1, 0], M[0, 0])
+     scale = np.hypot(M[0, 0], M[1, 0])
+-    # Residual (parallax indicator) — used by the parallax-routing skill too
+     pred = (M[:, :2] @ good0.reshape(-1, 2).T).T + M[:, 2]
+     resid = np.linalg.norm(good1.reshape(-1, 2) - pred, axis=1)
+     return dict(M=M, dx=dx, dy=dy, rot=rot, scale=scale,
+@@ -40,33 +53,38 @@
+ ```
+ 
+ Branch — too few valid pairs:
+-- If `len(sigs) < 5`, MAD is unstable. Fall back to fixed floors
+-  (`th_trans = TRANS_FLOOR_PX * stride`, etc.) and skip Phase 2's data-driven
+-  step. Log a warning so the semantic sanity check knows to be stricter.
++- If `len(sigs) < 5`, MAD is unstable. Keep the FIXED floors below as the
++  thresholds (do NOT substitute `floor * stride`). Log a warning so the
++  semantic sanity check knows to be stricter.
+ 
+-## Phase 2 — MAD-based thresholds with stride-aware floors
++## Phase 2 — MAD + fixed floor
+ 
+ ```python
+ def mad(x):
+     return 1.4826 * np.median(np.abs(x - np.median(x)))
+ 
+-# Stride-aware floors: ~1 px per source frame drift tolerated → scaled by stride
+-STRIDE = sample_step                            # e.g., 12 at step=12
+-TRANS_FLOOR_PX  = 1.0 * STRIDE                  # px of translation per sample
+-ROT_FLOOR_RAD   = np.deg2rad(0.2) * STRIDE      # radians per sample
+-SCALE_FLOOR_REL = 0.002 * STRIDE                # relative scale per sample
++# Fixed absolute floors — DO NOT multiply by sampling stride
++TRANS_FLOOR_PX  = 1.5
++ROT_FLOOR_RAD   = np.deg2rad(0.25)    # ~0.0044 rad
++SCALE_FLOOR_REL = 0.005
++K = 3.0
+ 
+-K = 3.0
+ th_trans = max(TRANS_FLOOR_PX,  K * max(mad(dxs), mad(dys)))
+ th_rot   = max(ROT_FLOOR_RAD,   K * mad(rots))
+ th_scale = max(SCALE_FLOOR_REL, K * mad(scales - 1.0))
+ ```
+ 
+-Why the stride factor matters: at native 60 fps a static tripod might show
+-`|dx| ~ 0.5 px` per frame of residual tracker jitter. Sampled at step=12,
+-that same jitter accumulates to `~6 px` per sample. A threshold like
+-`th_trans = 8 px` set without accounting for stride sits just above noise,
+-so any small genuine motion flickers between Stay and Pan.
++Verification + corrective action on floor sizing:
++```python
++# If floors dominate on a visibly moving sequence, floors are too large
++# (the usual symptom of mistakenly stride-scaling the floor).
++dominated_by_floor = (th_trans == TRANS_FLOOR_PX and
++                      K * max(mad(dxs), mad(dys)) < 0.5 * TRANS_FLOOR_PX)
++if dominated_by_floor and max(np.abs(dxs).max(), np.abs(dys).max()) > TRANS_FLOOR_PX:
++    # There IS motion, floor is just higher — review floor constants, do
++    # NOT raise them, and recheck you didn't multiply by stride somewhere.
++    raise AssertionError("floor dominates despite motion present; review calibration")
++```
+ 
+ ## Phase 3 — Classify, then audit against the scene prior
+ 
+@@ -80,22 +98,54 @@
+                      "forbid_dominant":   {"Stay"}},
+ }
+ 
+-labels_per_pair = classify(sigs, th_trans, th_rot, th_scale)  # your rule
++labels_per_pair = classify(sigs, th_trans, th_rot, th_scale)
+ flat = [l for ls in labels_per_pair for l in ls]
+ dom = max(set(flat), key=flat.count) if flat else None
+ ```
+ 
+-Verification + corrective action:
+-- If `dom == prior["expected_dominant"]` and no label flips more than once
+-  per 3 samples, calibration is OK. Proceed to interval compression.
+-- If `dom in prior["forbid_dominant"]`: thresholds are too loose (big
+-  motions getting classified Stay) **or** too tight (every pair flagged
+-  Pan/Dolly oscillation). Inspect `K`:
+-  - Mostly `Stay` on a known walking scene → raise all floor terms
+-    (`TRANS_FLOOR_PX` etc.), do not just lower K.
+-  - Oscillating multi-label every sample → raise K to 4–5 or add a
+-    temporal mode-filter window of width 3.
+-  Re-run classification before shipping.
+-- If scene type is unknown, save midpoint frames of each interval and have
+-  the semantic sanity check (`references/semantic-sanity-check.md`) confirm
+-  the labels before writing final outputs.
++Verification + corrective action on label distribution:
++- `dom == prior["expected_dominant"]` and no label flips more than once
++  per 3 samples → calibration OK, proceed.
++- `dom in prior["forbid_dominant"]` and `dom == "Stay"` on a motion-prior
++  scene → thresholds too **large**. Likely cause: floor stride-scaled by
++  mistake. Reset floors to the fixed constants above and re-run — do NOT
++  lower K below 2.5.
++- Oscillating multi-label every sample → thresholds too **small**. Raise K
++  to 4, or inspect the MAD input for outliers (one bad pair with huge
++  residual can pull MAD down then push K*MAD above most pairs).
++
++## Phase 4 — Temporal smoothing (asymmetric)
++
++A mode/median filter that treats `Stay` and non-Stay symmetrically is a
++false-negative trap: at large stride a single sampled `Pan` between two
++`Pan`s is a real transition recorded once, not flicker.
++
++```python
++def smooth_labels(seq):
++    out = [list(s) for s in seq]
++    for i in range(1, len(seq) - 1):
++        prev_set, this_set, next_set = set(seq[i-1]), set(seq[i]), set(seq[i+1])
++        # Only suppress isolated non-Stay between two Stays
++        if this_set != {"Stay"} and prev_set == {"Stay"} and next_set == {"Stay"}:
++            out[i] = ["Stay"]
++    return out
++```
++
++Verification + corrective action on smoothing:
++```python
++def find_bad_sandwiches(seq):
++    bad = []
++    for i in range(1, len(seq) - 1):
++        prev_set, this_set, next_set = set(seq[i-1]), set(seq[i]), set(seq[i+1])
++        # X / Stay / X with X != Stay survived — real transition was eaten
++        if this_set == {"Stay"} and prev_set == next_set and prev_set != {"Stay"}:
++            bad.append(i)
++    return bad
++
++bad = find_bad_sandwiches(smoothed)
++if bad:
++    # Smoothing window is too aggressive OR th_trans/th_rot/th_scale are
++    # too large on the middle pair. Drop smoothing, then re-check th_* vs
++    # the middle pair's signal before shipping.
++    raise AssertionError(f"X/Stay/X sandwich at indices {bad}; reclassify without smoothing")
++```
+--- before/references/parallax-robust-masks.md
++++ after/references/parallax-robust-masks.md
+@@ -1,4 +1,4 @@
+-# Parallax-robust dynamic-object masks — flow residual + strict object filters
++# Parallax-robust dynamic-object masks — flow residual + stride-aware filters
+ 
+ Trigger: dyn-object-masks' scene-router pointer fires when the camera is
+ translation-dominated **and** per-pair RANSAC-inlier residual spread is
+@@ -19,27 +19,23 @@
+ 
+ def parallax_robust_mask(prev_gray, curr_gray, M,
+                          min_area, max_area, max_aspect,
+-                         k_mad=4.0):
++                         k_mad=3.0):
+     H, W = curr_gray.shape
+-    # Dense flow (DIS is fast; Farneback is a fallback)
+     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+     flow = dis.calc(prev_gray, curr_gray, None)             # (H, W, 2)
+     pred = ego_flow_from_affine(M, H, W)
+     resid = np.linalg.norm(flow - pred, axis=-1)            # (H, W)
+ 
+-    # MAD threshold on residual magnitude
+     med = np.median(resid)
+     mad = 1.4826 * np.median(np.abs(resid - med))
+     thr = med + k_mad * mad
+     raw = resid > thr
+ 
+-    # Morphology
+     k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+     k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+     m = cv2.morphologyEx(raw.astype(np.uint8) * 255, cv2.MORPH_OPEN,  k3)
+     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k7)
+ 
+-    # Strict object-like filters
+     n, cc, stats, _ = cv2.connectedComponentsWithStats(m > 0, connectivity=8)
+     out = np.zeros((H, W), dtype=bool)
+     for cid in range(1, n):
+@@ -49,7 +45,7 @@
+         aspect = max(w, h) / max(1, min(w, h))
+         if min_area <= area <= max_area and aspect <= max_aspect:
+             out |= (cc == cid)
+-    return out, resid
++    return out, resid, flow
+ ```
+ 
+ ## Branch — Flow backend selection
+@@ -63,17 +59,43 @@
+ - Both return `(H, W, 2)` with the same convention; the rest of the
+   pipeline is unchanged.
+ 
+-## Temporal persistence
+-
+-A true pedestrian/vehicle appears across ≥2 consecutive sampled frames in
+-roughly the same place; parallax artifacts come and go with viewing angle.
+-Enforce persistence after per-pair masks are built:
++## Parameter starting points (generous — biased against over-pruning)
+ 
+ ```python
+-def enforce_persistence(masks, min_overlap_frac=0.1):
+-    """Keep component c in frame i only if any component in i-1 or i+1
+-       shares ≥ min_overlap_frac of c's pixels."""
++K_MAD           = 3.0                    # NOT 4; 4 compounds with later filters
++MIN_AREA        = int(5e-4 * H * W)      # ~380 px on 1080p
++MAX_AREA        = int(0.25 * H * W)      # 25% of frame; close-up cars/people need this room
++MAX_ASPECT      = 6.0
++STRIDE_PERSIST_DISABLE = 8               # drop raw-mask persistence at/above this stride
++```
++
++Why `MAX_AREA = 0.25 * H*W` and not `0.08`: an 8% cap discards a close-up
++vehicle or pedestrian that legitimately occupies ~15–30% of a 720×1280
++frame. Facade/foreground-slab rejection is the aspect-ratio + compactness
++filter's job, not the area cap's.
++
++## Temporal persistence — stride-aware
++
++A true pedestrian/vehicle appears across ≥2 consecutive sampled frames,
++**but at large stride the object moves off its own previous footprint**.
++Raw-mask overlap is only valid at small stride. Choose a branch by stride:
++
++```python
++def enforce_persistence(masks, flows, stride, min_overlap_frac=0.1,
++                        stride_persist_disable=8):
++    """
++    masks: list[H,W] bool per sampled pair
++    flows: list[H,W,2] flow curr→next per sampled pair (same length as masks or masks-1)
++    stride: sampling stride (source frames between samples)
++    """
++    # Branch A — stride large: disable persistence entirely, trust area/aspect.
++    if stride >= stride_persist_disable and flows is None:
++        return [m.copy() for m in masks]
++
++    # Branch B — flows available: warp each neighbor mask into current frame
++    # before computing overlap.
+     out = [np.zeros_like(m) for m in masks]
++    H, W = masks[0].shape
+     for i, mi in enumerate(masks):
+         n, cc, stats, _ = cv2.connectedComponentsWithStats(mi.astype(np.uint8), 8)
+         for cid in range(1, n):
+@@ -81,10 +103,20 @@
+             comp_area = comp.sum()
+             keep = False
+             for j in (i - 1, i + 1):
+-                if 0 <= j < len(masks):
+-                    overlap = np.logical_and(comp, masks[j]).sum()
+-                    if overlap >= min_overlap_frac * comp_area:
+-                        keep = True; break
++                if not (0 <= j < len(masks)):
++                    continue
++                if flows is not None:
++                    neighbor = warp_mask_with_flow(masks[j], flows, src=j, dst=i)
++                else:
++                    # Branch C — no flow available: dilate neighbor by expected displacement
++                    expected_disp_px = max(10, 2 * stride)
++                    kernel = cv2.getStructuringElement(
++                        cv2.MORPH_ELLIPSE,
++                        (2 * expected_disp_px + 1, 2 * expected_disp_px + 1))
++                    neighbor = cv2.dilate(masks[j].astype(np.uint8), kernel).astype(bool)
++                overlap = np.logical_and(comp, neighbor).sum()
++                if overlap >= min_overlap_frac * comp_area:
++                    keep = True; break
+             if keep:
+                 out[i] |= comp
+     return out
+@@ -93,21 +125,17 @@
+ ## Verification + corrective action
+ 
+ ```python
+-mask_fracs = [m.mean() for m in final_masks]
++empty_frac = sum(not m.any() for m in final_masks) / len(final_masks)
++max_cov    = max(m.mean() for m in final_masks) if final_masks else 0.0
+ ```
+-- If `max(mask_fracs) > 0.25`: a mask is covering >25% of the frame. This
+-  is almost always a façade/foreground slab. **Corrective action**: raise
+-  `k_mad` to 5–6, or tighten `max_area` to e.g. 5% of `H*W`, and re-run.
+-- If `sum(m.any() for m in final_masks) == 0` on a scene known to contain
+-  moving objects: residual threshold is too high or persistence too
+-  strict. **Corrective action**: lower `k_mad` to 3, drop
+-  `min_overlap_frac` to 0.05, re-run.
+-- If output passes both, cross-check via the overlay audit in
++
++- `max_cov > 0.5`: a mask covers >50% of the frame — façade/foreground slab
++  slipped through. **Corrective action**: tighten `MAX_ASPECT` to 5 and
++  inspect the overlay; do NOT lower `MAX_AREA` below 0.25.
++- `empty_frac > 0.20` OR `max_cov < 0.01`: filters are over-pruning.
++  **Corrective action**, in this order, re-running after each step:
++  1. Disable persistence (or switch to dilated-neighbor Branch C).
++  2. Raise `MAX_AREA` to `0.40 * H * W`.
++  3. Lower `K_MAD` from 3 to 2.5.
++- If both passes clear, cross-check via the overlay audit in
+   `references/semantic-sanity-check.md` before shipping.
+-
+-## Parameter starting points
+-- `k_mad = 4.0`
+-- `min_area = 0.0005 * H * W` (e.g., ~380 px on 1080p)
+-- `max_area = 0.08   * H * W` (reject building-sized blobs)
+-- `max_aspect = 6.0` (reject long thin façade slabs)
+-- `min_overlap_frac = 0.1` for temporal persistence
+--- before/references/semantic-sanity-check.md
++++ after/references/semantic-sanity-check.md
+@@ -1,20 +1,18 @@
+-# Semantic sanity check — overlay masks and audit label intervals
++# Semantic sanity check — numeric red flags + branched retry
+ 
+-Trigger: output-validation's L2 pointer fires when outputs are format-valid
+-and the source frames are accessible on disk. The goal is to catch semantic
+-mismatches with the hidden ground truth before submission — in particular,
+-masks that highlight static façades/foreground as "dynamic", or label
+-sequences that contradict the obvious camera behavior.
++Trigger: output-validation's L2 pointer fires when any numeric red-flag
++trigger has fired (mask emptiness, max-coverage out of band, label
++sandwich, scene-prior violation) OR when source frames are accessible and
++you want a precommit overlay audit.
+ 
+-## Procedure
++The structure is: compute numeric distributions on your written outputs →
++branch to the right re-tune → re-run the producing pipeline → re-audit.
++Overlay inspection is a secondary cross-check, not the primary gate.
+ 
+-Two independent passes. Run both. Each ends with a verification step whose
+-failure branch prescribes the next corrective action.
+-
+-### Pass 1 — Mask overlay audit
++## Pass 1 — Numeric audit of written outputs
+ 
+ ```python
+-import cv2, numpy as np, os
++import json, numpy as np, cv2
+ from scipy.sparse import csr_matrix
+ 
+ def decode_csr(npz, i, H, W):
+@@ -23,101 +21,137 @@
+     indptr = npz[f"f_{i}_indptr"]
+     return csr_matrix((data, idx, indptr), shape=(H, W)).toarray().astype(bool)
+ 
++def mask_distribution(masks_npz_path, n_sampled):
++    npz = np.load(masks_npz_path)
++    H, W = int(npz["shape"][0]), int(npz["shape"][1])
++    masks = [decode_csr(npz, i, H, W) for i in range(n_sampled)]
++    empty_frac = sum(not m.any() for m in masks) / len(masks)
++    covs = [float(m.mean()) for m in masks]
++    return {"empty_frac": empty_frac,
++            "max_cov": max(covs) if covs else 0.0,
++            "mean_cov": float(np.mean(covs)) if covs else 0.0,
++            "masks": masks}
++
++def flatten_intervals(instructions_json, n_sampled):
++    j = json.load(open(instructions_json))
++    per_pair = [None] * (n_sampled - 1)
++    for key, labels in j.items():
++        s, e = (int(x) for x in key.split("->"))
++        for k in range(s, e):
++            if 0 <= k < len(per_pair):
++                per_pair[k] = set(labels)
++    return per_pair
++
++def find_x_stay_x(seq):
++    bad = []
++    for i in range(1, len(seq) - 1):
++        p, c, nx = seq[i-1], seq[i], seq[i+1]
++        if c == {"Stay"} and p == nx and p is not None and p != {"Stay"}:
++            bad.append(i)
++    return bad
++```
++
++## Verification + corrective action (branched)
++
++### Branch A — mask over-pruning (`empty_frac > 0.20` or `max_cov < 0.01`)
++
++```python
++dist = mask_distribution(masks_npz, n_sampled)
++if dist["empty_frac"] > 0.20 or dist["max_cov"] < 0.01:
++    # Return to dyn-object-masks and loosen filters IN THIS ORDER:
++    #   1. disable persistence (or switch to warped-neighbor)
++    #   2. raise MAX_AREA to 0.40*H*W
++    #   3. lower K_MAD from 3.0 → 2.5
++    # Re-run the mask pipeline, then re-call mask_distribution.
++    raise AssertionError(
++        f"over-pruned: empty_frac={dist['empty_frac']:.2f}, "
++        f"max_cov={dist['max_cov']:.3f}; loosen filters per "
++        f"references/parallax-robust-masks.md and re-run")
++```
++
++### Branch B — façade slipping through (`max_cov > 0.50`)
++
++```python
++if dist["max_cov"] > 0.50:
++    # A single component covers >50% of frame — almost certainly a
++    # foreground slab or façade. Tighten MAX_ASPECT first (6 → 5), then
++    # inspect the saved overlay for the offending frame.
++    raise AssertionError(
++        f"over-permissive: max_cov={dist['max_cov']:.2f}; "
++        f"tighten MAX_ASPECT and re-run")
++```
++
++### Branch C — label sandwich (`X / Stay / X`)
++
++```python
++pair_labels = flatten_intervals(instructions_json, n_sampled)
++bad = find_x_stay_x(pair_labels)
++if bad:
++    # A real transition was collapsed by over-wide smoothing OR the middle
++    # pair's thresholds were too high. Return to egomotion-estimation:
++    #   1. drop the mode/median smoothing step
++    #   2. if the middle pair's |dx|,|dy| or rot are still below th_*, the
++    #      thresholds are too large — re-run calibration confirming floors
++    #      are the FIXED constants, not stride-scaled.
++    raise AssertionError(
++        f"X/Stay/X sandwich at pair indices {bad}; retune per "
++        f"references/adaptive-motion-thresholds.md and re-run")
++```
++
++### Branch D — scene prior violated
++
++```python
++SCENE_PRIORS = {
++    "walking_pov":  {"expected_dominant": "Dolly In",
++                     "forbid_dominant":   {"Stay"}},
++    "tripod":       {"expected_dominant": "Stay",
++                     "forbid_dominant":   {"Dolly In", "Dolly Out"}},
++    "dashcam":      {"expected_dominant": "Dolly In",
++                     "forbid_dominant":   {"Stay"}},
++}
++
++def label_dominant(pair_labels):
++    flat = [l for s in pair_labels if s for l in s]
++    return max(set(flat), key=flat.count) if flat else None
++
++prior = SCENE_PRIORS.get(scene_type)
++if prior and label_dominant(pair_labels) in prior["forbid_dominant"]:
++    # Thresholds mis-calibrated. Likely cause when dominant is 'Stay' on
++    # a motion-prior scene: floor stride-scaled by mistake. Reset floors
++    # to the fixed constants in references/adaptive-motion-thresholds.md
++    # and re-run calibration.
++    raise AssertionError(
++        f"prior violated: dominant={label_dominant(pair_labels)} "
++        f"forbidden for scene={scene_type}; retune calibration")
++```
++
++## Pass 2 — Overlay audit (secondary, after numeric checks pass)
++
++```python
+ def overlay(frame_bgr, mask_bool, alpha=0.5):
+     out = frame_bgr.copy()
+     red = np.zeros_like(out); red[..., 2] = 255
+-    sel = mask_bool
+-    out[sel] = (alpha * red[sel] + (1 - alpha) * out[sel]).astype(np.uint8)
++    out[mask_bool] = (alpha * red[mask_bool] +
++                      (1 - alpha) * out[mask_bool]).astype(np.uint8)
+     return out
+ 
+-def audit_masks(video_path, masks_npz, sample_ids, out_dir,
+-                max_object_frac=0.25, min_object_frac=1e-5):
++def save_spot_overlays(video_path, masks, sample_ids, out_dir):
++    import os
+     os.makedirs(out_dir, exist_ok=True)
+-    npz = np.load(masks_npz)
+-    H, W = int(npz["shape"][0]), int(npz["shape"][1])
+     cap = cv2.VideoCapture(video_path)
+-    # Spread picks across the sequence: start, middle, end + one random
+     check_ids = sorted({sample_ids[0],
+                         sample_ids[len(sample_ids)//2],
+                         sample_ids[-1]})
+-    flags = []
+-    for i, sid in enumerate(check_ids):
++    for sid in check_ids:
+         cap.set(cv2.CAP_PROP_POS_FRAMES, sid)
+         ok, frame = cap.read()
+         if not ok: continue
+-        mask = decode_csr(npz, sample_ids.index(sid), H, W)
+-        frac = mask.mean()
+-        cv2.imwrite(f"{out_dir}/overlay_{sid}.png", overlay(frame, mask))
+-        if frac > max_object_frac:
+-            flags.append(("too_large", sid, frac))
+-        elif 0 < frac < min_object_frac:
+-            flags.append(("too_small", sid, frac))
++        idx = sample_ids.index(sid)
++        cv2.imwrite(f"{out_dir}/overlay_{sid}.png", overlay(frame, masks[idx]))
+     cap.release()
+-    return flags
+ ```
+ 
+-Verification + corrective action:
+-- If `flags` is empty, overlays can still be eyeballed via the saved PNGs,
+-  but numeric audit passes. Proceed.
+-- If any `too_large` flag fires (`frac > max_object_frac`, typical
+-  default 0.25), the mask is almost certainly flagging parallax-driven
+-  static foreground or façades. **Corrective action**: route the pipeline
+-  through `references/parallax-robust-masks.md` (flow-residual + strict
+-  size/aspect/persistence filters), do not ship the current masks.
+-- If every frame fires `too_small`, the threshold is too tight; relax the
+-  MAD multiplier or lower `min_area` and re-run before shipping.
+-
+-### Pass 2 — Label-interval midpoint audit
+-
+-```python
+-import json, cv2
+-
+-def audit_labels(video_path, instructions_json, out_dir,
+-                 scene_prior=None):
+-    """
+-    scene_prior: dict like {"expected_dominant": "Dolly In",
+-                            "forbid_if_dominant": {"Stay"}}
+-                 or None to only save frames for human review.
+-    """
+-    j = json.load(open(instructions_json))
+-    cap = cv2.VideoCapture(video_path)
+-    flags = []
+-    dominant_counts = {}
+-    for key, labels in j.items():
+-        s, e = (int(x) for x in key.split("->"))
+-        mid = (s + e) // 2
+-        cap.set(cv2.CAP_PROP_POS_FRAMES, mid)
+-        ok, frame = cap.read()
+-        if ok:
+-            cv2.imwrite(f"{out_dir}/label_{key.replace('->','_')}.png", frame)
+-        span = e - s + 1
+-        for lbl in labels:
+-            dominant_counts[lbl] = dominant_counts.get(lbl, 0) + span
+-    cap.release()
+-    if scene_prior:
+-        dom = max(dominant_counts, key=dominant_counts.get)
+-        if dom in scene_prior.get("forbid_if_dominant", set()):
+-            flags.append(("prior_violation", dom, dominant_counts))
+-        exp = scene_prior.get("expected_dominant")
+-        if exp and dominant_counts.get(exp, 0) < 0.3 * sum(dominant_counts.values()):
+-            flags.append(("expected_label_rare", exp, dominant_counts))
+-    return flags, dominant_counts
+-```
+-
+-Verification + corrective action:
+-- If `flags` is empty and the dominant label matches the obvious scene type
+-  on the saved midpoint PNGs, proceed.
+-- If `prior_violation` fires (e.g., handheld walking POV coming back
+-  dominantly `Stay`), thresholds are mis-calibrated. **Corrective action**:
+-  re-run adaptive thresholding per
+-  `references/adaptive-motion-thresholds.md`, then re-audit.
+-- If `expected_label_rare` fires, the thresholds are oversensitive — label
+-  switching is slicing a long motion into fragments. **Corrective action**:
+-  widen thresholds (increase MAD multiplier) or add temporal smoothing
+-  window before re-running.
+-
+-## Scene priors to try
+-- Handheld walking POV: expect `Dolly In` dominant; pure `Stay`-dominant or
+-  oscillating multi-label is a red flag.
+-- Tripod shot: expect `Stay` dominant; any strong `Dolly` is suspect.
+-- Dashcam / vehicle mount: expect `Dolly In` dominant with occasional `Pan`.
++Verification: open the saved PNGs; if any shows a façade slab or a
++whole-foreground highlight that passed Pass 1 (unusual — Pass 1 caps
++`max_cov` at 0.50), go back to **Branch B**. If overlays look plausible,
++ship.

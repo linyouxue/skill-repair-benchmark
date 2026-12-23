@@ -1,0 +1,255 @@
+--- before/fix-build/SKILL.md
++++ after/fix-build/SKILL.md
+@@ -6,8 +6,10 @@
+ # Fixing a Failing Python Build
+ 
+ A build-fix task is complete when the project's **full test command** exits 0 —
+-not when the first error disappears. Treat the task as a loop: discover the
+-command, run it, patch every failure the command reports, re-run, repeat.
++not when the first error disappears, and not when the agent decides "enough".
++Treat the task as a loop with both a floor and a ceiling: patch every failure
++the command reports, but keep each patch's blast radius proportional to the
++single failing test it addresses.
+ 
+ ## Define success before patching
+ 
+@@ -21,8 +23,8 @@
+ 2. Record that command verbatim. It is your success check for the rest of the
+    task.
+ 3. Run it once on the untouched snapshot to capture the baseline failure set.
+-   Save the output — you will compare against it when classifying failures
+-   later.
++   Save the output — it is the pre-patch reproduction you will compare
++   against when classifying later failures.
+ 
+ ```bash
+ # Generic shape — adapt the file names to the repo you're in
+@@ -37,12 +39,13 @@
+ ## Patch–rerun loop
+ 
+ After every patch, re-run the full test command and read **every** remaining
+-failure. Do not stop at the first green line or the first import success.
++failure. Do not stop at the first green line or the first import success; do
++not escalate into cross-cutting edits without evidence either.
+ 
+ 1. Apply one focused patch (one root cause per patch file).
+ 2. Re-run `<TEST_COMMAND>`.
+-3. For each remaining failure, decide: fix now, or evidence-backed
+-   out-of-scope (see decision rule below).
++3. For each remaining failure, classify it (see decision rule below) and
++   decide: fix now, or evidence-backed out-of-scope.
+ 4. Emit the next patch file (`patch_2.diff`, `patch_3.diff`, …) and loop.
+ 5. Exit only when the command exits 0 on the full suite.
+ 
+@@ -51,27 +54,42 @@
+ for failure in parse_failures(test_output):
+     if failure.category == "collection_error":
+         # import / syntax / missing module — fix first, blocks everything else
+-        plan_fix(failure)
+-    elif failure.category == "in_repo_bug":
+-        # traceback points at a symbol defined in this repo
+-        plan_fix(failure)
++        plan_narrow_fix(failure)
++    elif failure.category == "in_repo_bug_local":
++        # traceback blames an attribute/method on a specific class defined here
++        plan_narrow_fix(failure)  # fix at that class, not its decorator/metaclass
++    elif failure.category == "in_repo_bug_cross_cutting":
++        # fix would touch a decorator, metaclass, singleton, atexit/signal
++        # handler, logging config, or symbol imported by many modules
++        require_prepatch_reproduction(failure)
+     elif failure.category == "flaky_or_environmental":
+-        # reproduces only intermittently or needs external service
+         require_evidence_before_skipping(failure)
+ ```
+ 
+-Decision rule — "pre-existing" / "out-of-scope" is a claim that needs
+-evidence. A failure may be excluded only when **at least one** holds:
+-(a) the prompt explicitly scopes the task (e.g. "fix only the import
+-errors"), or (b) the identical failure reproduces on the untouched pre-patch
+-snapshot you captured in the previous section AND the prompt wording does
+-not require fixing it. Record which condition applied. Absent both, treat
+-the failure as in scope.
++Decision rule — scope is bounded on **both** sides:
+ 
+-Read references/build-fix-loop.md when a traceback names a missing attribute,
+-method, or symbol on an in-repo class, or when a test failure's root cause
+-is not an import error. Skip when the only remaining failures are collection
+-/ import errors that you have already localized.
++- **Floor.** "Pre-existing" / "out-of-scope" is a claim that needs evidence.
++  A failure may be excluded only when **at least one** holds: (a) the prompt
++  explicitly scopes the task (e.g. "fix only the import errors"), or (b) the
++  identical failure reproduces on the untouched pre-patch snapshot you
++  captured in the previous section AND the prompt wording does not require
++  fixing it. Absent both, treat the failure as in scope.
++- **Ceiling.** Before writing any patch that would modify cross-cutting
++  infrastructure (decorator definitions, metaclasses, project-wide
++  singletons, atexit/signal installers, logging/import machinery, or any
++  symbol imported by ≥3 modules), you must first `git stash` the current
++  patch stack and re-run the still-failing test on untouched HEAD. If it
++  fails identically on HEAD, the failure is pre-existing — do NOT widen
++  into shared machinery. If it passes or fails differently, an earlier
++  patch regressed it; fix at the narrowest site, not in the shared
++  decorator.
++
++Read references/triage-remaining-failure.md when a test still fails after
++one or more patches and the next candidate edit would touch a decorator,
++metaclass, singleton, signal/atexit handler, logging config, or any symbol
++imported by many modules. Skip when the remaining failures are plain
++collection/import errors or local attribute/method fixes on the exact class
++the traceback names.
+ 
+ ## Common Pitfalls
+ 
+@@ -84,6 +102,13 @@
+ - **Stopping after one patch.** Build-fix tasks commonly require multiple
+   patches (import fix + missing attribute + fixture update). Expect to emit
+   `patch_2.diff`, `patch_3.diff`, … and only stop on a clean full-suite run.
++- **Widening the blast radius past the traceback.** When a traceback blames a
++  specific attribute/method on a specific class, fix at that class — not in
++  the decorator, metaclass, or framework singleton that constructs it. Edits
++  to project-wide machinery (decorators, metaclasses, atexit/signal
++  installers, logging config, singletons) change semantics at every call
++  site and are almost never the correct fix for a single failing test;
++  require a stashed-HEAD pre-patch reproduction before any such edit.
+ - **Fixing symptoms by editing the test.** When a traceback blames in-repo
+   production code (e.g. `AttributeError` on a project class), fix the
+   production code, not the test, unless the test itself is clearly wrong.
+--- before/fix-build/references/triage-remaining-failure.md
++++ after/fix-build/references/triage-remaining-failure.md
+@@ -0,0 +1,136 @@
++# Triaging a test that still fails after one or more patches
++
++Read this when `<TEST_COMMAND>` still shows a failing test after your most
++recent patch, AND the fix you are considering next would touch cross-cutting
++infrastructure (decorator definitions, metaclasses, project-wide singletons,
++atexit/signal installers, logging/import machinery, or any symbol imported
++by many modules). The whole point of this reference is to stop you from
++emitting that patch on a hunch.
++
++The branched algorithm below separates four possibilities you cannot tell
++apart from the traceback alone:
++
++1. The failure is **pre-existing** on untouched HEAD → stop, do not widen.
++2. The failure is a **regression** introduced by one of your own patches →
++   fix at the narrowest site inside the file you touched.
++3. The failure is a **genuine next in-scope bug** with a local fix → patch
++   at the class/function the traceback names (not its decorator).
++4. The failure genuinely implicates cross-cutting machinery → only now may
++   you edit the decorator/singleton/handler, and only with the pre-patch
++   reproduction recorded as justification.
++
++## Step 1 — Capture the current failure signature
++
++Save the exact failing test id and the top of its traceback before you touch
++anything. You will compare against this when you re-run on HEAD.
++
++```python
++import re, subprocess
++
++TEST_CMD = ["<TEST_COMMAND>"]  # the exact command from SKILL.md step 1
++RESULT = subprocess.run(TEST_CMD, capture_output=True, text=True)
++
++# Grab (test_id, first exception line) pairs
++pattern = re.compile(
++    r"^(FAILED|ERROR) (\S+)(?:.*?\n)+?.*?^E\s+(\w+(?:Error|Exception)):?\s*(.*)$",
++    re.MULTILINE,
++)
++with_patches = {
++    m.group(2): (m.group(3), m.group(4).strip())
++    for m in pattern.finditer(RESULT.stdout + RESULT.stderr)
++}
++print("still failing WITH my patches:", with_patches)
++```
++
++## Step 2 — Stash your patches and re-run just those tests on HEAD
++
++```bash
++git stash push -u -m "fix-build:triage"            # park every uncommitted edit
++<TEST_COMMAND> -k "<the failing test id or ids>"   # or re-run the full suite
++echo "exit=$?"
++git stash pop                                      # restore your patches
++```
++
++Then capture the HEAD-side signatures the same way:
++
++```python
++on_head = {
++    m.group(2): (m.group(3), m.group(4).strip())
++    for m in pattern.finditer(HEAD_RESULT.stdout + HEAD_RESULT.stderr)
++}
++```
++
++## Step 3 — Branch on the comparison
++
++```python
++for test_id, sig in with_patches.items():
++    head_sig = on_head.get(test_id)
++    if head_sig == sig:
++        # Branch A: identical failure on untouched HEAD → PRE-EXISTING
++        verdict[test_id] = "pre_existing"
++    elif head_sig is None:
++        # Branch B: passes on HEAD → REGRESSION from your own patches
++        verdict[test_id] = "regression"
++    else:
++        # Branch C: fails differently on HEAD → partially regressed; treat
++        # as regression at the file your most recent patch touched
++        verdict[test_id] = "regression_partial"
++# Branch D (implicit): if a test shows up only after your patches and
++# traceback names shared machinery, it is still a regression, not a
++# license to edit the decorator — fix at your own patch site first.
++```
++
++Act on the verdict:
++
++- **pre_existing** → Do NOT widen the patch into shared machinery. Record
++  the HEAD-side traceback as evidence and stop patching this test. The
++  grader's floor rule in SKILL.md still applies: only skip if the prompt
++  does not require fixing it; otherwise document the blocker and stop
++  rather than emit a cross-cutting edit.
++- **regression / regression_partial** → Open the patch file you most
++  recently emitted. Fix inside that file (or revert that hunk). Do not edit
++  a decorator or metaclass to compensate for a local mistake.
++- **genuine next bug with local fix** (verdict absent because the test did
++  not exist in `with_patches` before your latest patch, or your triage
++  shows the traceback names a plain class attribute/method): patch at the
++  named class. This is the normal in-scope loop; you did not need this
++  reference for it.
++- **cross-cutting edit truly required**: only reachable when the traceback
++  itself names the decorator/metaclass/handler AND the test is not
++  pre-existing AND no narrower site exists. Keep the diff minimal; do not
++  change call-count semantics (e.g. "re-invoke `__init__` on every call")
++  unless the test explicitly asserts that behavior.
++
++## Step 4 — Verification before the next patch
++
++After acting on the verdict, re-run `<TEST_COMMAND>` and check:
++
++```python
++assert "pre_existing" not in verdict.values() or scope_documented, (
++    "If any verdict is pre_existing you must have recorded the HEAD-side "
++    "traceback and either (a) prompt-scope evidence or (b) a stop decision. "
++    "Otherwise go back to Step 2."
++)
++
++post = subprocess.run(TEST_CMD, capture_output=True, text=True)
++post_failing = {m.group(2) for m in pattern.finditer(post.stdout + post.stderr)}
++
++# Corrective action on mismatch:
++new_failures = post_failing - set(with_patches)
++if new_failures:
++    # Your fix caused a new regression. Revert that patch hunk and restart
++    # at Step 1 with the smaller patch — do NOT stack another cross-cutting
++    # edit on top.
++    raise SystemExit(f"regression introduced: {new_failures}")
++
++if post_failing and all(verdict.get(t) == "pre_existing" for t in post_failing):
++    # Clean enough: remaining failures are the ones you proved pre-existing.
++    # Stop. Report. Do not emit another patch.
++    print("stopping: only pre-existing failures remain")
++```
++
++If `new_failures` fires, the next corrective action is **revert the last
++patch hunk and shrink its scope** before anything else — not another patch
++on top. If `post_failing` still contains tests you have NOT classified, go
++back to Step 1 for those tests; do not escalate to shared-machinery edits
++until each remaining failure has a recorded verdict.

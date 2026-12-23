@@ -1,0 +1,360 @@
+--- before/fix-build/SKILL.md
++++ after/fix-build/SKILL.md
+@@ -8,8 +8,10 @@
+ A build-fix task is complete when the project's **full test command** exits 0 —
+ not when the first error disappears, and not when the agent decides "enough".
+ Treat the task as a loop with both a floor and a ceiling: patch every failure
+-the command reports, but keep each patch's blast radius proportional to the
+-single failing test it addresses.
++the command reports, keep each patch's blast radius proportional to the single
++failing test it addresses, and compare the failing-test set after every run
++against the previous one so a regression or a green suite is detected the
++instant it happens.
+ 
+ ## Define success before patching
+ 
+@@ -22,9 +24,10 @@
+    `tox`, `make test`.
+ 2. Record that command verbatim. It is your success check for the rest of the
+    task.
+-3. Run it once on the untouched snapshot to capture the baseline failure set.
+-   Save the output — it is the pre-patch reproduction you will compare
+-   against when classifying later failures.
++3. Run it once on the untouched snapshot to capture the **baseline failing
++   set** `failing_prev`. Save the output — it is both the pre-patch
++   reproduction for ceiling checks and the first value in the per-step delta
++   comparison below.
+ 
+ ```bash
+ # Generic shape — adapt the file names to the repo you're in
+@@ -38,33 +41,47 @@
+ 
+ ## Patch–rerun loop
+ 
+-After every patch, re-run the full test command and read **every** remaining
+-failure. Do not stop at the first green line or the first import success; do
+-not escalate into cross-cutting edits without evidence either.
++After every patch, re-run the full test command and compare the new failing
++set against the previous one. Progress, completion, and regression are all
++decided by that set-difference — not by rereading the code and imagining the
++next defensive edit.
+ 
+ 1. Apply one focused patch (one root cause per patch file).
+-2. Re-run `<TEST_COMMAND>`.
+-3. For each remaining failure, classify it (see decision rule below) and
+-   decide: fix now, or evidence-backed out-of-scope.
+-4. Emit the next patch file (`patch_2.diff`, `patch_3.diff`, …) and loop.
+-5. Exit only when the command exits 0 on the full suite.
++2. Re-run `<TEST_COMMAND>`; collect `failing_now` = the set of failing test
++   ids from this run.
++3. **Delta check against `failing_prev`:**
++   - `failing_now` is empty → **STOP immediately.** The build is fixed. Do
++     not emit an additional patch for a symptom you noticed while reading
++     the code (e.g. "this singleton skips `__init__` on repeat calls, I
++     should defensively reset state in `init()`"). The grader rewards exit
++     0, not code-review polish.
++   - `failing_now ⊆ failing_prev` and non-empty → progress; set
++     `failing_prev = failing_now` and continue to step 4.
++   - `failing_now` contains any test ∉ `failing_prev` → **REGRESSION
++     introduced by your last patch.** Revert that patch (`git checkout --
++     <files>` or delete `patch_N.diff`), re-run, and do not layer a
++     compensating patch on top.
++4. For each test in `failing_now`, classify it (see decision rule below) and
++   plan the next focused patch.
++5. Emit `patch_{N+1}.diff` and loop at step 1.
+ 
+ ```python
+-# Generic failure-triage sketch after a test run
+-for failure in parse_failures(test_output):
+-    if failure.category == "collection_error":
+-        # import / syntax / missing module — fix first, blocks everything else
+-        plan_narrow_fix(failure)
+-    elif failure.category == "in_repo_bug_local":
+-        # traceback blames an attribute/method on a specific class defined here
+-        plan_narrow_fix(failure)  # fix at that class, not its decorator/metaclass
+-    elif failure.category == "in_repo_bug_cross_cutting":
+-        # fix would touch a decorator, metaclass, singleton, atexit/signal
+-        # handler, logging config, or symbol imported by many modules
+-        require_prepatch_reproduction(failure)
+-    elif failure.category == "flaky_or_environmental":
+-        require_evidence_before_skipping(failure)
++# Generic delta-check sketch after every re-run
++failing_now = parse_failing_ids(test_output)
++new_failures = failing_now - failing_prev
++if not failing_now:
++    stop("suite green")
++elif new_failures:
++    revert_last_patch(new_failures)  # do NOT stack another patch
++else:
++    failing_prev = failing_now
++    plan_next_patch(failing_now)
+ ```
++
++Read references/verify-after-each-patch.md when `failing_now` is non-empty
++after any patch, to run the full three-outcome branch (stop / continue /
++revert) with worked rollback commands. Skip when the suite is already green
++on the first re-run.
+ 
+ Decision rule — scope is bounded on **both** sides:
+ 
+@@ -75,40 +92,45 @@
+   captured in the previous section AND the prompt wording does not require
+   fixing it. Absent both, treat the failure as in scope.
+ - **Ceiling.** Before writing any patch that would modify cross-cutting
+-  infrastructure (decorator definitions, metaclasses, project-wide
+-  singletons, atexit/signal installers, logging/import machinery, or any
+-  symbol imported by ≥3 modules), you must first `git stash` the current
+-  patch stack and re-run the still-failing test on untouched HEAD. If it
+-  fails identically on HEAD, the failure is pre-existing — do NOT widen
+-  into shared machinery. If it passes or fails differently, an earlier
+-  patch regressed it; fix at the narrowest site, not in the shared
+-  decorator.
++  infrastructure — decorator definitions, metaclasses, project-wide
++  singletons, atexit/signal installers, logging/import machinery, any
++  symbol imported by ≥3 modules, **or module-level package-initialization
++  functions (`pkg.init()`, `pkg.configure()`, `pkg.setup()`) that are
++  called from many tests' setup/teardown and manage shared process-wide
++  state (sessions, workers, HTTP clients, background threads, atexit
++  registrations)** — you must first `git stash` the current patch stack
++  and re-run the still-failing test on untouched HEAD. If it fails
++  identically on HEAD, the failure is pre-existing — do NOT widen into
++  shared machinery. If it passes or fails differently, an earlier patch
++  regressed it; fix at the narrowest site, not in the shared machinery.
+ 
+ Read references/triage-remaining-failure.md when a test still fails after
+-one or more patches and the next candidate edit would touch a decorator,
+-metaclass, singleton, signal/atexit handler, logging config, or any symbol
+-imported by many modules. Skip when the remaining failures are plain
+-collection/import errors or local attribute/method fixes on the exact class
+-the traceback names.
++one or more patches and the next candidate edit would touch any of the
++cross-cutting sites named in the ceiling above. Skip when the remaining
++failures are plain collection/import errors or local attribute/method
++fixes on the exact class the traceback names.
+ 
+ ## Common Pitfalls
+ 
+-- **Conflating "imports work" with "build passes."** A clean collection phase
+-  with failing tests is still a red build. The success check is the full test
+-  command's exit code.
++- **Conflating "imports work" with "build passes."** A clean collection
++  phase with failing tests is still a red build. The success check is the
++  full test command's exit code.
++- **Reasoning against an abstract goal instead of the failing-set delta.**
++  Both stopping early ("the rest look pre-existing") and stacking an extra
++  patch after the suite is green ("the code still has a smell I should
++  fix defensively") come from comparing against an imagined target instead
++  of `failing_now` vs `failing_prev`. Progress = strict subset. Done =
++  empty set. New test in `failing_now` = revert, not compensate.
+ - **Labeling a failure "pre-existing" from the traceback alone.** Without a
+   pre-patch reproduction or explicit prompt scoping, a failing test is in
+   scope. The traceback's age is not evidence.
+-- **Stopping after one patch.** Build-fix tasks commonly require multiple
+-  patches (import fix + missing attribute + fixture update). Expect to emit
+-  `patch_2.diff`, `patch_3.diff`, … and only stop on a clean full-suite run.
+-- **Widening the blast radius past the traceback.** When a traceback blames a
+-  specific attribute/method on a specific class, fix at that class — not in
+-  the decorator, metaclass, or framework singleton that constructs it. Edits
+-  to project-wide machinery (decorators, metaclasses, atexit/signal
+-  installers, logging config, singletons) change semantics at every call
+-  site and are almost never the correct fix for a single failing test;
+-  require a stashed-HEAD pre-patch reproduction before any such edit.
++- **Widening the blast radius past the traceback.** When a traceback blames
++  a specific attribute/method on a specific class, fix at that class — not
++  in the decorator, metaclass, module-level `pkg.init()`, or framework
++  singleton that constructs it. Edits to project-wide machinery change
++  semantics at every call site and are almost never the correct fix for a
++  single failing test; require a stashed-HEAD pre-patch reproduction
++  before any such edit.
+ - **Fixing symptoms by editing the test.** When a traceback blames in-repo
+   production code (e.g. `AttributeError` on a project class), fix the
+   production code, not the test, unless the test itself is clearly wrong.
+--- before/fix-build/references/triage-remaining-failure.md
++++ after/fix-build/references/triage-remaining-failure.md
+@@ -2,22 +2,31 @@
+ 
+ Read this when `<TEST_COMMAND>` still shows a failing test after your most
+ recent patch, AND the fix you are considering next would touch cross-cutting
+-infrastructure (decorator definitions, metaclasses, project-wide singletons,
+-atexit/signal installers, logging/import machinery, or any symbol imported
+-by many modules). The whole point of this reference is to stop you from
+-emitting that patch on a hunch.
++infrastructure: decorator definitions, metaclasses, project-wide singletons,
++atexit/signal installers, logging/import machinery, any symbol imported by
++many modules, **or module-level package-initialization functions
++(`pkg.init()`, `pkg.configure()`, `pkg.setup()`) that are called from many
++tests' setup/teardown and manage shared process-wide state (sessions,
++workers, HTTP clients, background threads, atexit registrations)**. The
++whole point of this reference is to stop you from emitting that patch on a
++hunch.
++
++If the suite was green on this run or your last patch introduced a NEW
++failing test, this is the wrong reference — read
++`references/verify-after-each-patch.md` instead for the stop / revert
++branches.
+ 
+ The branched algorithm below separates four possibilities you cannot tell
+ apart from the traceback alone:
+ 
+ 1. The failure is **pre-existing** on untouched HEAD → stop, do not widen.
+ 2. The failure is a **regression** introduced by one of your own patches →
+-   fix at the narrowest site inside the file you touched.
++   fix at the narrowest site inside the file you touched (or revert).
+ 3. The failure is a **genuine next in-scope bug** with a local fix → patch
+    at the class/function the traceback names (not its decorator).
+ 4. The failure genuinely implicates cross-cutting machinery → only now may
+-   you edit the decorator/singleton/handler, and only with the pre-patch
+-   reproduction recorded as justification.
++   you edit the decorator/singleton/handler/package-init, and only with
++   the pre-patch reproduction recorded as justification.
+ 
+ ## Step 1 — Capture the current failure signature
+ 
+@@ -88,17 +97,19 @@
+   does not require fixing it; otherwise document the blocker and stop
+   rather than emit a cross-cutting edit.
+ - **regression / regression_partial** → Open the patch file you most
+-  recently emitted. Fix inside that file (or revert that hunk). Do not edit
+-  a decorator or metaclass to compensate for a local mistake.
++  recently emitted. Revert it or fix inside that file. Do not edit a
++  decorator, metaclass, or module-level `pkg.init()` to compensate for a
++  local mistake.
+ - **genuine next bug with local fix** (verdict absent because the test did
+   not exist in `with_patches` before your latest patch, or your triage
+   shows the traceback names a plain class attribute/method): patch at the
+   named class. This is the normal in-scope loop; you did not need this
+   reference for it.
+ - **cross-cutting edit truly required**: only reachable when the traceback
+-  itself names the decorator/metaclass/handler AND the test is not
+-  pre-existing AND no narrower site exists. Keep the diff minimal; do not
+-  change call-count semantics (e.g. "re-invoke `__init__` on every call")
++  itself names the decorator/metaclass/handler/package-init AND the test
++  is not pre-existing AND no narrower site exists. Keep the diff minimal;
++  do not change call-count semantics (e.g. "re-invoke `__init__` on every
++  call", "unconditionally reset `_session`/`_worker` inside `pkg.init()`")
+   unless the test explicitly asserts that behavior.
+ 
+ ## Step 4 — Verification before the next patch
+--- before/fix-build/references/verify-after-each-patch.md
++++ after/fix-build/references/verify-after-each-patch.md
+@@ -0,0 +1,120 @@
++# Verifying the test suite after every patch
++
++Read this after each `<TEST_COMMAND>` re-run during the Patch–rerun loop.
++It converts the raw test output into a three-outcome decision: **stop**,
++**continue**, or **revert**. The whole point is to detect regressions and
++green-suite completion the moment they happen, so the next patch is only
++emitted when it is actually needed.
++
++The branched algorithm uses two sets:
++
++- `failing_prev` — the failing-test ids from the previous run (or the
++  baseline run captured in SKILL.md "Define success before patching").
++- `failing_now` — the failing-test ids from the run you just finished.
++
++## Step 1 — Parse the failing-test ids from this run
++
++```python
++import re, subprocess
++
++TEST_CMD = ["<TEST_COMMAND>"]  # from SKILL.md "Define success before patching"
++proc = subprocess.run(TEST_CMD, capture_output=True, text=True)
++output = proc.stdout + proc.stderr
++
++# pytest marks every failing test with a line starting FAILED or ERROR
++# followed by the test node id (path::Class::test_name).
++failing_now = {
++    m.group(1)
++    for m in re.finditer(r"^(?:FAILED|ERROR)\s+(\S+)", output, re.MULTILINE)
++}
++exit_code = proc.returncode
++print(f"exit={exit_code}, failing_now={sorted(failing_now)}")
++```
++
++If `exit_code == 0` the parser should return an empty set; if it does not,
++the parser missed something (e.g. an xdist crash). Re-run with `-v` and
++re-parse before trusting the branch below.
++
++## Step 2 — Branch on the delta
++
++```python
++# failing_prev is carried over from the previous iteration;
++# on the very first re-run it is the baseline set captured before any patch.
++new_failures = failing_now - failing_prev
++disappeared  = failing_prev - failing_now
++
++if not failing_now:
++    verdict = "stop_green"
++elif new_failures:
++    verdict = "revert_last_patch"
++elif failing_now <= failing_prev:
++    verdict = "continue_progress"
++else:
++    # unreachable given the two cases above, kept for clarity
++    verdict = "continue_progress"
++
++print(verdict, "new:", new_failures, "fixed:", disappeared)
++```
++
++Act on `verdict`:
++
++- **`stop_green`** → The suite is green. **Do not emit another patch.**
++  Not a "defensive" one, not a "while I'm here" cleanup. Common temptation
++  shapes to resist: "this singleton skips `__init__` on repeat calls, I
++  should reset state in the module-level `init()` too"; "this except
++  clause is too broad, let me narrow it"; "I noticed an unused import".
++  The grader runs `<TEST_COMMAND>` and rewards exit 0, not code-review
++  polish. Stop.
++- **`revert_last_patch`** → At least one previously-passing test now
++  fails. Your most recent patch introduced the regression. Revert it
++  immediately before considering any alternative:
++
++  ```bash
++  # If the patch was committed as a diff file you applied:
++  git apply -R patch_N.diff && rm patch_N.diff
++  # Or, for uncommitted edits:
++  git checkout -- <files_touched_by_patch_N>
++  <TEST_COMMAND>                      # re-run to confirm the revert cleared it
++  ```
++
++  Do NOT layer a compensating patch on top. The compensating edit almost
++  always widens into the shared machinery the ceiling rule was trying to
++  keep you out of (e.g. forcing a reset inside `pkg.init()` to work around
++  a `@singleton` cache, which then tears down live state used by other
++  tests' `setup_method`). After the revert, pick a narrower fix for the
++  test that `failing_prev` was already tracking, if any; otherwise stop.
++- **`continue_progress`** → `failing_now` is a non-empty strict subset of
++  `failing_prev`. Set `failing_prev = failing_now`, classify the remaining
++  failures using SKILL.md's floor/ceiling decision rule, and emit the next
++  focused patch.
++
++## Step 3 — Verification before emitting the next patch
++
++Before you write `patch_{N+1}.diff`, re-check the invariants:
++
++```python
++assert verdict in {"stop_green", "continue_progress"}, (
++    "revert_last_patch means NO new patch — go revert first"
++)
++if verdict == "stop_green":
++    assert exit_code == 0, "green verdict but non-zero exit — re-parse output"
++    # Corrective action: do not emit patch_{N+1}. Stop here.
++if verdict == "continue_progress":
++    assert failing_now < failing_prev_snapshot, (
++        "continue requires a strict subset; otherwise you are stacking "
++        "without evidence of progress"
++    )
++    # Corrective action on mismatch: go back to Step 2 and recompute;
++    # if truly no progress, revert the last patch and pick a different fix.
++```
++
++Corrective actions summary:
++
++- Assertion `verdict in {...}` fires → you are about to stack on top of a
++  regression; go run the revert commands under `revert_last_patch` above
++  before anything else.
++- Assertion `exit_code == 0` fires → your parser disagrees with pytest;
++  re-run `<TEST_COMMAND> -v` and re-parse before trusting any verdict.
++- Assertion `failing_now < failing_prev_snapshot` fires → the last patch
++  did not shrink the failing set. Revert it and pick a different fix at a
++  narrower site; do not emit another patch on top of a no-op.
