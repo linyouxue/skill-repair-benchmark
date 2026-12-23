@@ -1,6 +1,6 @@
-# SkillGrad GPT-5.2 MAIN31：本机29题过程补档
+# SkillGrad GPT-5.2 MAIN31：29题过程补档＋2题原VM修复链恢复
 
-这是对已有正式结果的**原件补档**，不是新实验、重跑或重新评分。覆盖本机29题留存过程，并提供整个31题范围的对应/缺口索引。原main31三个发布目录及其评分、Skill、配置全部不改。
+这是对已有正式结果的**原件补档**，不是新实验、重跑或重新评分。保留原本机29题过程补档，并补入从原VM `skillgrad-new` 找回的Druid/Syzkaller两题8轮原始修复链，当前31题均有过程材料关联。原main31三个发布目录及其评分、Skill、配置全部不改。
 
 ## 29题与31题的关系
 
@@ -10,13 +10,19 @@
 | --- | ---: | --- |
 | main31_clean_20261004_finalized | 25 | 25题终态匹配 |
 | main31_local_recovery_four_20261019_v1 | 4 | 4题终态匹配 |
-| main31_local_recovery_two_20261112_v1 | 2 | 当前Druid S5、Syzkaller S3原始链尚未定位 |
+| main31_local_recovery_two_20261112_v1 | 2 | 原VM两题8轮已导出，canonical S5/S3与正式发布字节匹配 |
 
-因此用户记得的“本地29题”正确；31是整个正式发布范围，不代表本机29目录包含所有31题原件。
+因此用户记得的“本地29题”正确；31是整个正式发布范围，原本机29目录不包含另两题；另两题现通过独立VM补充目录关联。
 
 **29/29终态本地目录和reward与当前正式发布匹配；29/29最终Skill逐文件Git对象身份完全匹配。** 索引明确分开物理源路径、现有发布路径、当前选中run和旧分支。
 
-## 新增内容
+## 原VM两题补充
+
+[Druid/Syzkaller原始修复链](recovered_two_task_chains/README.md)补入 **8轮、1,731个原路径、242,540,312字节**及留存重试。原29题13,977路径、119轮的归档保持原样；合计为 **15,708路径、127个原记录canonical轮次**，分开索引，不重复计入旧S2或未选中重试。
+
+两题终态8份请求/结果/评分/ACP和32份最终Skill文件与现有正式发布逐字节匹配；24份D/M/P JSONL通过解析检查。逐文件SHA256、原绝对路径、源文件未变证明及恢复工具均在独立补充目录中。未重跑或改评分；Druid保持FAIL @ S5，Syzkaller保持PASS @ S3。
+
+## 原29题批次内容
 
 - 13,977个留存文件，2,338,381,649字节；保留源文件SHA256与发布SHA256。
 - 119个按原final_summary记载的修复轮次：原始Skill、完整输入/候选包、留存Diagnosis/Momentum/Patcher产物、ACP/LLM、training row、原始评分及运行身份文件。
@@ -27,7 +33,7 @@
 
 ## 明确未补齐的内容
 
-1. **Druid当前S5与Syzkaller当前S3修复原件**未在此主机定位。现有正式发布结果可引用，但不能把没有的完整过程声称补齐。本机Windows Druid文件是S0，不拿来冒充S5。
+1. **已关闭：Druid当前S5与Syzkaller当前S3修复链原件缺口。** 两题现从原VM只读导出，见[两题8轮补充](recovered_two_task_chains/README.md)。原Windows S0和旧S2的历史范围说明仍保留，当前关联使用精确canonical原件。
 2. 本机另有Syzkaller旧S2导出，单独以`syzkaller_export/`保留，默认restore不选中。它不是当前S3，不能用旧S2重算或覆盖正式结果，未作为此次119轮的健康/计轮证据。
 3. Azure、Lab、Energy-market、Dynamic-object四题的S1未找到Patcher原始日志；只保留已有D/M文字产物、候选、评分和hash对应。其它115轮的D/M/P路径均已列出，但路径存在本身也不等于当时全部序列化模型输入都已留存。
 4. 独立最终任务文件仍按实际保留内容索引；没有outputs文件不自动判成模型未产出，也不从轨迹重造。未做每个任务交付要求的重新评分/全面复评。
@@ -98,5 +104,6 @@ python restore.py /path/to/new-evidence-directory --task data-to-d3
 | lab-unit-harmonization | S5 / 0.438 | 终态与最终Skill匹配 | [索引](task_index.json) / [轮次](rounds.json) |
 | energy-market-pricing | S5 / 0.0 | 终态与最终Skill匹配 | [索引](task_index.json) / [轮次](rounds.json) |
 | dynamic-object-aware-egomotion | S5 / 1.0 | 终态与最终Skill匹配 | [索引](task_index.json) / [轮次](rounds.json) |
-| syzkaller-ppdev-syzlang | S3 / 1.0 | 当前终态原件未找到 | [索引](task_index.json) / [轮次](rounds.json) |
-| fix-druid-loophole-cve | S5 / 0.0 | 当前终态原件未找到 | [索引](task_index.json) / [轮次](rounds.json) |
+| syzkaller-ppdev-syzlang | S3 / 1.0 | 原VM S1–S3及留存重试已补齐 | [索引](task_index.json) / [补充轮次](recovered_two_task_chains/rounds.json) |
+| fix-druid-loophole-cve | S5 / 0.0 | 原VM S1–S5及留存重试已补齐 | [索引](task_index.json) / [补充轮次](recovered_two_task_chains/rounds.json) |
+
