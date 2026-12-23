@@ -1,0 +1,119 @@
+Tool: terminal
+Result:
+python - <<'PY'
+import os
+import csv
+import numpy as np
+from obspy import UTCDateTime
+from obspy.signal.trigger import aic_simple, classic_sta_lta, trigger_onset
+DATA_DIR = '/root/data'
+OUT_CSV = '/root/results.csv'
+VP = 6.0
+VS = 3.5
+def _scale_trace(x: np.ndarray, target_maxabs: float = 1e-6) -> np.ndarray:
+    x = x.astype('float64', copy=False)
+    maxabs = float(np.max(np.abs(x))) if x.size else 0.0
+    if not np.isfinite(maxabs) or maxabs <= 0:
+        return x
+    if maxabs < target_maxabs:
+        scale = target_maxabs / maxabs
+        if scale > 1e20:
+            scale = 1e20
+        x = x * scale
+    return x
+def _aic_pick(sig: np.ndarray, start: int, end: int) -> int | None:
+    seg = sig[start:end]
+    if seg.size < 20:
+        return None
+    aic = aic_simple(seg)
+    return int(np.argmin(aic)) + start
+def pick_p(z: np.ndarray, dt: float, tP0: float) -> int | None:
+    sr = 1.0 / dt
+    sig = np.abs(z)
+    sta = max(1, int(round(0.1 * sr)))
+    lta = max(sta + 1, int(round(1.0 * sr)))
+    cft = classic_sta_lta(sig, sta, lta)
+    w_start = max(0, int(round((tP0 - 3.0) / dt)))
+    w_end = min(len(z), int(round((tP0 + 5.0) / dt)))
+    cand = [on for on, _off in trigger_onset(cft, 2.8, 1.8) if w_start <= on < w_end]
+    if cand:
+        on = min(cand, key=lambda i: abs(i * dt - tP0))
+        r_start = max(0, on - int(round(1.5 / dt)))
+        r_end = min(len(z), on + int(round(1.5 / dt)))
+        idx = _aic_pick(z, r_start, r_end)
+        idx = idx if idx is not None else on
+    else:
+        r_start = max(0, int(round((tP0 - 2.0) / dt)))
+        r_end = min(len(z), int(round((tP0 + 4.0) / dt)))
+        idx = _aic_pick(z, r_start, r_end)
+    if idx is None:
+        return None
+    # If things went off the rails, snap back to predicted time.
+    if abs(idx * dt - tP0) > 2.0:
+        idx = int(round(tP0 / dt))
+    return int(np.clip(idx, 0, len(z) - 1))
+def pick_s(x: np.ndarray, dt: float, p_idx: int, tS0: float) -> int | None:
+    sr = 1.0 / dt
+    e = x[:, 0]
+    n = x[:, 1]
+    z = x[:, 2]
+    h = np.sqrt(e * e + n * n)
+    sig = h if float(np.std(h)) > 1e-12 else np.abs(z)
+    sta = max(1, int(round(0.3 * sr)))
+    lta = max(sta + 1, int(round(3.0 * sr)))
+    cft = classic_sta_lta(sig, sta, lta)
+    start = max(int(round((tS0 - 2.0) / dt)), p_idx + int(round(0.05 / dt)))
+    end = min(len(sig), int(round((tS0 + 15.0) / dt)))
+    if end <= start + 10:
+        return None
+    cand = [on for on, _off in trigger_onset(cft, 2.5, 1.5) if start <= on < end]
+    if cand:
+        on = min(cand, key=lambda i: abs(i * dt - tS0))
+    else:
+        win = cft[start:end]
+        if float(win.max()) < 2.0:
+            return None
+        on = int(np.argmax(win)) + start
+    r_start = max(0, on - int(round(2.0 / dt)))
+    r_end = min(len(sig), on + int(round(2.0 / dt)))
+    ref = _aic_pick(sig, r_start, r_end)
+    s_idx = int(ref) if ref is not None else int(on)
+    if s_idx <= p_idx:
+        s_idx = int(on)
+    if abs(s_idx * dt - tS0) > 5.0:
+        return None
+    return int(np.clip(s_idx, 0, len(sig) - 1))
+rows = []
+for file_name in sorted(os.listdir(DATA_DIR)):
+    if not file_name.endswith('.npz'):
+        continue
+    npz = np.load(os.path.join(DATA_DIR, file_name), allow_pickle=True)
+    x = _scale_trace(npz['data'])
+    dt = float(npz['dt'])
+    origin_offset = float(UTCDateTime(str(npz['event_time'])) - UTCDateTime(str(npz['start_time'])))
+    dist_km = float(npz['distance_km'])
+    tP0 = origin_offset + dist_km / VP
+    tS0 = origin_offset + dist_km / VS
+    p_idx = pick_p(x[:, 2], dt, tP0)
+    if p_idx is not None:
+        rows.append((file_name, 'P', int(p_idx)))
+        s_idx = pick_s(x, dt, int(p_idx), tS0)
+        if s_idx is not None:
+            rows.append((file_name, 'S', int(s_idx)))
+with open(OUT_CSV, 'w', newline='') as f:
+    w = csv.writer(f)
+    w.writerow(['file_name', 'phase', 'pick_idx'])
+    w.writerows(rows)
+print('wrote', OUT_CSV, 'rows', len(rows))
+# quick sanity
+files = {fn for fn in os.listdir(DATA_DIR) if fn.endswith('.npz')}
+bad = [r[0] for r in rows if r[0] not in files]
+print('bad filenames', len(bad))
+PY
+wrote /root/results.csv rows 196
+bad filenames 0
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

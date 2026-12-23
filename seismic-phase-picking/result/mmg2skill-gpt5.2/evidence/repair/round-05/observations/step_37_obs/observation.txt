@@ -1,0 +1,145 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta, trigger_onset, aic_simple
+from obspy.signal.filter import bandpass
+files=sorted(glob.glob('/root/data/*.npz'))
+Vs_prior=2.8
+Vp_prior=5.0
+def preprocess(x, fs, f1=1.0, f2=20.0):
+    x=x.astype(np.float64)
+    x=x-x.mean()
+    if x.std()==0:
+        return None
+    x=bandpass(x,f1,f2,df=fs,corners=2,zerophase=True)
+    s=x.std()
+    if s==0 or not np.isfinite(s):
+        return None
+    return x/s
+def pick_p(data, dt, origin_idx, snr):
+    fs=1/dt
+    snr=np.array(snr,dtype=float)
+    order=list(np.argsort(np.nan_to_num(snr,nan=-np.inf))[::-1])
+    for ci in order:
+        x=preprocess(data[:,ci],fs)
+        if x is None:
+            continue
+        sta=int(0.2*fs); lta=int(2.0*fs)
+        cf=classic_sta_lta(x,sta,lta)
+        n0=max(lta,int(origin_idx-30*fs))
+        n1=max(n0+1,int(origin_idx-1*fs))
+        noise=cf[n0:n1]
+        mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+        thr=max(2.0, mu+5*sig)
+        off=max(1.2, mu+2.5*sig)
+        s0=max(lta,int(origin_idx+0.05*fs))
+        s1=min(len(x)-1,int(origin_idx+30*fs))
+        trig=trigger_onset(cf[s0:s1],thr,off)
+        if len(trig):
+            onset=s0+int(trig[0,0])
+        else:
+            onset=s0+int(np.argmax(cf[s0:s1]))
+        # small AIC refine
+        r0=max(0,onset-int(0.8*fs)); r1=min(len(x),onset+int(1.2*fs))
+        seg=x[r0:r1]
+        if len(seg)>50:
+            a=aic_simple(seg)
+            m=5
+            j=int(np.argmin(a[m:-m]))+m
+            cand=r0+j
+            if abs(cand-onset)<=int(0.5*fs):
+                onset=cand
+        return onset
+    return None
+def pick_s(data, dt, origin_idx, p_idx, dist_km, dep_km, channels):
+    fs=1/dt
+    n=data.shape[0]
+    R=(dist_km**2+dep_km**2)**0.5
+    pred_s=origin_idx + (R/Vs_prior)/dt
+    # build horizontal magnitude if possible
+    chs=[c.strip() for c in str(channels).split(',')]
+    # map N/E indices
+    idxN=idxE=None
+    for i,ch in enumerate(chs[:3]):
+        if ch.endswith('N'): idxN=i
+        if ch.endswith('E'): idxE=i
+    h=None
+    if idxN is not None and idxE is not None and data[:,idxN].std()!=0 and data[:,idxE].std()!=0:
+        h=np.sqrt(data[:,idxN].astype(np.float64)**2 + data[:,idxE].astype(np.float64)**2)
+    else:
+        # fallback: use most energetic component not obviously dead
+        std=data.std(axis=0)
+        ci=int(std.argmax())
+        h=data[:,ci]
+    x=preprocess(h,fs)
+    if x is None:
+        return None
+    sta=int(0.4*fs); lta=int(4.0*fs)
+    if lta<=sta+1:
+        lta=sta+2
+    cf=classic_sta_lta(x,sta,lta)
+    # noise stats from pre-origin
+    n0=max(lta,int(origin_idx-30*fs))
+    n1=max(n0+1,int(origin_idx-1*fs))
+    noise=cf[n0:n1]
+    mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+    thr=max(2.0, mu+6*sig)
+    off=max(1.2, mu+3*sig)
+    min_sep=int(0.2*fs)
+    s0=max(lta, int(origin_idx+0.2*fs))
+    if p_idx is not None:
+        s0=max(s0, int(p_idx+min_sep))
+    # window around predicted S, but wide
+    win_pre=int(15*fs); win_post=int(25*fs)
+    s0=max(s0, int(pred_s-win_pre))
+    s1=min(n-1, int(pred_s+win_post))
+    if s1<=s0+10:
+        return None
+    trig=trigger_onset(cf[s0:s1],thr,off)
+    if len(trig):
+        onset=s0+int(trig[0,0])
+    else:
+        onset=s0+int(np.argmax(cf[s0:s1]))
+    # constrain after P
+    if p_idx is not None and onset<=p_idx+min_sep:
+        onset=p_idx+min_sep
+    return onset
+R_list=[]; tp_list=[]; ts_list=[]; bad_sp=0
+for fn in files:
+    z=np.load(fn, allow_pickle=True)
+    data=z['data']
+    dt=float(z['dt'])
+    start=UTCDateTime(str(z['start_time']))
+    origin=UTCDateTime(str(z['event_time']))
+    origin_idx=(origin-start)/dt
+    dist=float(z['distance_km']); dep=float(z['event_depth_km'])
+    p_idx=pick_p(data,dt,origin_idx,z['snr'])
+    s_idx=pick_s(data,dt,origin_idx,p_idx,dist,dep,z['channels'])
+    R=(dist**2+dep**2)**0.5
+    if p_idx is not None:
+        tp_list.append((p_idx-origin_idx)*dt)
+        R_list.append(R)
+    if s_idx is not None:
+        ts_list.append((s_idx-origin_idx)*dt)
+    if p_idx is not None and s_idx is not None and s_idx<=p_idx:
+        bad_sp+=1
+R_arr=np.array(R_list)
+tp=np.array(tp_list)
+ts=np.array(ts_list)
+print('P count',len(tp),'S count',len(ts),'bad S<=P',bad_sp)
+print('tp median',np.median(tp),'min',tp.min(),'max',tp.max())
+print('ts median',np.median(ts),'min',ts.min(),'max',ts.max())
+print('corr R-tp',np.corrcoef(R_arr,tp)[0,1])
+# for S correlation need align lengths; skip
+PY
+P count 100 S count 100 bad S<=P 0
+tp median 3.165 min -0.02 max 29.29
+ts median 3.83 min 0.2 max 33.54
+corr R-tp 0.5807731738860253
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

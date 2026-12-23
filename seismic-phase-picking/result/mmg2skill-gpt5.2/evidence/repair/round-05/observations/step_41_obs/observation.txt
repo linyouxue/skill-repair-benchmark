@@ -1,0 +1,117 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta, trigger_onset
+from obspy.signal.filter import bandpass
+files=sorted(glob.glob('/root/data/*.npz'))
+def run(Vp_prior, Vs_prior):
+    def preprocess(x, fs, f1=1.0, f2=20.0):
+        x=x.astype(np.float64)
+        x=x-x.mean()
+        if x.std()==0:
+            return None
+        x=bandpass(x,f1,f2,df=fs,corners=2,zerophase=True)
+        s=x.std()
+        if s==0 or not np.isfinite(s):
+            return None
+        return x/s
+    def pick_phase_cf(cf, lo, hi, pred, on, off, fs):
+        if hi<=lo+10:
+            return None
+        seg=cf[lo:hi]
+        trig=trigger_onset(seg,on,off)
+        if len(trig):
+            onsets=lo+trig[:,0]
+            j=int(np.argmin(np.abs(onsets-pred)))
+            return int(onsets[j])
+        w=int(5*fs)
+        lo2=max(lo,int(pred-w))
+        hi2=min(hi,int(pred+w))
+        if hi2<=lo2+10:
+            lo2,hi2=lo,hi
+        return int(lo2+np.argmax(cf[lo2:hi2]))
+    Vp=[]; Vs=[]
+    for fn in files:
+        z=np.load(fn, allow_pickle=True)
+        data=z['data']
+        dt=float(z['dt']); fs=1/dt
+        start=UTCDateTime(str(z['start_time']))
+        origin=UTCDateTime(str(z['event_time']))
+        origin_idx=(origin-start)/dt
+        dist=float(z['distance_km']); dep=float(z['event_depth_km'])
+        R=(dist**2+dep**2)**0.5
+        pred_p=origin_idx+(R/Vp_prior)/dt
+        pred_s=origin_idx+(R/Vs_prior)/dt
+        snr=np.array(z['snr'],dtype=float)
+        order=list(np.argsort(np.nan_to_num(snr,nan=-np.inf))[::-1])
+        p_idx=None
+        for ci in order:
+            x=preprocess(data[:,ci],fs)
+            if x is None:
+                continue
+            sta=int(0.2*fs); lta=int(2.0*fs)
+            cf=classic_sta_lta(x,sta,lta)
+            n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs)) )
+            noise=cf[n0:n1]
+            mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+            on=max(2.0, mu+5*sig)
+            off=max(1.2, mu+2.5*sig)
+            s0=max(lta,int(origin_idx+0.05*fs))
+            s1=min(len(x)-1,int(origin_idx+30*fs))
+            p_idx=pick_phase_cf(cf,s0,s1,pred_p,on,off,fs)
+            break
+        if p_idx is not None:
+            tp=(p_idx-origin_idx)*dt
+            if tp>0.05:
+                vp=R/tp
+                if 2<vp<8:
+                    Vp.append(vp)
+        # S
+        chs=[c.strip() for c in str(z['channels']).split(',')]
+        idxN=idxE=None
+        for i,ch in enumerate(chs[:3]):
+            if ch.endswith('N'): idxN=i
+            if ch.endswith('E'): idxE=i
+        if idxN is not None and idxE is not None and data[:,idxN].std()!=0 and data[:,idxE].std()!=0:
+            h=np.sqrt(data[:,idxN].astype(np.float64)**2 + data[:,idxE].astype(np.float64)**2)
+        else:
+            std=data.std(axis=0)
+            h=data[:,int(std.argmax())]
+        x=preprocess(h,fs)
+        if x is None:
+            continue
+        sta=int(0.4*fs); lta=int(4.0*fs)
+        cf=classic_sta_lta(x,sta,lta)
+        n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs))
+        noise=cf[n0:n1]
+        mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+        on=max(2.0, mu+6*sig)
+        off=max(1.2, mu+3*sig)
+        s0=max(lta,int(origin_idx+0.2*fs))
+        if p_idx is not None:
+            s0=max(s0,int(p_idx+0.2*fs))
+        s0=max(s0,int(pred_s-15*fs))
+        s1=min(len(x)-1,int(pred_s+25*fs))
+        s_idx=pick_phase_cf(cf,s0,s1,pred_s,on,off,fs)
+        if p_idx is not None and s_idx is not None:
+            ts=(s_idx-origin_idx)*dt
+            if ts>tp+0.1:
+                vs=R/ts
+                if 1<vs<5:
+                    Vs.append(vs)
+    return np.array(Vp), np.array(Vs)
+Vp0, Vs0 = run(5.0,2.8)
+print('implied Vp n',len(Vp0),'median',np.median(Vp0), 'p10/p90',np.percentile(Vp0,[10,90]))
+print('implied Vs n',len(Vs0),'median',np.median(Vs0), 'p10/p90',np.percentile(Vs0,[10,90]))
+print('ratio',np.median(Vp0)/np.median(Vs0))
+PY
+implied Vp n 99 median 4.897325077482213 p10/p90 [3.23352223 5.7853503 ]
+implied Vs n 95 median 3.0914194364489003 p10/p90 [2.45787319 4.41555725]
+ratio 1.5841671368631067
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

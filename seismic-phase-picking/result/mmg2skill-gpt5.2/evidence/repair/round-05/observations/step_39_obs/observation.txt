@@ -1,0 +1,127 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta, trigger_onset
+from obspy.signal.filter import bandpass
+files=sorted(glob.glob('/root/data/*.npz'))
+Vp_prior=5.0
+Vs_prior=2.8
+def preprocess(x, fs, f1=1.0, f2=20.0):
+    x=x.astype(np.float64)
+    x=x-x.mean()
+    if x.std()==0:
+        return None
+    x=bandpass(x,f1,f2,df=fs,corners=2,zerophase=True)
+    s=x.std()
+    if s==0 or not np.isfinite(s):
+        return None
+    return x/s
+def pick_phase_cf(cf, search_lo, search_hi, pred_idx, on, off):
+    if search_hi<=search_lo+10:
+        return None
+    seg=cf[search_lo:search_hi]
+    trig=trigger_onset(seg,on,off)
+    if len(trig):
+        onsets=search_lo+trig[:,0]
+        # choose nearest to predicted
+        j=int(np.argmin(np.abs(onsets - pred_idx)))
+        return int(onsets[j])
+    # fallback: choose max cf closest to pred
+    # take argmax in a smaller neighborhood around pred
+    w=int(5*100)  # assumes 100Hz, just for fallback size
+    lo=max(search_lo, int(pred_idx-w))
+    hi=min(search_hi, int(pred_idx+w))
+    if hi<=lo+10:
+        lo,hi=search_lo,search_hi
+    return int(lo + np.argmax(cf[lo:hi]))
+def pick_p(z):
+    data=z['data']
+    dt=float(z['dt']); fs=1/dt
+    start=UTCDateTime(str(z['start_time']))
+    origin=UTCDateTime(str(z['event_time']))
+    origin_idx=(origin-start)/dt
+    dist=float(z['distance_km']); dep=float(z['event_depth_km'])
+    R=(dist**2+dep**2)**0.5
+    pred_p=origin_idx + (R/Vp_prior)/dt
+    snr=np.array(z['snr'],dtype=float)
+    order=list(np.argsort(np.nan_to_num(snr,nan=-np.inf))[::-1])
+    for ci in order:
+        x=preprocess(data[:,ci],fs)
+        if x is None:
+            continue
+        sta=int(0.2*fs); lta=int(2.0*fs)
+        cf=classic_sta_lta(x,sta,lta)
+        # noise stats
+        n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs))
+        noise=cf[n0:n1]
+        mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+        on=max(2.0, mu+5*sig)
+        off=max(1.2, mu+2.5*sig)
+        s0=max(lta,int(origin_idx+0.05*fs))
+        s1=min(len(x)-1,int(origin_idx+30*fs))
+        onset=pick_phase_cf(cf,s0,s1,pred_p,on,off)
+        return onset, origin_idx, R
+    return None, origin_idx, R
+def pick_s(z, p_idx, origin_idx, R):
+    data=z['data']
+    dt=float(z['dt']); fs=1/dt
+    pred_s=origin_idx + (R/Vs_prior)/dt
+    chs=[c.strip() for c in str(z['channels']).split(',')]
+    idxN=idxE=None
+    for i,ch in enumerate(chs[:3]):
+        if ch.endswith('N'): idxN=i
+        if ch.endswith('E'): idxE=i
+    if idxN is not None and idxE is not None and data[:,idxN].std()!=0 and data[:,idxE].std()!=0:
+        h=np.sqrt(data[:,idxN].astype(np.float64)**2 + data[:,idxE].astype(np.float64)**2)
+    else:
+        std=data.std(axis=0)
+        ci=int(std.argmax())
+        h=data[:,ci]
+    x=preprocess(h,fs)
+    if x is None:
+        return None
+    sta=int(0.4*fs); lta=int(4.0*fs)
+    cf=classic_sta_lta(x,sta,lta)
+    n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs))
+    noise=cf[n0:n1]
+    mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+    on=max(2.0, mu+6*sig)
+    off=max(1.2, mu+3*sig)
+    s0=max(lta,int(origin_idx+0.2*fs))
+    if p_idx is not None:
+        s0=max(s0,int(p_idx+0.2*fs))
+    s0=max(s0,int(pred_s-15*fs))
+    s1=min(len(x)-1,int(pred_s+25*fs))
+    onset=pick_phase_cf(cf,s0,s1,pred_s,on,off)
+    if p_idx is not None and onset<=p_idx+0.2*fs:
+        onset=int(p_idx+0.2*fs)
+    return onset
+R_list=[]; tp_list=[]; ts_list=[]
+for fn in files:
+    z=np.load(fn, allow_pickle=True)
+    p_idx, origin_idx, R = pick_p(z)
+    s_idx = pick_s(z,p_idx,origin_idx,R)
+    R_list.append(R)
+    tp_list.append((p_idx-origin_idx)*0.01 if p_idx is not None else np.nan)
+    ts_list.append((s_idx-origin_idx)*0.01 if s_idx is not None else np.nan)
+R_arr=np.array(R_list)
+tp=np.array(tp_list)
+ts=np.array(ts_list)
+print('tp nan',np.isnan(tp).sum(),'ts nan',np.isnan(ts).sum())
+print('tp<0',np.sum(tp<0))
+print('corr R-tp',np.corrcoef(R_arr[~np.isnan(tp)],tp[~np.isnan(tp)])[0,1])
+print('corr R-ts',np.corrcoef(R_arr[~np.isnan(ts)],ts[~np.isnan(ts)])[0,1])
+print('S<=P',np.sum((~np.isnan(tp)) & (~np.isnan(ts)) & (ts<=tp)))
+PY
+tp nan 0 ts nan 0
+tp<0 0
+corr R-tp 0.9496859235599883
+corr R-ts 0.9630971969002604
+S<=P 0
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0
