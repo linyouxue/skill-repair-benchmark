@@ -8,8 +8,8 @@
 | [diagnosis](diagnosis/README.md) | 原题输入、GPT-5.2 原 Skill 运行轨迹和允许反馈 |
 | [evaluation](evaluation/README.md) | 四组测试、逐组导出入口和接入说明 |
 | [verifier](verifier/) | 原题评分材料和测试组逐项正确率实现 |
-| [result](result/README.md) | 原题历史运行索引 |
-| [evaluation/results](evaluation/results/README.md) | 四组模型成绩的记录状态 |
+| [result](result/README.md) | 修复组运行证据与冻结 Skill |
+| [evaluation/results](evaluation/results/README.md) | 四组逐次轨迹及 Baseline、Manual、SkillHone、MMG2Skill 成绩 |
 | [source](source/README.md) | CEED 冻结版本、逐条来源和人工标注说明 |
 
 ## 训练与泛化测试

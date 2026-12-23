@@ -1,0 +1,122 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob, math, statistics
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta
+from scipy.signal import butter, filtfilt
+VP=6.0
+VS=3.0
+def robust_bandpass(x, fs, f1=0.5, f2=15.0, order=3):
+    x=np.asarray(x, dtype=float)
+    if not np.isfinite(x).all():
+        x=np.nan_to_num(x)
+    if np.std(x)==0:
+        return np.zeros_like(x)
+    nyq=0.5*fs
+    b,a=butter(order,[f1/nyq,min(f2,nyq*0.99)/nyq],btype='band')
+    return filtfilt(b,a,x)
+def sta_lta_cf(seg, fs, sta_s, lta_s):
+    sta=max(int(round(sta_s*fs)),1)
+    lta=max(int(round(lta_s*fs)),sta+1)
+    cf=classic_sta_lta(seg,sta,lta)
+    return np.nan_to_num(cf, nan=0.0, posinf=0.0, neginf=0.0), lta
+def pick_from_cf(cf, lta, start_local, thr):
+    start_local=max(start_local,lta)
+    if start_local>=len(cf):
+        return None,0.0
+    above=np.where(cf[start_local:]>thr)[0]
+    if len(above):
+        i=start_local+above[0]
+        return i,float(cf[i])
+    i=int(np.argmax(cf[start_local:]))+start_local
+    return i,float(cf[i])
+def map_components(data, channels):
+    std=np.std(data,axis=0)
+    maxstd=float(std.max())
+    usable=std>max(maxstd*1e-3, 0.0)
+    z_idx=None
+    if channels and len(channels)==3:
+        ends=[c.strip().upper()[-1] if c.strip() else '' for c in channels]
+        if 'Z' in ends:
+            zi=ends.index('Z')
+            if usable[zi]:
+                z_idx=zi
+    if z_idx is None:
+        z_idx=int(np.argmax(std))
+    others=[i for i in range(3) if i!=z_idx and usable[i]]
+    others=sorted(others,key=lambda i: std[i], reverse=True)
+    if len(others)>=2:
+        h1,h2=others[:2]
+    elif len(others)==1:
+        h1,h2=others[0],None
+    else:
+        h1,h2=None,None
+    return z_idx,h1,h2
+files=sorted(glob.glob('/root/data/*.npz'))
+Pdiff=[]; Sdiff=[]
+Ptimes=[]; Stimes=[]
+for f in files:
+ z=np.load(f)
+ data=z['data']; dt=float(z['dt']); fs=1/dt
+ start=UTCDateTime(str(z['start_time'])); evt=UTCDateTime(str(z['event_time']))
+ t0=float(evt-start)
+ r=float(z['distance_km']); depth=float(z['event_depth_km'])
+ dh=math.sqrt(r*r+depth*depth)
+ predP=t0+dh/VP
+ predS=t0+dh/VS
+ predP_idx=int(round(predP/dt))
+ predS_idx=int(round(predS/dt))
+ n=data.shape[0]
+ # filter
+ F=[robust_bandpass(data[:,i],fs) for i in range(3)]
+ # P window around predP
+ preP,postP=6.0,6.0
+ w0=max(0,int(round((predP-preP)/dt))); w1=min(n,int(round((predP+postP)/dt)))
+ p_cands=[]
+ for i in range(3):
+  seg=F[i][w0:w1]
+  cf,lta=sta_lta_cf(seg,fs,0.1,1.0)
+  idx,score=pick_from_cf(cf,lta,0,3.0)
+  if idx is None:
+   continue
+  pick=w0+idx
+  p_cands.append((abs(pick-predP_idx),-score,pick))
+ if p_cands:
+  p_cands.sort(); p_pick=p_cands[0][2]
+ else:
+  p_pick=predP_idx
+ if abs(p_pick-predP_idx)>int(round(1.5/dt)):
+  p_pick=predP_idx
+ # S window around predS with prebuffer
+ z_idx,h1,h2=map_components(data,str(z['channels']).split(','))
+ if h1 is None and h2 is None:
+  H=F[z_idx]
+ elif h2 is None:
+  H=np.abs(F[h1])
+ else:
+  H=np.sqrt(F[h1]**2+F[h2]**2)
+ preS,postS=10.0,15.0
+ sw0=max(0,int(round((predS-preS)/dt))); sw1=min(n,int(round((predS+postS)/dt))) )
+ seg=H[sw0:sw1]
+ cf,lta=sta_lta_cf(seg,fs,0.3,2.0)
+ min_sep=0.2
+ start_local=int(round((p_pick*dt+min_sep - sw0*dt)/dt))
+ idx,score=pick_from_cf(cf,lta,start_local,3.0)
+ s_pick=sw0+idx if idx is not None else predS_idx
+ if s_pick<=p_pick:
+  s_pick=max(p_pick+int(round(min_sep/dt)), predS_idx)
+ Ptimes.append(p_pick*dt); Stimes.append(s_pick*dt)
+ Pdiff.append((p_pick-predP_idx)*dt); Sdiff.append((s_pick-predS_idx)*dt)
+print('Pdiff median',statistics.median(Pdiff),'min',min(Pdiff),'max',max(Pdiff)) )
+print('Sdiff median',statistics.median(Sdiff),'min',min(Sdiff),'max',max(Sdiff)) )
+print('Stime median',statistics.median(Stimes),'range',min(Stimes),max(Stimes))
+PY
+Pdiff median 0.0 min -1.47 max 0.86
+Sdiff median -1.245 min -8.0 max 12.700000000000001
+Stime median 60.155 range 59.69 74.57000000000001
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

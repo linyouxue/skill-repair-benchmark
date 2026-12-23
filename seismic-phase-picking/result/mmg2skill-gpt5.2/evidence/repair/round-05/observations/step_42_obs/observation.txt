@@ -1,0 +1,122 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta, trigger_onset
+from obspy.signal.filter import bandpass
+files=sorted(glob.glob('/root/data/*.npz'))
+def preprocess(x, fs, f1=1.0, f2=20.0):
+    x=x.astype(np.float64)
+    x=x-x.mean()
+    if x.std()==0:
+        return None
+    x=bandpass(x,f1,f2,df=fs,corners=2,zerophase=True)
+    s=x.std()
+    if s==0 or not np.isfinite(s):
+        return None
+    return x/s
+def pick_phase_cf(cf, lo, hi, pred, on, off, fs):
+    if hi<=lo+10:
+        return None
+    seg=cf[lo:hi]
+    trig=trigger_onset(seg,on,off)
+    if len(trig):
+        onsets=lo+trig[:,0]
+        j=int(np.argmin(np.abs(onsets-pred)))
+        return int(onsets[j])
+    w=int(5*fs)
+    lo2=max(lo,int(pred-w)); hi2=min(hi,int(pred+w))
+    if hi2<=lo2+10:
+        lo2,hi2=lo,hi
+    return int(lo2+np.argmax(cf[lo2:hi2]))
+def run(Vp_prior, Vs_prior):
+    Vp=[]; Vs=[]; pres=[]; sres=[]
+    for fn in files:
+        z=np.load(fn, allow_pickle=True)
+        data=z['data']
+        dt=float(z['dt']); fs=1/dt
+        start=UTCDateTime(str(z['start_time']))
+        origin=UTCDateTime(str(z['event_time']))
+        origin_idx=(origin-start)/dt
+        dist=float(z['distance_km']); dep=float(z['event_depth_km'])
+        R=(dist**2+dep**2)**0.5
+        pred_p=origin_idx+(R/Vp_prior)/dt
+        pred_s=origin_idx+(R/Vs_prior)/dt
+        snr=np.array(z['snr'],dtype=float)
+        order=list(np.argsort(np.nan_to_num(snr,nan=-np.inf))[::-1])
+        p_idx=None
+        for ci in order:
+            x=preprocess(data[:,ci],fs)
+            if x is None:
+                continue
+            sta=int(0.2*fs); lta=int(2.0*fs)
+            cf=classic_sta_lta(x,sta,lta)
+            n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs)) )
+            noise=cf[n0:n1]
+            mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+            on=max(2.0, mu+5*sig)
+            off=max(1.2, mu+2.5*sig)
+            s0=max(lta,int(origin_idx+0.05*fs))
+            s1=min(len(x)-1,int(origin_idx+30*fs))
+            p_idx=pick_phase_cf(cf,s0,s1,pred_p,on,off,fs)
+            break
+        if p_idx is None:
+            continue
+        tp=(p_idx-origin_idx)*dt
+        pres.append((p_idx-pred_p)*dt)
+        if tp>0.05:
+            vp=R/tp
+            if 2<vp<8:
+                Vp.append(vp)
+        # S
+        chs=[c.strip() for c in str(z['channels']).split(',')]
+        idxN=idxE=None
+        for i,ch in enumerate(chs[:3]):
+            if ch.endswith('N'): idxN=i
+            if ch.endswith('E'): idxE=i
+        if idxN is not None and idxE is not None and data[:,idxN].std()!=0 and data[:,idxE].std()!=0:
+            h=np.sqrt(data[:,idxN].astype(np.float64)**2 + data[:,idxE].astype(np.float64)**2)
+        else:
+            std=data.std(axis=0)
+            h=data[:,int(std.argmax())]
+        x=preprocess(h,fs)
+        if x is None:
+            continue
+        sta=int(0.4*fs); lta=int(4.0*fs)
+        cf=classic_sta_lta(x,sta,lta)
+        n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs))
+        noise=cf[n0:n1]
+        mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+        on=max(2.0, mu+6*sig)
+        off=max(1.2, mu+3*sig)
+        s0=max(lta,int(origin_idx+0.2*fs))
+        s0=max(s0,int(p_idx+0.2*fs))
+        s0=max(s0,int(pred_s-15*fs))
+        s1=min(len(x)-1,int(pred_s+25*fs))
+        s_idx=pick_phase_cf(cf,s0,s1,pred_s,on,off,fs)
+        if s_idx is None:
+            continue
+        sres.append((s_idx-pred_s)*dt)
+        ts=(s_idx-origin_idx)*dt
+        if ts>tp+0.1:
+            vs=R/ts
+            if 1<vs<5:
+                Vs.append(vs)
+    return np.array(Vp), np.array(Vs), np.array(pres), np.array(sres)
+Vp1, Vs1, pres1, sres1 = run(5.0,2.8)
+Vp2, Vs2, pres2, sres2 = run(np.median(Vp1), np.median(Vs1))
+print('iter1 Vp',np.median(Vp1),'Vs',np.median(Vs1),'ratio',np.median(Vp1)/np.median(Vs1))
+print('iter2 Vp',np.median(Vp2),'Vs',np.median(Vs2),'ratio',np.median(Vp2)/np.median(Vs2))
+print('iter1 residual medians',np.median(pres1),np.median(sres1))
+print('iter2 residual medians',np.median(pres2),np.median(sres2))
+PY
+iter1 Vp 4.897325077482213 Vs 3.0914194364489003 ratio 1.5841671368631067
+iter2 Vp 4.8897392625986695 Vs 3.125101025779019 ratio 1.5646659811196872
+iter1 residual medians 0.04055839261493475 -0.45697393147806
+iter2 residual medians 0.020470285537412564 -0.07740052957068201
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

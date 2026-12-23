@@ -1,0 +1,174 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import os, glob, csv
+import numpy as np
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta, trigger_onset
+from obspy.signal.filter import bandpass
+DATA_DIR = '/root/data'
+OUT_CSV = '/root/results.csv'
+# Velocity priors (km/s) used only as soft ranking within trigger candidates
+VP_PRIOR = 5.0
+VS_PRIOR = 2.9
+def preprocess(x: np.ndarray, fs: float, f1: float = 1.0, f2: float = 20.0):
+    x = np.asarray(x, dtype=np.float64)
+    x = x - np.mean(x)
+    if not np.isfinite(x).all():
+        x = np.nan_to_num(x)
+    if float(np.std(x)) == 0.0:
+        return None
+    x = bandpass(x, f1, f2, df=fs, corners=2, zerophase=True)
+    s = float(np.std(x))
+    if s == 0.0 or not np.isfinite(s):
+        return None
+    return x / s
+def pick_phase_cf(cf: np.ndarray, lo: int, hi: int, pred: float, on: float, off: float, fs: float):
+    lo = int(max(0, lo))
+    hi = int(min(len(cf), hi))
+    if hi <= lo + 10:
+        return None
+    seg = cf[lo:hi]
+    trig = trigger_onset(seg, on, off)
+    if len(trig):
+        onsets = lo + trig[:, 0]
+        j = int(np.argmin(np.abs(onsets.astype(float) - float(pred))))
+        return int(onsets[j])
+    # Fallback: use maximum CF near the prediction
+    w = int(round(5.0 * fs))
+    lo2 = max(lo, int(pred) - w)
+    hi2 = min(hi, int(pred) + w)
+    if hi2 <= lo2 + 10:
+        lo2, hi2 = lo, hi
+    return int(lo2 + np.argmax(cf[lo2:hi2]))
+def horizontal_signal(data: np.ndarray, channels: list[str]):
+    # Prefer N/E components when available; fall back to 1/2 components; else max-std
+    idx = []
+    for i, ch in enumerate(channels[:3]):
+        if not ch:
+            continue
+        last = ch[-1]
+        if last in ('N', 'E', '1', '2') and float(np.std(data[:, i])) != 0.0:
+            idx.append(i)
+    if len(idx) >= 2:
+        idx = sorted(idx, key=lambda i: float(np.std(data[:, i])), reverse=True)[:2]
+        return np.sqrt(data[:, idx[0]].astype(np.float64) ** 2 + data[:, idx[1]].astype(np.float64) ** 2)
+    if len(idx) == 1:
+        return data[:, idx[0]]
+    std = data.std(axis=0)
+    return data[:, int(np.argmax(std))]
+def pick_p_s(z):
+    data = z['data']
+    dt = float(z['dt'])
+    fs = 1.0 / dt
+    n = data.shape[0]
+    start = UTCDateTime(str(z['start_time']))
+    origin = UTCDateTime(str(z['event_time']))
+    origin_idx = (origin - start) / dt
+    dist = float(z['distance_km'])
+    dep = float(z['event_depth_km'])
+    R = float((dist ** 2 + dep ** 2) ** 0.5)
+    pred_p = origin_idx + (R / VP_PRIOR) / dt
+    pred_s = origin_idx + (R / VS_PRIOR) / dt
+    # ---- P pick: choose best component by SNR (fallback to std) ----
+    snr = np.array(z['snr'], dtype=float)
+    if np.all(~np.isfinite(snr)):
+        order = list(np.argsort(data.std(axis=0))[::-1])
+    else:
+        order = list(np.argsort(np.nan_to_num(snr, nan=-np.inf))[::-1])
+    p_idx = None
+    for ci in order:
+        x = preprocess(data[:, int(ci)], fs)
+        if x is None:
+            continue
+        sta = int(round(0.2 * fs))
+        lta = int(round(2.0 * fs))
+        lta = max(lta, sta + 2)
+        cf = classic_sta_lta(x, sta, lta)
+        n0 = max(lta, int(origin_idx - 30 * fs))
+        n1 = max(n0 + 1, int(origin_idx - 1 * fs))
+        noise = cf[n0:n1]
+        mu = float(np.nanmean(noise))
+        sig = float(np.nanstd(noise))
+        on = max(2.0, mu + 5.0 * sig)
+        off = max(1.2, mu + 2.5 * sig)
+        s0 = max(lta, int(origin_idx + 0.05 * fs))
+        s1 = min(n - 1, int(origin_idx + 30.0 * fs))
+        p_idx = pick_phase_cf(cf, s0, s1, pred_p, on, off, fs)
+        break
+    if p_idx is None:
+        return None, None
+    p_idx = int(np.clip(p_idx, 0, n - 1))
+    # ---- S pick ----
+    channels = [c.strip() for c in str(z['channels']).split(',')]
+    while len(channels) < 3:
+        channels.append('')
+    hsig = horizontal_signal(data, channels)
+    x = preprocess(hsig, fs)
+    if x is None:
+        return p_idx, None
+    sta = int(round(0.4 * fs))
+    lta = int(round(4.0 * fs))
+    lta = max(lta, sta + 2)
+    cf = classic_sta_lta(x, sta, lta)
+    n0 = max(lta, int(origin_idx - 30 * fs))
+    n1 = max(n0 + 1, int(origin_idx - 1 * fs))
+    noise = cf[n0:n1]
+    mu = float(np.nanmean(noise))
+    sig = float(np.nanstd(noise))
+    on = max(2.0, mu + 6.0 * sig)
+    off = max(1.2, mu + 3.0 * sig)
+    min_sep = int(round(0.2 * fs))
+    s0 = max(lta, int(origin_idx + 0.2 * fs), p_idx + min_sep)
+    s0 = max(s0, int(pred_s - 15.0 * fs))
+    s1 = min(n - 1, int(pred_s + 25.0 * fs))
+    s_idx = pick_phase_cf(cf, s0, s1, pred_s, on, off, fs)
+    if s_idx is None:
+        return p_idx, None
+    s_idx = int(np.clip(s_idx, 0, n - 1))
+    if s_idx <= p_idx + min_sep:
+        s_idx = int(np.clip(p_idx + min_sep, 0, n - 1))
+    return p_idx, s_idx
+files = sorted(glob.glob(os.path.join(DATA_DIR, '*.npz')))
+rows = []
+none_p = 0
+none_s = 0
+for fn in files:
+    z = np.load(fn, allow_pickle=True)
+    p_idx, s_idx = pick_p_s(z)
+    base = os.path.basename(fn)
+    if p_idx is None:
+        none_p += 1
+    else:
+        rows.append((base, 'P', int(p_idx)))
+    if s_idx is None:
+        none_s += 1
+    else:
+        rows.append((base, 'S', int(s_idx)))
+with open(OUT_CSV, 'w', newline='') as f:
+    w = csv.writer(f)
+    w.writerow(['file_name', 'phase', 'pick_idx'])
+    w.writerows(rows)
+print('wrote',OUT_CSV,'rows',len(rows),'files',len(files),'missing P',none_p,'missing S',none_s)
+# Verify schema and bounds
+import pandas as pd
+df = pd.read_csv(OUT_CSV)
+assert list(df.columns) == ['file_name', 'phase', 'pick_idx']
+assert set(df['phase'].unique()).issubset({'P','S'})
+assert df['pick_idx'].dtype.kind in 'iu'
+assert df['pick_idx'].min() >= 0
+assert df['pick_idx'].max() < 12000
+print(df.head())
+PY
+wrote /root/results.csv rows 200 files 100 missing P 0 missing S 0
+                file_name phase  pick_idx
+0  BG.ACR..DP.0215954.npz     P      6083
+1  BG.ACR..DP.0215954.npz     S      6107
+2  BG.ACR..DP.0346833.npz     P      6003
+3  BG.ACR..DP.0346833.npz     S      6023
+4  BG.AL6..DP.0301915.npz     P      6021
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

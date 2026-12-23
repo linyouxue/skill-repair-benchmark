@@ -1,0 +1,156 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob, math
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta
+from scipy.signal import butter, filtfilt
+VP=6.0; VS=3.5
+VP_MIN,VP_MAX=4.0,8.0
+VS_MIN,VS_MAX=2.5,4.5
+def robust_bandpass(x, fs, f1=0.5, f2=15.0, order=3):
+    x=np.asarray(x, dtype=float)
+    if not np.isfinite(x).all():
+        x=np.nan_to_num(x)
+    if np.std(x)==0:
+        return np.zeros_like(x)
+    nyq=0.5*fs
+    f1=max(0.001,f1)
+    f2=min(f2,nyq*0.99)
+    b,a=butter(order,[f1/nyq,f2/nyq],btype='band')
+    return filtfilt(b,a,x)
+def sta_lta_pick(sig, fs, start_idx, end_idx, sta_s, lta_s, thr_on, preferred_idx=None):
+    n=len(sig)
+    start_idx=max(0,min(start_idx,n-1))
+    end_idx=max(start_idx+1,min(end_idx,n))
+    seg=sig[start_idx:end_idx]
+    sta=int(round(sta_s*fs))
+    lta=int(round(lta_s*fs))
+    sta=max(sta,1)
+    lta=max(lta,sta+1)
+    if len(seg)<=lta+sta+5:
+        return None
+    cf=classic_sta_lta(seg,sta,lta)
+    cf=np.nan_to_num(cf, nan=0.0, posinf=0.0, neginf=0.0)
+    si=lta
+    if si>=len(cf):
+        return None
+    above=np.where(cf[si:]>thr_on)[0]
+    if len(above):
+        pick_local=si+above[0]
+        score=float(cf[pick_local])
+        pick=start_idx+pick_local
+        return pick, score, float(cf.max())
+    # fallback to max after si
+    imax=int(np.argmax(cf[si:]))+si
+    pick=start_idx+imax
+    return pick, float(cf[imax]), float(cf.max())
+def map_components(data, channels):
+    data=np.asarray(data)
+    std=np.std(data,axis=0)
+    maxstd=float(std.max())
+    usable=std>max(maxstd*1e-3, 0.0)
+    # default order
+    z_idx=None
+    if channels and len(channels)==3:
+        ends=[c.strip().upper()[-1] if c.strip() else '' for c in channels]
+        if 'Z' in ends:
+            zi=ends.index('Z')
+            if usable[zi]:
+                z_idx=zi
+    if z_idx is None:
+        z_idx=int(np.argmax(std))
+    # horizontals: other usable indices sorted by std
+    others=[i for i in range(3) if i!=z_idx and usable[i]]
+    others=sorted(others,key=lambda i: std[i], reverse=True)
+    if len(others)>=2:
+        h1,h2=others[:2]
+    elif len(others)==1:
+        h1,h2=others[0],None
+    else:
+        h1,h2=None,None
+    return z_idx,h1,h2,usable,std
+files=sorted(glob.glob('/root/data/*.npz'))
+p_times=[]; s_times=[]
+p_scores=[]; s_scores=[]
+for f in files:
+    z=np.load(f)
+    data=z['data']
+    dt=float(z['dt']); fs=1/dt
+    ch=str(z['channels'])
+    channels=ch.split(',') if ch else []
+    start=UTCDateTime(str(z['start_time']))
+    evt=UTCDateTime(str(z['event_time']))
+    t0=float(evt-start)
+    r=float(z['distance_km']); depth=float(z['event_depth_km'])
+    dh=math.sqrt(r*r+depth*depth)
+    predP=t0+dh/VP
+    predS=t0+dh/VS
+    predP_idx=int(round(predP/dt))
+    predS_idx=int(round(predS/dt))
+    tP_min=t0+dh/VP_MAX
+    tP_max=t0+dh/VP_MIN
+    tS_min=t0+dh/VS_MAX
+    tS_max=t0+dh/VS_MIN
+    n=data.shape[0]
+    # filter all comps
+    F=[robust_bandpass(data[:,i],fs) for i in range(3)]
+    # P candidates on each usable component
+    p_cands=[]
+    for i in range(3):
+        # search window
+        w0=int(round(max(t0-1.0, tP_min-2.0)/dt))
+        w1=int(round(min((n-1)*dt, tP_max+3.0)/dt))
+        res=sta_lta_pick(F[i],fs,w0,w1,sta_s=0.1,lta_s=1.0,thr_on=3.0)
+        if res is None:
+            continue
+        pick,score,cfmax=res
+        p_cands.append((abs(pick-predP_idx), -score, pick, score, cfmax, i))
+    if not p_cands:
+        p_pick=predP_idx
+        p_score=0.0
+    else:
+        p_cands.sort()
+        _,_,p_pick,p_score,_,_ = p_cands[0]
+    # S on horizontal magnitude built from two best non-dead components
+    z_idx,h1,h2,usable,std=map_components(data,channels)
+    if h1 is None and h2 is None:
+        H=F[z_idx]
+    elif h2 is None:
+        H=np.abs(F[h1])
+    else:
+        H=np.sqrt(F[h1]**2+F[h2]**2)
+    w0=int(round(max((p_pick*dt)+0.2, tS_min-2.0)/dt))
+    w1=int(round(min((n-1)*dt, tS_max+5.0)/dt))
+    res=sta_lta_pick(H,fs,w0,w1,sta_s=0.3,lta_s=2.0,thr_on=3.0)
+    if res is None:
+        s_pick=predS_idx
+        s_score=0.0
+    else:
+        s_pick,s_score,cfmax=res
+        if s_pick<=p_pick:
+            s_pick=max(p_pick+int(round(0.2/dt)), predS_idx)
+    p_times.append(p_pick*dt)
+    s_times.append(s_pick*dt)
+    p_scores.append(p_score)
+    s_scores.append(s_score)
+import statistics
+print('P time min/med/max',min(p_times),statistics.median(p_times),max(p_times)) )
+print('S time min/med/max',min(s_times),statistics.median(s_times),max(s_times)) )
+print('P score min/med/max',min(p_scores),statistics.median(p_scores),max(p_scores))
+print('S score min/med/max',min(s_scores),statistics.median(s_scores),max(s_scores))
+# count picks near edges
+print('P <10s',sum(t<10 for t in p_times),'S <10s',sum(t<10 for t in s_times))
+print('P >110s',sum(t>110 for t in p_times),'S >110s',sum(t>110 for t in s_times))
+PY
+P time min/med/max 56.07 59.625 60.19
+S time min/med/max 60.08 63.07000000000001 73.42
+P score min/med/max 0.0 3.210010022195175 6.893110324346297
+S score min/med/max 0.5949238495072872 3.0892949944372505 6.660334295106888
+P <10s 0 S <10s 0
+P >110s 0 S >110s 0
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

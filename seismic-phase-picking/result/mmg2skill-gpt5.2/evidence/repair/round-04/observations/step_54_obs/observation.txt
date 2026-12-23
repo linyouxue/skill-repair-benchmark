@@ -1,0 +1,107 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob, math, statistics
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta
+from scipy.signal import butter, filtfilt
+VP=6.0; VS=3.5
+VP_MIN,VP_MAX=4.0,8.0
+VS_MIN,VS_MAX=2.5,4.5
+def robust_bandpass(x, fs, f1=0.5, f2=15.0, order=3):
+    x=np.asarray(x, dtype=float)
+    if np.std(x)==0:
+        return np.zeros_like(x)
+    nyq=0.5*fs
+    b,a=butter(order,[f1/nyq,min(f2,nyq*0.99)/nyq],btype='band')
+    return filtfilt(b,a,x)
+def sta_lta_pick(sig, fs, start_idx, end_idx, sta_s, lta_s, thr_on):
+    seg=sig[start_idx:end_idx]
+    sta=max(int(round(sta_s*fs)),1)
+    lta=max(int(round(lta_s*fs)),sta+1)
+    if len(seg)<=lta+sta+5:
+        return None
+    cf=classic_sta_lta(seg,sta,lta)
+    cf=np.nan_to_num(cf, nan=0.0, posinf=0.0, neginf=0.0)
+    si=lta
+    above=np.where(cf[si:]>thr_on)[0]
+    if len(above):
+        return start_idx+si+above[0], float(cf[si+above[0]])
+    imax=int(np.argmax(cf[si:]))+si
+    return start_idx+imax, float(cf[imax])
+def map_components(data, channels):
+    std=np.std(data,axis=0)
+    maxstd=float(std.max())
+    usable=std>max(maxstd*1e-3, 0.0)
+    z_idx=None
+    if channels and len(channels)==3:
+        ends=[c.strip().upper()[-1] if c.strip() else '' for c in channels]
+        if 'Z' in ends:
+            zi=ends.index('Z')
+            if usable[zi]:
+                z_idx=zi
+    if z_idx is None:
+        z_idx=int(np.argmax(std))
+    others=[i for i in range(3) if i!=z_idx and usable[i]]
+    others=sorted(others,key=lambda i: std[i], reverse=True)
+    if len(others)>=2:
+        h1,h2=others[:2]
+    elif len(others)==1:
+        h1,h2=others[0],None
+    else:
+        h1,h2=None,None
+    return z_idx,h1,h2
+files=sorted(glob.glob('/root/data/*.npz'))
+dp=[]; ds=[]
+for f in files:
+ z=np.load(f)
+ data=z['data']; dt=float(z['dt']); fs=1/dt
+ start=UTCDateTime(str(z['start_time'])); evt=UTCDateTime(str(z['event_time']))
+ t0=float(evt-start)
+ r=float(z['distance_km']); depth=float(z['event_depth_km'])
+ dh=math.sqrt(r*r+depth*depth)
+ predP=t0+dh/VP
+ predS=t0+dh/VS
+ predP_idx=int(round(predP/dt))
+ predS_idx=int(round(predS/dt))
+ tP_min=t0+dh/VP_MAX; tP_max=t0+dh/VP_MIN
+ tS_min=t0+dh/VS_MAX; tS_max=t0+dh/VS_MIN
+ n=data.shape[0]
+ F=[robust_bandpass(data[:,i],fs) for i in range(3)]
+ # P pick
+ w0=int(round(max(t0-1.0, tP_min-2.0)/dt)); w1=int(round(min((n-1)*dt, tP_max+3.0)/dt))
+ cands=[]
+ for i in range(3):
+  res=sta_lta_pick(F[i],fs,w0,w1,0.1,1.0,3.0)
+  if res:
+   pick,score=res
+   cands.append((abs(pick-predP_idx),-score,pick))
+ if cands:
+  cands.sort(); p_pick=cands[0][2]
+ else:
+  p_pick=predP_idx
+ # S pick
+ z_idx,h1,h2=map_components(data,str(z['channels']).split(','))
+ if h1 is None and h2 is None:
+  H=F[z_idx]
+ elif h2 is None:
+  H=np.abs(F[h1])
+ else:
+  H=np.sqrt(F[h1]**2+F[h2]**2)
+ sw0=int(round(max(p_pick*dt+0.2, tS_min-2.0)/dt)); sw1=int(round(min((n-1)*dt, tS_max+5.0)/dt))
+ res=sta_lta_pick(H,fs,sw0,sw1,0.3,2.0,3.0)
+ s_pick=res[0] if res else predS_idx
+ if s_pick<=p_pick:
+  s_pick=max(p_pick+int(round(0.2/dt)), predS_idx)
+ dp.append((p_pick-predP_idx)*dt)
+ ds.append((s_pick-predS_idx)*dt)
+print('P diff median',statistics.median(dp),'min',min(dp),'max',max(dp))
+print('S diff median',statistics.median(ds),'min',min(ds),'max',max(ds))
+PY
+P diff median 0.005 min -2.37 max 1.1400000000000001
+S diff median 1.29 min -1.29 max 7.54
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0

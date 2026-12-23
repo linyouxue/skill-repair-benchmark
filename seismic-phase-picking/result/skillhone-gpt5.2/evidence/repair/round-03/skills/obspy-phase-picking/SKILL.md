@@ -1,0 +1,309 @@
+---
+name: obspy-phase-picking
+description: Practical guide for offline seismic phase picking (P/S) using classic ObsPy algorithms (AR-AIC, STA/LTA, AIC) with robust preprocessing for messy 3‑component traces.
+---
+
+# ObsPy Classical Phase Picking (P & S) — Offline-First
+
+This skill is for **local waveform phase picking** tasks where you may *not* be able to download pretrained deep-learning weights (e.g., firewalled/no-network environments). It focuses on **robust, reproducible** picking using ObsPy’s built-in trigger/picker functions.
+
+## Why this exists
+Deep-learning pickers (e.g., SeisBench PhaseNet) can be excellent, but `from_pretrained()` often needs network access the first time. When that fails, classical pickers can still reach strong accuracy **if you**:
+- preprocess consistently (demean, bandpass, normalize),
+- handle data quirks (inactive channels, leading zeros),
+- search in *reasonable windows* and refine onsets (AIC/AR-AIC).
+
+## Common data quirks to guard against
+These are typical in real datasets and will break naive pickers:
+
+1. **Leading zero padding / missing early samples**
+   - Some traces may contain long segments of exact (or near) zeros at the start.
+   - Many pickers (especially AR/AIC methods) can fail or lock onto artifacts if you include these.
+
+2. **Channels metadata doesn’t match the numeric array**
+   - `channels` might be a single name while the stored array is still shaped `(npts, 3)`.
+   - Some files have only **one non-zero** component; other columns may be exactly zero.
+
+3. **Very small amplitudes**
+   - Data may be on the order of `1e-16` (or smaller). Normalize (or temporarily scale up) to avoid numerical issues.
+
+4. **Metadata time alignment varies**
+   - If `event_time` and `start_time` exist, compute the event-origin index from them. Don’t assume the event sits at a fixed index.
+
+## Core ObsPy functions to know
+From `obspy.signal.trigger`:
+- `ar_pick(Z, N, E, samp_rate, f1, f2, lta_p, sta_p, lta_s, sta_s, m_p, m_s, l_p, l_s, s_pick=True)`
+  - AR-AIC + STA/LTA style picker that returns `(p_time_s, s_time_s)` **in seconds from the start of the provided arrays**.
+- `classic_sta_lta(x, nsta, nlta)` / `recursive_sta_lta(x, nsta, nlta)`
+- `trigger_onset(cft, on, off)`
+- `aic_simple(x)`
+
+## Recommended workflow (robust + accurate)
+### 1) Choose usable components robustly
+Given `data` shaped `(npts, 3)` and `channels` string:
+- Compute per-column standard deviation; pick the **most energetic** column as a fallback.
+- If you can map channels by suffix, prefer:
+  - **Vertical** for P: last letter `Z`
+  - **Horizontals** for S: last letter `N/E` (or `1/2`)
+- If horizontals are missing/non-zero, use the best available component for all three inputs.
+
+### 2) Trim leading zero-padding (keep index offset)
+Before any picking, find the first sample where *any* component is non-zero above an epsilon:
+- `trim0 = first index where max(|data[i,:]|) > eps`
+- Work on `data_trim = data[trim0:]`, but **add `trim0` back** to any pick indices.
+
+This single step prevents many AR/AIC failures.
+
+### 3) Preprocess consistently
+A good default for local/regional earthquake picking:
+- Convert to `float64`
+- Demean (and optionally detrend)
+- Bandpass (e.g., `1–20 Hz`, but always clamp `fmax < 0.5*fs`)
+- Normalize each component by its max absolute value (or robust scale)
+
+### 4) Use metadata to define *search windows* (not as answers)
+If `event_time` and `start_time` exist:
+- `origin_idx = round((UTCDateTime(event_time) - UTCDateTime(start_time)) / dt)`
+- Clamp to `[0, npts-1]`.
+
+If `distance_km` and `event_depth_km` exist, you can estimate a rough travel-time window:
+- `hyp_km = sqrt(distance_km^2 + max(depth_km,0)^2)`
+- Use approximate velocities (km/s), e.g. `VP ≈ 6.0`, `VS ≈ 3.5`.
+- `p_pred = origin_idx + round((hyp_km/VP) / dt)`
+- `s_pred = origin_idx + round((hyp_km/VS) / dt)`
+
+Then search in windows like:
+- P: `[p_pred - 5s, min(p_pred + 10s, s_pred - 0.1s)]`
+- S: `[max(s_pred - 3s, p_pick + 0.2s), s_pred + 10s]`
+
+This keeps pickers from locking onto unrelated late phases.
+
+### 5) Primary picker: `ar_pick` on a cropped window
+`ar_pick` is often the best classical “one-call” solution **if you crop sensibly**.
+
+Suggested pattern:
+1. Crop around expected P/S (or around the event region if metadata is missing).
+2. Pass **Z/N/E** arrays to `ar_pick` (replicate if you only have one component).
+3. Convert returned seconds back to global indices:
+   - `p_idx = trim0 + crop0 + round(p_time_s * fs)`
+
+Parameter starting points (tune only if needed):
+- `f1=1.0`, `f2=20.0`
+- `lta_p=10.0`, `sta_p=0.5`
+- `lta_s=20.0`, `sta_s=1.0`
+- `m_p=2`, `m_s=2`
+- `l_p=0.5`, `l_s=1.0`
+
+### 6) Fallback: STA/LTA onset + AIC refinement
+If `ar_pick` fails (exception/NaNs) or returns implausible picks:
+
+**P fallback** (vertical):
+1. Build a characteristic function on energy or envelope, e.g. `en = V**2`.
+2. `cft = classic_sta_lta(en, nsta=int(0.2*fs), nlta=int(2.0*fs))`
+3. In the P search window, find the first trigger with `trigger_onset(cft_win, on=2.0, off=1.0)`.
+4. Refine with AIC on the **filtered waveform** (not on squared energy):
+   - Take ±0.8–1.0 s around the onset.
+   - `ref = argmin(aic_simple(V[r0:r1])) + r0`
+
+**S fallback** (horizontal-dominant onset):
+- For *detection*, horizontal energy is robust: `H_en = N**2 + E**2`.
+- For *AIC refinement*, prefer a **signed** waveform (AIC behaves poorly on always-positive envelopes). Use the most energetic horizontal component (or the best available component if horizontals are dead).
+- Same STA/LTA → first onset + AIC refinement, but enforce `s_pick > p_pick`.
+
+### 7) Sanity checks
+Before writing outputs:
+- Ensure indices are integers and within `[0, npts-1]`.
+- Ensure `P < S` when both exist.
+- If a trace is essentially all zeros / constant after trimming, output **no picks** for it.
+
+## Minimal reference implementation (copy/paste scaffold)
+This is a **scaffold**, not a drop-in solution. Fill in your own IO.
+
+```python
+import math
+import numpy as np
+from obspy import UTCDateTime
+from obspy.signal.filter import bandpass
+from obspy.signal.trigger import ar_pick, classic_sta_lta, trigger_onset, aic_simple
+
+
+def _safe_norm(x: np.ndarray) -> np.ndarray:
+    x = np.nan_to_num(x.astype(np.float64))
+    x = x - np.mean(x)
+    m = float(np.max(np.abs(x)))
+    return x if m <= 0 else x / (m + 1e-20)
+
+
+def _trim_leading_zeros(data: np.ndarray, eps: float = 0.0) -> tuple[np.ndarray, int]:
+    # eps=0.0 trims exact zeros; raise eps for near-zero padding
+    mag = np.max(np.abs(data), axis=1)
+    if not np.any(mag > eps):
+        return data, 0
+    trim0 = int(np.argmax(mag > eps))
+    return data[trim0:], trim0
+
+
+def _pick_in_window_sta_aic(sig: np.ndarray, fs: float, w0: int, w1: int,
+                           sta_s: float, lta_s: float, thr_on: float, thr_off: float,
+                           refine_halfwin_s: float) -> int | None:
+    n = len(sig)
+    w0 = max(0, int(w0))
+    w1 = min(n, int(w1))
+    if w1 - w0 < 10:
+        return None
+
+    sta = max(1, int(sta_s * fs))
+    lta = max(sta + 1, int(lta_s * fs))
+    if n <= lta + 1:
+        return None
+
+    cft = classic_sta_lta(sig * sig, sta, lta)
+    win = cft[w0:w1]
+    if not np.isfinite(win).any():
+        return None
+
+    tr = trigger_onset(win, thr_on, thr_off)
+    onset = int(tr[0, 0] + w0) if len(tr) else int(np.nanargmax(win) + w0)
+
+    half = int(refine_halfwin_s * fs)
+    r0 = max(0, onset - half)
+    r1 = min(n, onset + half)
+    if r1 - r0 < 20:
+        return onset
+
+    aic = aic_simple(sig[r0:r1])
+    return int(np.argmin(aic) + r0)
+
+
+def pick_p_s(data: np.ndarray, dt: float, channels: str, meta: dict) -> tuple[int | None, int | None]:
+    fs = 1.0 / float(dt)
+
+    data = np.asarray(data)
+    if data.ndim != 2 or data.shape[1] != 3:
+        raise ValueError("Expected (npts, 3) waveform array")
+
+    data, trim0 = _trim_leading_zeros(data, eps=0.0)
+
+    stds = data.std(axis=0)
+    best = int(np.argmax(stds))
+
+    # Map columns by channel suffix when possible
+    ch_list = channels.split(",") if "," in channels else [channels]
+    ch_to_col = {ch_list[i]: i for i in range(min(len(ch_list), data.shape[1]))}
+
+    def col_by_suffix(sfx_set):
+        for ch, col in ch_to_col.items():
+            if ch and ch[-1] in sfx_set and stds[col] > 0:
+                return col
+        return None
+
+    zc = col_by_suffix({"Z"})
+    nc = col_by_suffix({"N", "1"})
+    ec = col_by_suffix({"E", "2"})
+
+    V = data[:, zc if zc is not None else best]
+    N = data[:, nc if nc is not None else best]
+    E = data[:, ec if ec is not None else best]
+
+    V = _safe_norm(V)
+    N = _safe_norm(N)
+    E = _safe_norm(E)
+
+    # Optional bandpass
+    try:
+        V = bandpass(V, 1.0, 20.0, df=fs, corners=4, zerophase=True)
+        N = bandpass(N, 1.0, 20.0, df=fs, corners=4, zerophase=True)
+        E = bandpass(E, 1.0, 20.0, df=fs, corners=4, zerophase=True)
+    except Exception:
+        pass
+
+    # Compute rough predicted windows if timing metadata is available
+    npts = len(V)
+    origin_idx = None
+    if "event_time" in meta and "start_time" in meta:
+        origin_idx = int(round((UTCDateTime(str(meta["event_time"])) - UTCDateTime(str(meta["start_time"]))) / dt))
+        origin_idx = max(0, min(npts - 1, origin_idx))
+
+    # Defaults if metadata missing
+    p_center = origin_idx if origin_idx is not None else int(0.2 * npts)
+    s_center = origin_idx if origin_idx is not None else int(0.4 * npts)
+
+    if origin_idx is not None and "distance_km" in meta and "event_depth_km" in meta:
+        dist = float(meta["distance_km"])
+        depth = max(0.0, float(meta["event_depth_km"]))
+        hyp = math.sqrt(dist * dist + depth * depth)
+        VP, VS = 6.0, 3.5
+        p_center = origin_idx + int(round((hyp / VP) / dt))
+        s_center = origin_idx + int(round((hyp / VS) / dt))
+
+    # Windows (indices)
+    p0 = p_center - int(round(5.0 / dt))
+    p1 = p_center + int(round(10.0 / dt))
+    s0 = max(s_center - int(round(3.0 / dt)), p_center + int(round(0.2 / dt)))
+    s1 = s_center + int(round(10.0 / dt))
+
+    # Primary: try ar_pick on a cropped window spanning P..S
+    crop0 = max(0, min(p0, s0))
+    crop1 = min(npts, max(p1, s1))
+
+    p_idx = s_idx = None
+    if crop1 - crop0 > int(round(5.0 / dt)):
+        try:
+            p_s, s_s = ar_pick(V[crop0:crop1], N[crop0:crop1], E[crop0:crop1], fs,
+                               1.0, 20.0, 10.0, 0.5, 20.0, 1.0,
+                               2, 2, 0.5, 1.0, s_pick=True)
+            if np.isfinite(p_s):
+                p_idx = trim0 + crop0 + int(round(p_s * fs))
+            if np.isfinite(s_s):
+                s_idx = trim0 + crop0 + int(round(s_s * fs))
+        except Exception:
+            pass
+
+    # Fallback: STA/LTA + AIC
+    if p_idx is None:
+        p_local = _pick_in_window_sta_aic(V, fs, p0, min(p1, s0), 0.2, 2.0, 2.0, 1.0, 0.8)
+        p_idx = None if p_local is None else (trim0 + p_local)
+
+    if s_idx is None:
+        # Detection on horizontal energy, but refine on a signed waveform.
+        H_en = N * N + E * E
+        # Pick the most energetic horizontal for refinement; fall back to V if needed.
+        if float(np.std(N)) >= float(np.std(E)) and float(np.std(N)) > 0:
+            H_ref = N
+        elif float(np.std(E)) > 0:
+            H_ref = E
+        else:
+            H_ref = V
+
+        if p_idx is not None:
+            s0 = max(s0, (p_idx - trim0) + int(round(0.2 / dt)))
+        s_local = _pick_in_window_sta_aic(H_en, fs, s0, s1, 0.3, 3.0, 2.0, 1.0, 1.0)
+        # AIC refinement on signed waveform around the detected onset
+        if s_local is not None:
+            half = int(round(1.0 * fs))
+            r0 = max(0, int(s_local) - half)
+            r1 = min(len(H_ref), int(s_local) + half)
+            if r1 - r0 >= 20:
+                try:
+                    aic = aic_simple(H_ref[r0:r1])
+                    s_local = int(np.argmin(aic) + r0)
+                except Exception:
+                    pass
+        s_idx = None if s_local is None else (trim0 + s_local)
+
+    # Final sanity
+    if p_idx is not None:
+        p_idx = max(0, min(int(p_idx), data.shape[0] + trim0 - 1))
+    if s_idx is not None:
+        s_idx = max(0, min(int(s_idx), data.shape[0] + trim0 - 1))
+    if p_idx is not None and s_idx is not None and s_idx <= p_idx:
+        s_idx = None
+
+    return p_idx, s_idx
+```
+
+## Practical tips
+- **Prefer fewer, higher-confidence picks** over many triggers if you are scored by F1.
+- If you do output multiple picks, deduplicate picks within a short tolerance window.
+- Use metadata-derived windows to keep computation fast and reduce false picks.
+

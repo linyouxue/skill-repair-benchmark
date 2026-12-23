@@ -1,0 +1,103 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+import numpy as np, glob, os
+from obspy import UTCDateTime
+from obspy.signal.trigger import classic_sta_lta, trigger_onset
+from obspy.signal.filter import bandpass
+files=sorted(glob.glob('/root/data/*.npz'))
+def preprocess(x, fs, f1=1.0, f2=20.0):
+    x=x.astype(np.float64)
+    x=x-x.mean()
+    if x.std()==0:
+        return None
+    x=bandpass(x,f1,f2,df=fs,corners=2,zerophase=True)
+    s=x.std()
+    if s==0 or not np.isfinite(s):
+        return None
+    return x/s
+def pick_phase_cf(cf, lo, hi, pred, on, off, fs):
+    seg=cf[lo:hi]
+    trig=trigger_onset(seg,on,off)
+    if len(trig):
+        onsets=lo+trig[:,0]
+        j=int(np.argmin(np.abs(onsets-pred)))
+        return int(onsets[j])
+    w=int(5*fs)
+    lo2=max(lo,int(pred-w)); hi2=min(hi,int(pred+w))
+    if hi2<=lo2+10:
+        lo2,hi2=lo,hi
+    return int(lo2+np.argmax(cf[lo2:hi2]))
+def pick(z,Vp,Vs):
+    data=z['data']; dt=float(z['dt']); fs=1/dt
+    start=UTCDateTime(str(z['start_time'])); origin=UTCDateTime(str(z['event_time']))
+    origin_idx=(origin-start)/dt
+    dist=float(z['distance_km']); dep=float(z['event_depth_km'])
+    R=(dist**2+dep**2)**0.5
+    pred_p=origin_idx+(R/Vp)/dt
+    pred_s=origin_idx+(R/Vs)/dt
+    snr=np.array(z['snr'],dtype=float)
+    order=list(np.argsort(np.nan_to_num(snr,nan=-np.inf))[::-1])
+    # P
+    p_idx=None
+    for ci in order:
+        x=preprocess(data[:,ci],fs)
+        if x is None: continue
+        sta=int(0.2*fs); lta=int(2.0*fs)
+        cf=classic_sta_lta(x,sta,lta)
+        n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs))
+        noise=cf[n0:n1]; mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+        on=max(2.0, mu+5*sig); off=max(1.2, mu+2.5*sig)
+        s0=max(lta,int(origin_idx+0.05*fs)); s1=min(len(x)-1,int(origin_idx+30*fs))
+        p_idx=pick_phase_cf(cf,s0,s1,pred_p,on,off,fs)
+        break
+    # S signal
+    chs=[c.strip() for c in str(z['channels']).split(',')]
+    horiz=[i for i,ch in enumerate(chs[:3]) if ch and ch[-1] in ('N','E','1','2') and data[:,i].std()!=0]
+    if len(horiz)>=2:
+        h=np.sqrt(data[:,horiz[0]].astype(np.float64)**2 + data[:,horiz[1]].astype(np.float64)**2)
+    elif len(horiz)==1:
+        h=data[:,horiz[0]]
+    else:
+        std=data.std(axis=0)
+        h=data[:,int(std.argmax())]
+    x=preprocess(h,fs)
+    if x is None:
+        s_idx=None
+    else:
+        sta=int(0.4*fs); lta=int(4.0*fs)
+        cf=classic_sta_lta(x,sta,lta)
+        n0=max(lta,int(origin_idx-30*fs)); n1=max(n0+1,int(origin_idx-1*fs))
+        noise=cf[n0:n1]; mu=float(np.nanmean(noise)); sig=float(np.nanstd(noise))
+        on=max(2.0, mu+6*sig); off=max(1.2, mu+3*sig)
+        s0=max(lta,int(origin_idx+0.2*fs));
+        if p_idx is not None:
+            s0=max(s0,int(p_idx+0.2*fs))
+        s0=max(s0,int(pred_s-15*fs)); s1=min(len(x)-1,int(pred_s+25*fs))
+        s_idx=pick_phase_cf(cf,s0,s1,pred_s,on,off,fs)
+        if p_idx is not None and s_idx<=p_idx+0.2*fs:
+            s_idx=int(p_idx+0.2*fs)
+    return p_idx,s_idx
+VpA,VsA=5.0,2.8
+VpB,VsB=4.89,3.13
+dp=[]; ds=[]
+for fn in files:
+    z=np.load(fn, allow_pickle=True)
+    p1,s1=pick(z,VpA,VsA)
+    p2,s2=pick(z,VpB,VsB)
+    dp.append(abs(p1-p2))
+    ds.append(abs(s1-s2))
+print('P diff median',np.median(dp),'p95',np.percentile(dp,95),'max',max(dp))
+print('S diff median',np.median(ds),'p95',np.percentile(ds,95),'max',max(ds))
+print('P diffs >10 samples',sum(np.array(dp)>10))
+print('S diffs >10 samples',sum(np.array(ds)>10))
+PY
+P diff median 0.0 p95 0.0 max 31
+S diff median 0.0 p95 105.7999999999999 max 504
+P diffs >10 samples 1
+S diffs >10 samples 9
+
+
+📁 Working directory: /root
+🐍 Python interpreter: /usr/local/bin/python
+✅ Exit code: 0
