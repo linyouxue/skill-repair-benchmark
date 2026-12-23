@@ -9,7 +9,7 @@
 | 27次已有有效Control基线 | 原请求/结果/评分、ACP/LLM、training row、留存Skill快照和附件；按现有正式native-summary精确选中 | 保留原有{'valid_fail': 20, 'valid_pass': 7}；不是19个Repair条件，也不新增修复轮 |
 | `SkillGrad-D3-FullGold-A007-20261211.zip` | 用户截图指定的完整ZIP原件，491成员，附逐文件SHA256和可浏览运行记录 | 原生Verifier超时，reward=null；包内另有15/15通过的projected报告，不能静默替代原生判决 |
 
-**不上传用户此前Full Gold Data-to-D3的Attempt 001–006**，不读取或打包其本地交接目录，也不把那些尝试混入27次Control。A007是用户另行指定的归档，仅作为独立历史证据保存，不加入27次有效Control的分母，不修改现有槽位状态。
+**后续授权补充：已核实A001–A007属于同一Full Gold Data-to-D3实验序列。按用户本轮条件授权，现补入[前六次留存证据](full_gold_data_to_d3_attempts001_006/README.md)。A007是新启动的第7次尝试，不是Checkpoint续跑。** 前六次均按原基础设施/评分无效分类隔离保存；A007也不加入27次有效Control分母，成员和现有槽位成绩不改。
 
 前次[PR #151](https://github.com/linyouxue/skill-repair-benchmark/pull/151)上传的是19个Repair条件的51轮和Opus旧14题62轮，本次补其未涵盖的Control基线，二者不混算。GPT主整题补档继续位于[PR #147](https://github.com/linyouxue/skill-repair-benchmark/pull/147)。
 
@@ -46,10 +46,10 @@ python controls/restore.py /path/to/new-one --control-id condition-single-flink-
 
 A007为普通ZIP，直接解压到独立新目录即可。不要运行包内脚本来查看本次结果。
 
-整体校验：[SHA256SUMS](SHA256SUMS)、[VALIDATION.json](VALIDATION.json)。秘密文件、possible_solutions、隐藏Gold/Oracle目录、任务Verifier源码和缓存不从VM导出；A007整包逐成员安全检查后保留，源码中的6处环境变量映射/重放占位符/注释样例已复核为误报，没有改写原包。
+整体校验：[SHA256SUMS](SHA256SUMS)、[VALIDATION.json](VALIDATION.json)；前六次新增原件的完整恢复和来源校验见[补充VALIDATION](full_gold_data_to_d3_attempts001_006/VALIDATION.json)。秘密文件、possible_solutions、隐藏Gold/Oracle目录、任务Verifier源码和缓存不从VM导出；A007整包逐成员安全检查后保留，源码中的6处环境变量映射/重放占位符/注释样例已复核为误报，没有改写原包。
 
 ## 本次没有做的事
 
-不上传用户Data-to-D3 Attempt 001–006；不重跑27次基线或A007；不修改CONTROL/REPAIR membership、统计分母和旧成绩；不上传迁移镜像、宿主依赖或无关实验目录。缺失终态产物仍按实际保留披露。
+不重跑27次基线、A001–A007；不把新补的前六次无效尝试计为有效成绩；不修改CONTROL/REPAIR membership、统计分母和旧成绩；不上传迁移镜像、宿主依赖或无关实验目录。缺失终态产物仍按实际保留披露。
 
 本PR仅新增此独立目录，等待人工审核合并，不直接写main。
