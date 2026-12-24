@@ -55,6 +55,10 @@
 
 逐次提交、评分、ATIF、ACP 与完整 LLM 请求响应见 [MMG2Skill 测试](methods/mmg2skill-gpt5.2/README.md)；五轮修复、候选快照、模型/推理强度证据与冻结 Skill 见 [MMG2Skill 冻结版](../../result/mmg2skill-gpt5.2/README.md)、[repair 证据](../../result/mmg2skill-gpt5.2/evidence/repair/README.md)。所有缺交零分运行均为 `execution_ok=true` 的正常结束或预算耗尽成绩，按协议保留并计入分母；三个原异常早停槽位已按新 attempt 重跑并直接替换，未保留旧异常轨迹，最终 12 条均为有效结果。
 
+## Manual R5 开发复测
+
+用户指定冻结 R5，四组各三次联合运行，共 **12/12 次有效**。三个开发组等权均值 **91.97%**，Baseline 72.61%，差 **+19.36 个百分点**。三个开发组并计 **996/1089（91.46%）**。开发组曾参与 Skill 调整和选版，结果按开发复测报告。 [Manual R5 记录](methods/manual/README.md)
+
 ## 评分器验收
 
 三道设备题分别导出，使用固定版本的上游文本作答。表中分数来自仓库的验收脚本。[逐题结果](verifier_checks.json)
