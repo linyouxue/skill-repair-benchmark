@@ -6,5 +6,9 @@
 |---|---|---|
 | 原 Skill Baseline | [原始 Skill 和九次训练记录](baseline/README.md) | [逐次记录](../evaluation/results/baseline/) |
 | SkillHone · GPT-5.2 | [第 3 轮冻结 Skill、选版与九次训练记录](skillhone-gpt5.2/README.md) | [三个泛化组的 27 次记录](../evaluation/results/methods/skillhone-gpt5.2/README.md) |
+| MMG2Skill · GPT-5.2 | [第 3 轮冻结 Skill、选版与九次训练记录](mmg2skill-gpt5.2/README.md) | [三个泛化组的 27 次记录](../evaluation/results/methods/mmg2skill-gpt5.2/README.md) |
+| Manual · GPT-5.2 | [R8 冻结 Skill 与三次训练记录](manual/README.md) | [三个泛化组的九次单次试跑](../evaluation/results/manual/README.md) |
+
+Manual R8 每题只运行一次，修复参考过历史泛化样本，成绩用于已测样本上的改进验证。
 
 [成绩和运行索引](../evaluation/results/README.md)

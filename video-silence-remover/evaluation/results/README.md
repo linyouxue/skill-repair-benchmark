@@ -34,3 +34,21 @@ SkillHone 对异常题次取首次正常完成且通过核验的结果，保留�
 本批按成功响应回显记录 GPT-5.2 xhigh。1,097 次请求的模型均为 `gpt-5.2`，1,077 次成功响应全部回显 `xhigh`。请求记录中的 `reasoning_effort`、`reasoning.effort` 和 `output_config.effort` 均未填写。仅按请求字段验收时，三个泛化组各为 0/9。
 
 [第 3 轮冻结 Skill 与训练记录](../../result/skillhone-gpt5.2/README.md) · [泛化记录及补验说明](methods/skillhone-gpt5.2/README.md) · [36 条逐次索引](methods/skillhone-gpt5.2/runs.csv) · [方法汇总](methods/skillhone-gpt5.2/summary.json)
+
+## MMG2Skill 与 Manual
+
+| 分组 | 原始 Skill | SkillHone | MMG2Skill | Manual（单次） |
+|---|---:|---:|---:|---:|
+| group_00 · 东京大学约 10 分钟 | 37.56% | 45.62% | 53.18% | 100.00% |
+| group_01 · MIT 约 10 分钟 | 29.87% | 28.76% | 33.97% | 58.62% |
+| group_02 · 东京大学约 20 分钟 | 26.05% | 41.15% | 34.98% | 75.00% |
+| group_03 · MIT 约 20 分钟 | 29.64% | 36.88% | 19.66% | 61.43% |
+| **泛化等权平均** | **28.52%** | **35.60%** | **29.54%** | **65.02%** |
+
+MMG2Skill 复核五轮训练成绩后，按最高分、同分取最早轮冻结第 3 轮。每组 9 个有效题次，合计 36 次，1,810 次请求均明确 GPT-5.2 xhigh，1,797 次成功响应回显 xhigh。保留 2 次正常预算耗尽的缺交和 3 次未完整交付。
+
+Manual R8 的 12 个题次每题各一次。114 次请求均明确 GPT-5.2 xhigh，113 次成功响应回显 xhigh。修复使用过历史泛化失分，成绩按已测样本改进验证理解。
+
+历史原始 Skill 的 1,861 次请求均未记录推理强度，1,845 次成功响应回显 xhigh。SkillHone 的实际请求强度字段缺失情况见上文。新导出与历史导出的任务摘要因评分包装和文件布局不同，12 个输入及 GT 逐一一致，旧 SkillHone 36 个报告按新评分实现复算一致。
+
+[MMG2Skill 逐次记录](methods/mmg2skill-gpt5.2/README.md) · [Manual 逐次记录](manual/README.md)
