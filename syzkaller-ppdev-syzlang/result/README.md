@@ -20,6 +20,6 @@ group_00 整组用于修复。单设备原始基线为时钟 26/38、USB 设备�
 
 ## Manual R5 开发复测
 
-用户指定冻结 R5，四组各三次联合运行，共 **12/12 次有效**。三个开发组等权均值 **91.97%**，Baseline 72.61%，差 **+19.36 个百分点**。三个开发组并计 **996/1089（91.46%）**。开发组曾参与 Skill 调整和选版，结果按开发复测报告。 [Manual R5 记录](manual/README.md)
+用户指定冻结 R5，四组各三次联合运行，共 **12/12 次有效**。三个开发组等权均值 **99.12%**，Baseline 72.61%，差 **+26.51 个百分点**。三个开发组并计 **1079/1089（99.08%）**。开发组曾参与 Skill 调整和选版，结果按开发复测报告。 [Manual R5 记录](manual/README.md)
 
 SkillsBench 并口来源题的历史运行沿用代表运行归档，7 项检查通过 6 项，整题 reward 为 0。[来源题历史记录](https://github.com/linyouxue/skill-repair-benchmark/tree/92d3fe4822d3a420dd43594d121809d506ba9d3e/evaluation/results/GPT52-AllTasks-RepresentativeRuns-20260916/tasks/syzkaller-ppdev-syzlang)
