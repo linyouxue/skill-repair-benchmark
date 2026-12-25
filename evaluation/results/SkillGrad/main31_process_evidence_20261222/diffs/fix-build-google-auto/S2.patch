@@ -1,0 +1,131 @@
+--- before/maven-build-lifecycle/SKILL.md
++++ after/maven-build-lifecycle/SKILL.md
+@@ -11,8 +11,9 @@
+ 
+ 1. Run the exact CI/target command (same `-f`, profiles, and flags) and treat the first failure as your current gate.
+ 2. Fix only the earliest failing module/phase first (dependency resolution → compile → tests → packaging), then re-run the same command immediately.
+-3. When tests fail, read the Surefire/Failsafe report files under `target/*-reports/` for the authoritative stack trace and assertion diff.
+-4. If investigation starts to sprawl, narrow it: re-check command spelling/flags and prefer report files over repeated greps.
++3. Treat every "new" failure after a fix as expected: record it, fix it, and keep looping until the full command succeeds.
++4. Do not leave changes in a "draft" state: if you wrote a patch, apply it, re-run the command, and either keep it (green) or revert/adjust it (still failing).
++5. When tests fail, read the Surefire/Failsafe report files under `target/*-reports/` for the authoritative stack trace and assertion diff.
+ 
+ ```bash
+ mvn -B -e verify
+@@ -20,8 +21,13 @@
+ mvn -B -e verify
+ ```
+ 
++Decision rule: if you cannot show a final successful run of the exact target command, assume the task is still failing and continue iterating.
++
+ Read references/maven-test-failure-loop.md when `mvn ... test/verify` fails in Surefire/Failsafe and you need a tight diagnose→patch→rerun loop.
+ Skip when you already have a single known failing test with a clear minimal fix.
++
++Read references/jdk9-element-enclosing-walk.md when upgrading to JDK 9+ reveals incorrect symbol/name/visibility logic that walks `Element.getEnclosingElement()`.
++Skip when failures are confined to dependency resolution or plugin configuration (no Java element-model traversal involved).
+ 
+ ## Default Lifecycle Phases
+ 
+@@ -508,14 +514,15 @@
+ ## Common Pitfalls
+ 
+ 1. **Stopping early** - A build that "gets further" is still failing; iterate until the exact target command is green.
+-2. **Skipping Tests** - Don't skip tests in CI
+-3. **SNAPSHOT in Release** - Remove snapshots before release
+-4. **Missing Clean** - Stale files causing issues
+-5. **Profile Conflicts** - Overlapping profile configurations
+-6. **Resource Filtering** - Accidentally filtering binaries
+-7. **Phase Confusion** - Running wrong phase
+-8. **Memory Issues** - Insufficient heap for large builds
+-9. **Reactor Order** - Module dependency issues
++2. **Draft patches** - Writing a patch without applying it and re-running the target command leaves the true failure unknown.
++3. **Skipping Tests** - Don't skip tests in CI
++4. **SNAPSHOT in Release** - Remove snapshots before release
++5. **Missing Clean** - Stale files causing issues
++6. **Profile Conflicts** - Overlapping profile configurations
++7. **Resource Filtering** - Accidentally filtering binaries
++8. **Phase Confusion** - Running wrong phase
++9. **Memory Issues** - Insufficient heap for large builds
++10. **Reactor Order** - Module dependency issues
+ 
+ ## CI/CD Integration
+ 
+--- before/references/jdk9-element-enclosing-walk.md
++++ after/references/jdk9-element-enclosing-walk.md
+@@ -0,0 +1,76 @@
++# JDK 9+ element enclosing walk: stop at PACKAGE, handle MODULE
++
++JDK 9 introduced module elements into the `javax.lang.model.element.Element` hierarchy. Code that computes names/visibility by walking `Element.getEnclosingElement()` can accidentally include a module (or otherwise walk past the logical package boundary), producing incorrect fully-qualified names or access rules.
++
++Read this when a build passes dependency resolution/compilation but tests or annotation-processor logic fail with wrong names/visibility after a JDK upgrade.
++
++## Procedure
++
++1. Find the method that derives a name/visibility by repeatedly calling `getEnclosingElement()`.
++2. Decide what your algorithm conceptually expects as a boundary.
++   - For type name composition, the boundary is typically the *package*.
++   - For visibility, the boundary is typically the *package* (or the top-level type), depending on the rule.
++3. Implement a traversal that:
++   - stops when it hits `ElementKind.PACKAGE`
++   - explicitly handles `ElementKind.MODULE` (usually: skip it and stop, or treat it as a hard stop)
++4. Re-run the exact `mvn ... verify` command; do not assume the fix is correct until tests are green.
++
++## Runnable example (Python model of the traversal)
++
++```python
++from dataclasses import dataclass
++
++@dataclass
++class E:
++    kind: str
++    name: str
++    enclosing: "E | None" = None
++
++def enclosing_chain(elem: E):
++    chain = []
++    while elem is not None:
++        chain.append((elem.kind, elem.name))
++        # Branch A: stop at the package boundary
++        if elem.kind == "PACKAGE":
++            break
++        # Branch B: JDK9+ module element present; treat as a hard boundary
++        if elem.kind == "MODULE":
++            break
++        elem = elem.enclosing
++    return chain
++
++# Example structure: TYPE -> PACKAGE -> MODULE
++module = E("MODULE", "java.base")
++pkg = E("PACKAGE", "com.example", enclosing=module)
++type_elem = E("TYPE", "Widget", enclosing=pkg)
++
++print(enclosing_chain(type_elem))
++```
++
++## Java-oriented sketch
++
++Use the `ElementKind` boundary checks in the loop; keep it minimal and deterministic.
++
++```java
++Element e = start;
++while (e != null) {
++  ElementKind k = e.getKind();
++  if (k == ElementKind.PACKAGE) {
++    break;
++  }
++  if (k == ElementKind.MODULE) {
++    break; // or: e = e.getEnclosingElement(); continue; depending on semantics
++  }
++  e = e.getEnclosingElement();
++}
++```
++
++## Verification
++
++- Verify: run the exact target build command (e.g., `mvn ... verify`) and confirm:
++  - the failing tests that asserted names/visibility are now green, and
++  - no new failures appear later in the reactor.
++
++If verification fails:
++- If failures still show *wrong names* (extra prefix segments, duplicated package, etc.), log the observed enclosing chain by printing each element kind/name during traversal, then adjust the stop/skip behavior for `MODULE`.
++- If failures moved from tests to compilation errors, ensure your traversal change did not alter null-handling; add a defensive `e != null` check and re-run.

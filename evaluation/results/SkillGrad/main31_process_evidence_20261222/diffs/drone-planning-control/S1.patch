@@ -1,0 +1,231 @@
+--- before/attitude-controller-planner/SKILL.md
++++ after/attitude-controller-planner/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: attitude-controller-planner
+-description: Use this skill when implementing the inner control loop for a quadrotor — attitude (roll/pitch/yaw) PID control and attitude planning (converting desired acceleration to desired Euler angles). Covers gain layout, integral reset pattern, and the attitude planner inverse kinematics.
++description: Implement a quadrotor inner loop: attitude planning from desired acceleration plus PID attitude control to moments, with guidance to keep thrust and tilt dynamics consistent.
+ ---
+ 
+ # Attitude Controller and Planner
+@@ -9,19 +9,39 @@
+ 
+ Two cooperating modules form the inner loop:
+ 
+-1. **Attitude planner** — converts desired linear acceleration → desired roll/pitch angles (φ_des, θ_des)
+-2. **Attitude controller** — PID feedback on Euler angle errors → moments [M₁, M₂, M₃]
++1. **Attitude planner** — converts desired linear acceleration → desired attitude (roll/pitch/yaw) and (optionally) desired body rates
++2. **Attitude controller** — PID feedback on attitude errors → moments `[Mx, My, Mz]`
+ 
+-## Attitude Planner
++## Attitude Planner {#attitude-planner}
+ 
+ ### Implementation Logic
+ 
+-Given desired acceleration `[ax, ay]` and current yaw `ψ`, compute desired roll/pitch via inverse kinematics:
++Prefer a dynamically consistent planner: build the desired body z-axis from the **net force direction**, and ensure the thrust magnitude matches that same net force.
+ 
+-- `φ_des` is proportional to `(ax·sin(ψ) − ay·cos(ψ)) / g`
+-- `θ_des` is proportional to `(ax·cos(ψ) + ay·sin(ψ)) / g`
++```python
++import numpy as np
+ 
+-Return `rot = [φ_des, θ_des, ψ]` and `omega = [0, 0, desired_yaw_rate]`.
++def attitude_from_accel(acc_cmd, yaw_cmd, g=9.81):
++    e3 = np.array([0.0, 0.0, 1.0])
++    f_des = acc_cmd + g * e3
++
++    # Guard against near-freefall numerical issues.
++    if np.linalg.norm(f_des) < 1e-6:
++        b3_des = e3
++    else:
++        b3_des = f_des / np.linalg.norm(f_des)
++
++    b1_yaw = np.array([np.cos(yaw_cmd), np.sin(yaw_cmd), 0.0])
++    b2_des = np.cross(b3_des, b1_yaw)
++    b2_des = b2_des / max(np.linalg.norm(b2_des), 1e-6)
++    b1_des = np.cross(b2_des, b3_des)
++
++    R_des = np.column_stack([b1_des, b2_des, b3_des])
++    thrust = np.linalg.norm(f_des)  # multiply by mass in the outer loop
++    return R_des, thrust
++```
++
++**Decision rule:** use small-angle roll/pitch inverse kinematics only when you can bound tilts to be tiny *and* the thrust computation is derived from the same approximation; otherwise, use the geometric construction above.
+ 
+ ## Attitude Controller
+ 
+@@ -40,6 +60,7 @@
+ 
+ ## Critical Design Rules
+ 
++- **Keep thrust and tilt consistent.** If lateral acceleration is commanded, the vehicle must tilt; therefore thrust magnitude must increase so its vertical component still supports gravity while its horizontal component tracks the command. A common consistent form is `F = m * ||a_cmd + g e3||` with attitude derived from the same vector.
+ - **Never use a mutable default for the integral** — this causes wind-up across simulation runs. Always pass `integral` explicitly and create it with `make_attitude_integral()` before the loop.
+ - **Ki should be small** (≤ 0.5 for attitude) — attitude integral wind-up causes x/y oscillations during z-only maneuvers.
+ - `dt = 1.0 / params['sample_rate']` — never hardcode `0.005`.
+--- before/position-controller-trajectory-planner/SKILL.md
++++ after/position-controller-trajectory-planner/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: position-controller-trajectory-planner
+-description: Use this skill when implementing the outer control loop for a quadrotor — position PID control (position/velocity error → thrust and desired acceleration) and trajectory planning from flight-plan waypoints (takeoff, hover, fly, land segments → smooth 15-row state matrix).
++description: Implement quadrotor outer-loop control and planning: trajectory generation from waypoints plus PID position control that outputs a consistent acceleration/thrust command.
+ ---
+ 
+ # Position Controller and Trajectory Planner
+@@ -9,8 +9,17 @@
+ 
+ Two cooperating modules form the outer loop:
+ 
+-1. **Trajectory planner** — converts waypoints + modes into a `(15 × max_iter)` desired state matrix using cubic splines per segment
++1. **Trajectory planner** — converts waypoints + modes into a `(15 × max_iter)` desired state matrix using splines per segment
+ 2. **Position controller** — PID feedback on position/velocity errors → thrust `F` and desired acceleration
++
++## Quick Workflow (plan → write → verify)
++
++1. Generate and save per-command outputs under a command-labeled results directory.
++2. Compute metrics by **reloading** the saved artifacts (not in-memory arrays).
++3. Immediately before the final response, run an end-to-end gating check over all result directories and only claim “all pass” when there are zero failures.
++
++Read `references/final_gating_check.md` when you are about to report pass/fail status for multiple commands.
++Skip when the evaluation has no hard numeric thresholds or no on-disk deliverables.
+ 
+ ## Trajectory Planner
+ 
+@@ -48,11 +57,29 @@
+ 
+ 1. Compute `pos_err = current_pos − desired_pos` and `vel_err = current_vel − desired_vel`.
+ 2. Accumulate integral: `integral_e += pos_err * dt`.
+-3. Compute desired acceleration: `acc = desired_acc − kp * pos_err − ki * integral_e − kd * vel_err`.
+-4. Compute thrust: `F = mass * (gravity + acc[2])`.
+-5. Return `(F, acc)`.
++3. Compute desired acceleration: `acc_cmd = desired_acc − kp * pos_err − ki * integral_e − kd * vel_err`.
++4. Compute thrust magnitude using the net-force norm: `F = mass * ||acc_cmd + g e3||`.
++5. Return `(F, acc_cmd)`.
++
++```python
++import numpy as np
++
++def position_controller(x, x_des, params, integ):
++    dt = 1.0 / params['sample_rate']
++    e3 = np.array([0.0, 0.0, 1.0])
++
++    pos_err = x['pos'] - x_des['pos']
++    vel_err = x['vel'] - x_des['vel']
++    integ['e'] = integ['e'] + pos_err * dt
++
++    acc_cmd = x_des['acc'] - params['kp'] * pos_err - params['ki'] * integ['e'] - params['kd'] * vel_err
++    F = params['mass'] * np.linalg.norm(acc_cmd + params['gravity'] * e3)
++    return F, acc_cmd
++```
+ 
+ Use `make_position_integral()` to create a fresh `{"e": zeros(3)}` dict before the loop. Never use a mutable default for this state.
++
++**Decision rule:** if you are using a small-angle attitude planner, `F = m(g + a_z)` may be acceptable only for small tilts; otherwise use the norm form and match the attitude planner to `acc_cmd + g e3`.
+ 
+ ## Gain Tuning
+ 
+@@ -78,20 +105,8 @@
+ out_dir = f'/root/results/{label}'
+ os.makedirs(out_dir, exist_ok=True)
+ 
+-# Save trajectory:
+ trajectory_matrix = trajectory_planner(waypoints, max_iter, waypoint_times, sample_rate, modes)
+ np.save(os.path.join(out_dir, 'planned_trajectory.npy'), trajectory_matrix)
+-
+-# Save per-command metrics:
+-with open(os.path.join(out_dir, 'metrics_3d.json'), 'w') as f:
+-    json.dump({'mode': mode, **metrics}, f, indent=2)
+-
+-# Save tuning results (same content for every command):
+-with open(os.path.join(out_dir, 'tuning_results.json'), 'w') as f:
+-    json.dump(tuning_results, f, indent=2)
+-
+-# Plots go into out_dir/plots/:
+-plot_quadrotor(actual, desired, time_vec, save_dir=os.path.join(out_dir, 'plots'))
+ ```
+ 
+ ## Saving the Planned Trajectory
+--- before/references/final_gating_check.md
++++ after/references/final_gating_check.md
+@@ -0,0 +1,80 @@
++# Final gating check on saved drone-planning artifacts
++
++Use this checklist when the task has **hard numeric thresholds** and grading reads **on-disk artifacts** (e.g., `/root/results/<id>/planned_trajectory.npy` and per-command metrics JSON). The goal is to prevent reporting stale numbers from memory or from an earlier run.
++
++## Procedure
++
++### 1) Discover result directories and required files
++
++```python
++import json
++import os
++from glob import glob
++import numpy as np
++
++REQ = ["planned_trajectory.npy", "metrics_3d.json"]
++
++result_dirs = sorted([d for d in glob("/root/results/*") if os.path.isdir(d)])
++missing = []
++for d in result_dirs:
++    for f in REQ:
++        p = os.path.join(d, f)
++        if not os.path.exists(p):
++            missing.append(p)
++
++if missing:
++    raise FileNotFoundError("Missing required outputs:\n" + "\n".join(missing))
++print(f"Found {len(result_dirs)} result dirs with required files")
++```
++
++### 2) Load metrics from disk and check thresholds (branching)
++
++```python
++THRESH = {
++    "max_per_timestep_pos_err": 0.05,
++    "SteadyStateError": 0.05,
++}
++
++failures = []
++
++for d in result_dirs:
++    cmd_id = os.path.basename(d)
++
++    # Branch A: metrics json exists and can be parsed
++    try:
++        with open(os.path.join(d, "metrics_3d.json"), "r") as f:
++            metrics = json.load(f)
++    except Exception as e:
++        failures.append((cmd_id, "metrics_3d.json unreadable", str(e)))
++        continue
++
++    # Branch B: check steady-state threshold if present
++    sse = metrics.get("SteadyStateError", None)
++    if isinstance(sse, (int, float)) and sse > THRESH["SteadyStateError"]:
++        failures.append((cmd_id, "SteadyStateError", sse))
++
++    # Optional: if your checker stores max error under any key, check it.
++    for k in ["MaxError", "max_error", "max_per_step_error", "max_per_timestep_pos_err"]:
++        v = metrics.get(k, None)
++        if isinstance(v, (int, float)) and v > THRESH["max_per_timestep_pos_err"]:
++            failures.append((cmd_id, k, v))
++            break
++
++print("FAILURES:")
++for f in failures:
++    print("  ", f)
++```
++
++### 3) Verification + corrective action
++
++- **Pass condition:** `len(failures) == 0` and no required files are missing.
++- **If fail:**
++  1. Do **not** report “all pass”. Instead, print the failing command IDs and which metric(s) exceed thresholds.
++  2. Re-run the planner/controller for those command IDs, overwrite their on-disk artifacts, and then **repeat steps 1–3**.
++
++A common failure mode is to tweak code but forget to regenerate outputs for every command; this procedure catches that.
++
++## Notes
++
++- This chapter focuses on the *final gating step*; it does not prescribe the physics/controller fix.
++- If the metric file does not contain max per-timestep error, call the project-provided checker script/function to compute it from the saved trajectory and simulation logs, then store it in `metrics_3d.json`.

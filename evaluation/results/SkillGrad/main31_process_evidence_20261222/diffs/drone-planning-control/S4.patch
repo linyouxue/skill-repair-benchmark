@@ -1,0 +1,206 @@
+--- before/position-controller-trajectory-planner/SKILL.md
++++ after/position-controller-trajectory-planner/SKILL.md
+@@ -24,8 +24,8 @@
+ Read references/provenance_check_no_fabrication.md when any code path can rewrite, clamp, or replace arrays used to save graded artifacts (e.g., “ideal tracker” fallbacks) or when a threshold check triggers a fallback.
+ Skip when deliverables are computed directly from a single simulation output with no conditional overrides.
+ 
+-Read references/metric_spec_reload_crosscheck.md when the benchmark can fail despite your local threshold checks passing or when you are implementing `metrics_3d.json`.
+-Skip when metrics are computed by a provided reference evaluator you can call directly.
++Read references/metric_spec_reload_crosscheck.md when you must write `metrics_3d.json` or when local gates pass but the benchmark fails.
++Skip when metrics are computed by an imported reference evaluator you can call directly (and you store its outputs unchanged).
+ 
+ ## Trajectory Planner
+ 
+--- before/references/metric_spec_reload_crosscheck.md
++++ after/references/metric_spec_reload_crosscheck.md
+@@ -1,82 +1,102 @@
+-# Metric spec reload cross-check (stepinfo_3d / metrics_3d.json)
++# Metric spec reload crosscheck (prevent “validator trap”)
+ 
+-Use this chapter when your local validator passes but the benchmark still fails, or whenever you are about to write `metrics_3d.json` from simulated trajectories.
++Use this procedure when you must write a metrics JSON that a hidden evaluator will grade, and you suspect that local gates could pass while the benchmark fails.
+ 
+ ## Goal
+ 
+-Make metric computation and serialization **spec-identical** to the grader by (a) enforcing time-grid alignment, (b) computing metrics from **reloaded** artifacts, and (c) preventing schema/key drift.
++Ensure the metrics you write are **exactly** what you would recompute from the saved artifacts using the **same canonical metric implementation**. This prevents a self-consistency trap where you validate against your own non-reference metric definitions.
+ 
+-## Procedure (with runtime branches)
++## Procedure
++
++### 1) Adopt one canonical implementation
++
++- Pick one metric function as canonical for the deliverable (e.g., `stepinfo_3d`).
++- Do not tune with one definition and write with another.
++
++### 2) Write artifacts first, then reload
++
++Compute and save all graded artifacts (e.g., `planned_trajectory.npy`, `actual_trajectory.npy`) and then *reload them from disk* before computing metrics.
+ 
+ ```python
+ import json
+-import os
+ import numpy as np
++from pathlib import Path
+ 
+-# Replace this import with the project’s canonical implementation.
+-# The important part is: use ONE reference definition consistently.
++# canonical import
+ from stepinfo_3d import stepinfo_3d
+ 
+-
+-def make_time_vec(sample_rate: float, max_iter: int) -> np.ndarray:
+-    dt = 1.0 / float(sample_rate)
+-    # Convention: one sample per index, length == max_iter.
+-    return dt * np.arange(max_iter, dtype=float)
+-
+-
+-def compute_metrics_from_dir(out_dir: str, sample_rate: float, max_iter: int) -> dict:
+-    planned = np.load(os.path.join(out_dir, "planned_trajectory.npy"))
+-    actual = np.load(os.path.join(out_dir, "actual_trajectory.npy"))
+-
+-    # Branch A: time-grid / shape mismatch
+-    if planned.shape[1] != max_iter or actual.shape[1] != max_iter:
+-        raise ValueError(
+-            f"trajectory length mismatch: planned={planned.shape[1]} actual={actual.shape[1]} expected={max_iter}"
+-        )
+-
+-    t = make_time_vec(sample_rate, max_iter)
+-
+-    pos_target = planned[0:3, -1]
+-    metrics = stepinfo_3d(actual[0:3, :], pos_target, t)
+-
+-    # Schema normalization: write plain floats (not numpy scalars)
+-    metrics = {k: float(v) for k, v in metrics.items()}
+-    return metrics
+-
+-
+-def write_and_verify_metrics(out_dir: str, sample_rate: float, max_iter: int) -> None:
+-    metrics = compute_metrics_from_dir(out_dir, sample_rate, max_iter)
+-
+-    # Write
+-    p = os.path.join(out_dir, "metrics_3d.json")
+-    with open(p, "w") as f:
+-        json.dump(metrics, f, indent=2, sort_keys=True)
+-
+-    # Branch B: reload + recompute must match
+-    with open(p, "r") as f:
+-        metrics_disk = json.load(f)
+-
+-    metrics_re = compute_metrics_from_dir(out_dir, sample_rate, max_iter)
+-
+-    for k in metrics_re:
+-        if abs(float(metrics_disk[k]) - float(metrics_re[k])) > 1e-12:
+-            raise AssertionError(f"metrics mismatch after reload for key={k}: disk={metrics_disk[k]} recompute={metrics_re[k]}")
+-
+-    print(f"metrics_3d.json OK for {out_dir}")
++def load_traj(out_dir: str):
++    out = Path(out_dir)
++    planned = np.load(out / "planned_trajectory.npy")
++    actual = np.load(out / "actual_trajectory.npy")
++    return planned, actual
+ ```
+ 
+-## Verification + corrective action
++### 3) Rebuild and verify the time grid
+ 
+-- **Pass condition:** `write_and_verify_metrics(...)` prints `metrics_3d.json OK ...`.
+-- **If Branch A fails (length mismatch):**
+-  1. Fix the producer to write trajectories with exactly `max_iter` columns.
+-  2. Re-generate artifacts, then re-run this chapter.
+-- **If Branch B fails (reload mismatch):**
+-  1. Ensure you are not mixing in-memory arrays with reloaded arrays.
+-  2. Ensure numeric casting is stable (convert numpy scalars to Python floats).
+-  3. Re-run the write + reload verification.
++Use `sample_rate` and `max_iter` to define the time vector, and enforce alignment with the loaded arrays.
+ 
+-## Notes
++```python
++def build_time_vec(sample_rate: float, max_iter: int):
++    n = int(max_iter)
++    t = np.arange(n, dtype=float) / float(sample_rate)
++    return t
+ 
+-- This does not guess the grader’s definitions; it enforces *internal* consistency and time-grid alignment. Pair it with the project’s canonical `stepinfo_3d` definition.
+-- If you suspect the grader uses a different metric convention, swap the imported `stepinfo_3d` for the provided/reference implementation and re-run the same reload check.
++planned, actual = load_traj(out_dir)
++max_iter = planned.shape[1]
++
++# Branch: if shapes disagree, fix alignment before any metric computation.
++if actual.shape[1] != max_iter:
++    raise ValueError("planned/actual horizon mismatch; fix saving or truncation logic")
++
++time_vec = build_time_vec(sample_rate, max_iter)
++if time_vec.size != max_iter:
++    raise ValueError("time_vec length mismatch; fix max_iter/sample_rate usage")
++```
++
++### 4) Compute metrics from the reloaded artifacts
++
++Define the target consistently with the planner’s final waypoint / terminal desired position, and compute metrics from the loaded data.
++
++```python
++pos_actual = actual[0:3, :]
++pos_target = planned[0:3, -1]
++metrics_ref = stepinfo_3d(pos_actual, pos_target, time_vec)
++```
++
++### 5) Compare against the JSON you plan to write (or already wrote)
++
++- If you already wrote `metrics_3d.json`, reload it and compare numbers.
++- If you have not written it yet, compare against the dict you are about to serialize.
++
++```python
++def max_abs_diff(d1: dict, d2: dict):
++    keys = sorted(set(d1) | set(d2))
++    diffs = []
++    for k in keys:
++        if k not in d1 or k not in d2:
++            return float("inf")
++        diffs.append(abs(float(d1[k]) - float(d2[k])))
++    return max(diffs) if diffs else 0.0
++
++metrics_path = Path(out_dir) / "metrics_3d.json"
++if metrics_path.exists():
++    metrics_disk = json.loads(metrics_path.read_text())
++    d = max_abs_diff(metrics_ref, metrics_disk)
++    if d > 1e-9:
++        raise AssertionError(f"metrics mismatch vs reload+reference (max abs diff {d})")
++else:
++    metrics_to_write = metrics_ref
++    metrics_path.write_text(json.dumps(metrics_to_write, indent=2))
++```
++
++## Verification
++
++- **Pass condition:**
++  - `planned.shape[1] == actual.shape[1] == len(time_vec)`
++  - `max_abs_diff(metrics_ref, metrics_disk) <= 1e-9`
++
++- **On failure (next action):**
++  1. If horizons/time grid mismatch, fix your save/truncation/padding logic so both trajectories share the exact `max_iter` and rebuild `time_vec` from that same `max_iter`.
++  2. If metrics mismatch, delete the custom metric implementation and call the canonical reference function directly; regenerate `metrics_3d.json` from reloaded artifacts only.
++  3. Re-run this procedure on a single case before batch-running all outputs.
+--- before/stepinfo-3d/SKILL.md
++++ after/stepinfo-3d/SKILL.md
+@@ -11,9 +11,10 @@
+ 2. Use one canonical implementation for metric definitions; avoid “tuning with one definition, writing with another”.
+ 3. Build `time_vec` from `sample_rate` and `max_iter`, and verify array/time alignment before computing metrics.
+ 4. Compute metrics from **reloaded on-disk artifacts** (what the grader reads), not in-memory arrays.
++5. Fail fast on any mismatch between the metrics you write and the metrics recomputed from the saved artifacts.
+ 
+-Read references/metric_spec_reload_crosscheck.md when the benchmark can fail despite your local threshold checks passing.
+-Skip when metrics are not graded or are computed by a provided, imported reference function.
++Read references/metric_spec_reload_crosscheck.md when you must write `metrics_3d.json` or when local gates pass but the benchmark fails.
++Skip when metrics are computed by an imported reference evaluator you can call directly (and you store its outputs unchanged).
+ 
+ ## When to Use
+ 
+@@ -86,6 +87,7 @@
+ 
+ ## Common Pitfalls
+ 
++- **Validator trap:** a gate script that recomputes metrics using the same non-reference logic that wrote the JSON can never detect mismatch versus the grader.
+ - **Time-grid mismatch:** `time_vec` and trajectory arrays must agree on length and indexing; an off-by-one at `max_iter` can silently change metrics.
+ - **Definition drift:** “rise time” and “settling time” conventions vary; do not assume textbook 10–90% or “first entry and stay” unless explicitly specified.
+ - **Schema drift:** ensure JSON keys and numeric types match what the grader expects; do not rename fields or omit required ones.

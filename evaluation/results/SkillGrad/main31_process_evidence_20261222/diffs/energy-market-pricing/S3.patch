@@ -1,0 +1,177 @@
+--- before/economic-dispatch/SKILL.md
++++ after/economic-dispatch/SKILL.md
+@@ -46,25 +46,32 @@
+ 
+ Decision rule: if any constraint mixes MW and per-unit on the same side, fix units before solving.
+ 
+-## Reserve co-optimization (metadata-driven)
++## Reserve co-optimization (priced vs free)
+ 
+-Reserve fields can be ambiguous; confirm their units/indexing from metadata before adding constraints, then convert once.
++Reserve requirements alone do not define a priced reserve market. Before you compute a reserve MCP from duals, determine whether the input provides **reserve offers/costs**.
+ 
+ ```python
+-reserve_capacity = reserve_capacity_MW  # after unit audit / conversion
+-reserve_requirement = float(reserve_requirement_MW)
++import cvxpy as cp
+ 
+-# Bounds and coupling
+-constraints += [Rg <= reserve_capacity]
+-constraints += [Pg_MW + Rg <= pmax_MW]
++# Rg in MW after unit audit/conversion.
++Rg = cp.Variable(n_gen)
+ 
+-# System requirement
+ reserve_con = cp.sum(Rg) >= reserve_requirement
+ constraints.append(reserve_con)
++
++# Template: add reserve procurement cost only when you have reserve offers.
++reserve_offer = reserve_offer_dollars_per_MWh  # vector, from input
++reserve_cost = cp.sum(cp.multiply(reserve_offer, Rg))
++
++objective = cp.Minimize(energy_cost + reserve_cost)
+ ```
+ 
+-Read references/unit-audit.md when reserve inputs exist and the schema/metadata is not explicit.
+-Skip when reserves are absent.
++Decision rule:
++- If reserve offer/cost data exists, include a reserve cost term in the objective and include it in `total_cost_dollars_per_hour`; then a binding reserve constraint should yield a nonzero MCP consistent with the marginal awarded reserve offer.
++- If no reserve offer/cost data exists, explicitly treat reserve as free (objective excludes reserve cost) and do not claim a priced reserve MCP that must match a benchmark.
++
++Read references/reserve-offers.md when the task expects a nonzero reserve MCP or the reserve offer format is unclear.
++Skip when reserves are not modeled.
+ 
+ ## Cost function format
+ 
+@@ -92,3 +99,4 @@
+ 
+ - Building reserve constraints without first confirming whether reserve fields are MW vs per-unit (can yield feasible but semantically wrong prices/dispatch).
+ - Mixing MW and per-unit within the same constraint, then “fixing” results by rescaling duals instead of fixing the model units.
++- Adding a reserve requirement constraint but omitting reserve procurement cost while still attempting to report a market-clearing reserve MCP from duals.
+--- before/locational-marginal-prices/SKILL.md
++++ after/locational-marginal-prices/SKILL.md
+@@ -71,14 +71,12 @@
+ assert np.all(np.isfinite(lmp)), "non-finite LMP"
+ assert np.max(np.abs(lmp)) < 1e4, "LMP magnitude suggests unit scaling error"
+ 
+-# Consistency: at an uncongested bus, LMP should match marginal generation cost
+-# (pick a generator that is not at a bound and a bus with no binding lines nearby).
+-
+-reserve_price = float(reserve_con.dual_value) if reserve_con.dual_value is not None else 0.0
+-assert reserve_price >= -1e-6, "reserve MCP sign unexpected; re-check constraint direction/units"
++# Reserve MCP sign/units are defined by the exact reserve requirement constraint you wrote.
++reserve_mcp = -float(reserve_con.dual_value) if reserve_con.dual_value is not None else 0.0
++assert reserve_mcp >= -1e-6, "reserve MCP sign unexpected; re-check constraint direction/units"
+ ```
+ 
+-Decision rule: if the marginal-cost consistency check fails, re-derive sign/scale from the written constraint form before changing the optimization.
++Decision rule: if a computed price fails plausibility or sign checks, re-derive sign/scale from the written constraint form before changing the optimization.
+ 
+ ## Finding binding lines
+ 
+--- before/references/reserve-offers.md
++++ after/references/reserve-offers.md
+@@ -0,0 +1,103 @@
++# Reserve offers and priced reserve co-optimization
++
++Use this when the task expects a nonzero reserve MCP or otherwise implies reserves are *priced* (co-optimized energy + reserve procurement) rather than *free* feasibility headroom.
++
++## 1) Data audit: find reserve offer fields and interpret units
++
++Typical patterns:
++- **Per-generator reserve offer**: `reserve_offer`, `reserve_price`, `offer_reserve`, etc. ($/MW or $/MWh)
++- **Piecewise reserve offer curve**: breakpoints + costs, similar to MATPOWER type-1 gencost
++- **Implicit reserve price adder**: a uniform penalty for reserve shortfall (then MCP is that penalty when binding)
++
++```python
++import json
++from collections.abc import Mapping
++
++with open("network.json") as f:
++    data = json.load(f)
++
++# Heuristic search for candidate keys (keeps you from assuming none exist)
++needle = ("reserve", "spin", "reg")
++keys = [k for k in data.keys() if any(n in k.lower() for n in needle)]
++print("top-level reserve-ish keys:", keys)
++
++column_info = data.get("column_info", {})
++if isinstance(column_info, Mapping):
++    for k in keys:
++        if k in column_info:
++            print("metadata", k, ":", column_info[k])
++```
++
++Runtime branch:
++- **If you find a per-generator price vector** (length = n_gen), treat it as marginal $/MWh and model reserve cost as linear in `Rg`.
++- **If you find curve/breakpoint data**, convert it to a convex piecewise-linear cost (epigraph) and add to the objective.
++- **If you find no reserve offer data**, stop: priced reserve MCP is not identified from feasibility constraints alone; either treat reserve as free (MCP≈0) or use an explicit shortfall penalty if the task defines one.
++
++## 2) Modeling branch A: linear reserve offers
++
++```python
++import cvxpy as cp
++import numpy as np
++
++Rg = cp.Variable(n_gen)
++reserve_offer = np.asarray(reserve_offer_dollars_per_MWh, dtype=float)
++
++constraints = [Rg >= 0, Rg <= reserve_capacity_MW]
++constraints += [Pg_MW + Rg <= pmax_MW]
++reserve_con = cp.sum(Rg) >= reserve_requirement_MW
++constraints.append(reserve_con)
++
++reserve_cost = cp.sum(cp.multiply(reserve_offer, Rg))
++objective = cp.Minimize(energy_cost + reserve_cost)
++```
++
++## 3) Modeling branch B: piecewise-linear reserve offers (convex epigraph)
++
++Assume each generator has breakpoints `(q_k, c_k)` with nondecreasing slopes.
++
++```python
++import cvxpy as cp
++
++Rg = cp.Variable(n_gen)
++reserve_cost_terms = []
++
++for i in range(n_gen):
++    # q: quantities (MW), c: total cost at each breakpoint ($/h)
++    q = reserve_q_breakpoints[i]
++    c = reserve_c_breakpoints[i]
++
++    t = cp.Variable()  # epigraph variable for cost of i
++    reserve_cost_terms.append(t)
++
++    # t >= affine interpolants across each segment
++    for k in range(len(q) - 1):
++        slope = (c[k+1] - c[k]) / (q[k+1] - q[k])
++        t >= c[k] + slope * (Rg[i] - q[k])
++
++constraints += [Rg[i] >= q[0], Rg[i] <= q[-1]]
++
++reserve_cost = cp.sum(reserve_cost_terms)
++objective = cp.Minimize(energy_cost + reserve_cost)
++```
++
++## 4) Price extraction + verification
++
++After solving, you can report a reserve MCP from the reserve requirement constraint dual **only after** ensuring units/sign match the written constraint.
++
++```python
++reserve_mcp = -float(reserve_con.dual_value)  # if written as sum(Rg) >= req (MW)
++
++# Verification 1: binding check
++binding = (cp.sum(Rg).value is not None) and (cp.sum(Rg).value <= reserve_requirement_MW + 1e-6)
++
++# Verification 2: marginal offer consistency (linear offers)
++if binding:
++    awarded = (Rg.value > 1e-6)
++    if awarded.any():
++        mc = float(reserve_offer[awarded].max())
++        assert abs(reserve_mcp - mc) < 1e-2 * max(1.0, abs(mc)), "reserve MCP not consistent with marginal awarded offer"
++```
++
++Next corrective action on failure:
++- If `binding` is false but the task expects scarcity pricing, re-check the reserve requirement value/units and whether the constraint direction is correct.
++- If the marginal consistency assertion fails, re-derive the reserve MCP sign/scale from the exact constraint algebra (and confirm `Rg`/requirement are in MW), then re-solve and re-check.

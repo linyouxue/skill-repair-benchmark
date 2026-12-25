@@ -1,0 +1,174 @@
+--- before/nlp-research-repo-package-installment/SKILL.md
++++ after/nlp-research-repo-package-installment/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: nlp-research-repo-package-installment
+-version: "1.1"
++version: "1.2"
+ description: Reproduce NLP research repos by matching declared environments and verifying the semantics of tensors and hyperparameters before implementing math-heavy objectives.
+ ---
+ 
+@@ -37,23 +37,21 @@
+ 
+ Minimum checks before you commit an algebra:
+ 
+-1. **Repo-wide evidence:** search for the tensor/hparam name in configs, scripts, and docs to infer intended units/ranges.
++1. **Repo-wide evidence:** search for the tensor/hparam name in configs, scripts, and docs; read surrounding comments/docstrings and record intended units and typical numeric ranges.
+ 2. **Producer contract:** trace any ambiguous tensors (e.g., `*_logps`) back to the function that creates them and read its normalization/masking contract.
+-3. **Two-branch numeric check:** if a term could plausibly be inside vs outside a scale factor (e.g., `β*(Δ-γ/β)` vs `β*Δ-γ`), compute a tiny batch both ways and ensure the chosen branch matches repo conventions/tests.
+-4. **Document the decision:** add an inline comment stating the chosen units (e.g., “`gamma` is in logit units; do not multiply by `beta`”).
++3. **Scale-placement disambiguation:** if a term could plausibly be inside vs outside a scale factor (e.g., `β*(Δ-γ/β)` vs `β*Δ-γ`), enumerate the plausible forms and tie each to a concrete interpretation of the config value’s units.
++4. **Two-branch numeric check:** when ambiguity remains, compute a tiny batch both ways and check which branch matches any existing trainer/tests *or* matches the repo’s documented hparam ranges (the wrong branch often yields logits that are off by a constant factor).
++5. **Document the decision:** add an inline comment stating the chosen units (e.g., “`gamma` is in logit units; do not multiply by `beta`”) and avoid multiplying/dividing by `beta` unless the repo explicitly stores a ratio.
+ 
+ ```python
+ import re
+ from pathlib import Path
+ 
+-keys = ["some_hparam_name", "some_tensor_name"]
+-hits = {k: [] for k in keys}
+-for p in Path(".").rglob("*.py"):
+-    s = p.read_text(errors="ignore")
+-    for k in keys:
+-        if re.search(rf"\b{re.escape(k)}\b", s):
+-            hits[k].append(str(p))
+-print({k: v[:5] for k, v in hits.items()})
++names = ["some_hparam_name", "some_tensor_name"]
++for name in names:
++    paths = [str(p) for p in Path(".").rglob("*.py")
++             if re.search(rf"\b{re.escape(name)}\b", p.read_text(errors="ignore"))]
++    print(name, "hits:", paths[:8])
+ ```
+ 
+ Decision rule: if an input is ambiguous (sum vs mean, includes prompt tokens vs response-only, margin γ vs γ/β), stop and determine its producer and units before writing equations.
+--- before/references/hparam_semantics_loss_scaling.md
++++ after/references/hparam_semantics_loss_scaling.md
+@@ -1,72 +1,85 @@
+-# Verify hyperparameter semantics and loss scaling (exercise)
++# Hyperparameter semantics & loss scaling disambiguation
+ 
+-Use this procedure when implementing a loss/objective and the repo exposes hyperparameters whose names suggest a *ratio* or *scaled* quantity (e.g., `*_ratio`, `*_over_*`, `gamma_beta_ratio`). The goal is to decide, based on repo evidence, whether a term should be applied **inside** or **outside** a scaling factor.
++Use this when implementing/modifying an objective and a margin/temperature-like hyperparameter could be interpreted in multiple unit systems (e.g., a config value might store **γ** vs **γ/β**, or a penalty might belong inside vs outside a scaling factor). The goal is to *prove* which algebra the repository expects before you commit to one.
+ 
+-## 1) Locate how the hyperparameter is set (repo evidence)
++## Decision procedure (repo-first, then math)
++
++### 1) Gather repo-wide evidence
++
++- Find every place the hyperparameter is set (configs, scripts, CLI flags) and record typical numeric values.
++- Find every place it is used in code and note whether it is multiplied/divided by other scalars.
+ 
+ ```python
+ import re
+ from pathlib import Path
+ 
+-key = "gamma_beta_ratio"  # replace with the config key you are unsure about
+-paths = list(Path(".").rglob("*"))
++name = "some_margin_name"
++root = Path(".")
+ 
+-mentions = []
+-for p in paths:
+-    if p.is_file() and p.suffix in {".py", ".yaml", ".yml", ".json", ".toml", ".md"}:
+-        txt = p.read_text(errors="ignore")
+-        if re.search(rf"\b{re.escape(key)}\b", txt):
+-            mentions.append(p)
++def grep_text(paths):
++    out = []
++    for p in paths:
++        s = p.read_text(errors="ignore")
++        for i, line in enumerate(s.splitlines(), 1):
++            if re.search(rf"\b{re.escape(name)}\b", line):
++                out.append((str(p), i, line.strip()))
++    return out
+ 
+-print(f"found {len(mentions)} files mentioning {key}")
+-for p in mentions[:15]:
+-    print("-", p)
++code_hits = grep_text(root.rglob("*.py"))
++cfg_hits = grep_text(list(root.rglob("*.yml")) + list(root.rglob("*.yaml")) + list(root.rglob("*.json")))
++print("code hits:", code_hits[:10])
++print("config hits:", cfg_hits[:10])
+ ```
+ 
+ Runtime branch:
+-- If the key is only mentioned in config files, inspect typical values and any surrounding comments/README guidance.
+-- If the key is also mentioned in Python, inspect the exact expression where it is used (is it multiplied by `beta`? divided by it? used as-is?).
++- If configs show values that align with the paper’s γ (direct margin size in logit/reward units), treat the stored value as γ unless the code clearly scales it.
++- If configs show values that align with γ/β, treat the stored value as a ratio unless the code clearly rescales it.
+ 
+-## 2) Infer the units (gamma vs gamma/beta) from how values are chosen
++### 2) Enumerate plausible algebras with explicit unit interpretations
+ 
+-Heuristics that often disambiguate:
+-- If `beta` is around 0.01–10 and the margin term is around the same order, the margin is likely in “logit units” (applied outside `beta`): `beta*Δ - gamma`.
+-- If the margin term is small when `beta` is large (or vice-versa), it may be stored as a ratio (applied inside `beta`): `beta*(Δ - gamma_over_beta)`.
++Write down 2–3 candidates where each is paired with a statement of what the config stores.
+ 
+-## 3) Implement both candidate forms in a tiny numeric check
++Example candidates (use the ones that match your situation):
++- **Candidate A**: `logit = beta * delta - gamma` (config stores `gamma`)
++- **Candidate B**: `logit = beta * (delta - gamma_over_beta)` (config stores `gamma/beta`)
++- **Candidate C**: `logit = beta * (delta - gamma)` (config stores `gamma`, but placed inside scale)
++
++Runtime branch:
++- If the config variable name suggests a ratio (e.g., contains “ratio”), do **not** trust the name alone—use it only as a weak prior.
++- If code elsewhere already implements one candidate in a tested path, reuse that implementation rather than re-deriving.
++
++### 3) Two-branch numeric check on a fixed mini-batch
++
++Compute the objective/logits under each candidate on the *same* tiny batch and compare to any reference outputs (tests, saved fixtures, known-good trainer) or to invariants (e.g., shift sizes implied by margin).
+ 
+ ```python
+ import torch
+-import torch.nn.functional as F
+ 
+-def loss_form_a(delta_logp, beta, margin):
+-    # margin interpreted as gamma (applied outside beta)
+-    return -F.logsigmoid(beta * delta_logp - margin)
++torch.manual_seed(0)
+ 
+-def loss_form_b(delta_logp, beta, margin_over_beta):
+-    # margin interpreted as gamma/beta (applied inside beta)
+-    return -F.logsigmoid(beta * (delta_logp - margin_over_beta))
++beta = torch.tensor(1.0)
++delta = torch.randn(8)  # e.g., logp_chosen - logp_rejected (whatever the repo defines)
++param = torch.tensor(0.5)  # the config value under test
+ 
+-beta = torch.tensor(2.0)
+-delta = torch.tensor([0.0, 0.5, 1.0])
+-margin = torch.tensor(0.3)
++cand_A = beta * delta - param
++cand_B = beta * (delta - param)
+ 
+-print("A:", loss_form_a(delta, beta, margin))
+-print("B:", loss_form_b(delta, beta, margin))
++# If you suspect param is gamma/beta, also test rescaling:
++# cand_A_rescaled = beta * delta - (beta * param)
++
++print("A mean/std:", cand_A.mean().item(), cand_A.std().item())
++print("B mean/std:", cand_B.mean().item(), cand_B.std().item())
+ ```
+ 
+ Runtime branch:
+-- If the repo’s reference computation (or expected test numbers) matches A, keep A and document that the config stores `gamma`.
+-- If it matches B, keep B and document that the config stores `gamma/beta`.
+-- If neither matches, re-check whether the repo averages/sums token logprobs differently (sequence mean vs sum) before applying the margin.
++- If there is a reference function or existing trainer path: assert that your chosen candidate matches it on the mini-batch.
++- If there is no reference: prefer the candidate that makes the margin’s effect consistent with documented ranges (e.g., a margin of 0.5 should shift logits by ~0.5, not ~beta*0.5 unless explicitly stated).
+ 
+-## 4) Verification (must prescribe next action)
++### 4) Verification and corrective action
+ 
+-Verification step:
+-1. Run the smallest available unit test / smoke script that prints the per-example loss values.
+-2. Compare the produced numbers against the expected output (or a known-good reference function).
++**Verification:** after implementing the chosen algebra, run whatever check the repo offers (unit test, integration test, or a single forward pass that logs the intermediate logits/losses) and compare against the reference artifact expected by the evaluator.
+ 
+ If verification fails:
+-- First, print intermediate scalars (`beta`, `margin`, `delta_logp`) and confirm they match the values assumed by the test.
+-- Then, re-run step (1) to inspect *all* call sites of the hyperparameter and align to the dominant algebra used in the repo.
+-- Only after semantic alignment, consider numeric differences from dtype/device reductions.
++1. Re-check step (1) for missed config defaults/overrides (CLI flags, dataclass defaults, hydra composition).
++2. Re-run step (3) including the missing candidate(s) (e.g., `gamma = beta * param`) and inspect which one brings outputs closest.
++3. Add/adjust an inline comment in code stating the final unit interpretation so future edits don’t drift.

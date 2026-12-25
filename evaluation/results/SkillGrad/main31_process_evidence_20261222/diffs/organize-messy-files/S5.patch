@@ -1,0 +1,253 @@
+--- before/file-organizer/SKILL.md
++++ after/file-organizer/SKILL.md
+@@ -66,9 +66,7 @@
+ 
+ Hard rule: **Never map “uncertain” to a semantic destination folder** (including any all-zero or tie fallback). Route uncertain items to an explicit review holding area (folder or queue) and require additional evidence before any move.
+ 
+-Required artifact: Maintain a `review_queue.csv` (or markdown) listing every unresolved file with (a) extraction length/quality, (b) top-2 scores + margin, and (c) the next evidence to fetch (more pages, alternate extractor, metadata tags).
+-
+-Then: run a second pass (more text, alternate extractor, metadata, or a higher-precision classifier). Only after the review queue is empty should bulk moves happen.
++Then: resolve uncertain items before moving anything in bulk.
+ 
+ Read references/uncertainty-gated-routing.md when any category assignment might be wrong under weak evidence (all-zero, ties, low margin, or extraction failures). Skip when the dataset has deterministic labels (e.g., explicit tags) for every file.
+ 
+@@ -87,6 +85,8 @@
+ 
+ Decision rule: Spot-check the **lowest-margin** decisions (and any score below your best-score threshold) and require recorded high-precision evidence for each sampled file. If evidence is missing or weak, treat it as misfiled: move it back to review, re-extract, and re-classify.
+ 
++Read references/post-move-borderline-audit.md when you moved many files based on heuristic scores and need to ensure semantic correctness. Skip when labels are deterministic and independently validated.
++
+ ## Common Pitfalls
+ 
+ - Treating uncertainty as “pick a fallback folder” instead of “pause moves and resolve via second pass” (and especially using a real category as the fallback).
+--- before/references/post-move-borderline-audit.md
++++ after/references/post-move-borderline-audit.md
+@@ -0,0 +1,56 @@
++# Post-move borderline audit (semantic verification)
++
++Use this when you already moved many files based on heuristic classification and need a systematic way to catch misfiles that “all files moved” checks cannot detect.
++
++## Goal
++
++Find and correct the most likely misclassifications by auditing the **lowest-confidence assignments across all destination folders**.
++
++## Procedure
++
++1. Ensure you saved per-file decision details during classification (path, chosen label, scores, best, second, margin, extraction length, and key matched cues).
++2. Sort decisions by increasing confidence (typically `margin`, then `best`).
++3. Sample bottom-*k* globally (not per-folder spot checks only).
++4. For each sampled file, re-open / re-extract more evidence and confirm the destination is justifiable.
++5. If not justifiable, move the file back to quarantine/review, then re-classify.
++
++## Runnable example (with a runtime branch)
++
++```python
++from __future__ import annotations
++
++from typing import Dict, List
++
++Dec = Dict[str, object]
++
++def bottom_k(decisions: List[Dec], k: int) -> List[Dec]:
++    # lower margin + lower best score are more suspicious
++    return sorted(decisions, key=lambda d: (float(d["margin"]), float(d["best"])))[:k]
++
++# demo decisions
++decisions: List[Dec] = [
++    {"path": "a.pdf", "label": "topic_a", "best": 5.0, "margin": 4.0, "cues": ["explicit_tag"]},
++    {"path": "b.pdf", "label": "topic_b", "best": 2.2, "margin": 0.2, "cues": ["weak_keyword"]},
++    {"path": "c.pdf", "label": "topic_a", "best": 2.0, "margin": 0.0, "cues": []},
++]
++
++suspects = bottom_k(decisions, k=2)
++for d in suspects:
++    cues = list(d.get("cues", []))
++
++    # Branch: missing/weak justification -> send to review
++    if len(cues) == 0 or float(d["margin"]) < 0.5:
++        d["action"] = "move_back_to_quarantine_and_reextract"
++    else:
++        d["action"] = "keep_as_is"
++
++print(suspects)
++```
++
++## Verification + corrective action
++
++- **Verify**: Every suspect decision has a human-justifiable reason (high-precision cue or strong margin).
++  - If any suspect lacks justification: move it back to quarantine, increase evidence quality (more pages/alternate extractor/metadata), then re-run classification.
++
++- **Verify**: After corrections, recompute the bottom-*k* list.
++  - If the new bottom-*k* is still dominated by weak/empty cues: tighten thresholds (`min_best`, `min_margin`) and/or improve extraction before any further moves.
+--- before/references/uncertainty-gated-routing.md
++++ after/references/uncertainty-gated-routing.md
+@@ -1,107 +1,91 @@
+ # Uncertainty-gated routing for semantic file organization
+ 
+-Use this procedure when you must sort heterogeneous files into semantic folders and weak evidence would cause silent misfiling.
++Use this procedure when you are sorting many heterogeneous documents into semantic topic folders and your classifier is heuristic (keyword counts, regex matches, weak metadata) so some assignments will be ambiguous.
+ 
+-## Goal
++## Core idea
+ 
+-- Treat classification uncertainty as a *state* that blocks moves.
+-- Produce an explicit review artifact so borderline items cannot “disappear” into a semantic fallback.
++Uncertainty is a first-class outcome. If evidence is weak, **do not move the file into any real category yet**. Route it into a review queue, gather more evidence, then decide.
+ 
+-## Procedure (with runtime branches)
++### Minimal artifacts
++
++- A quarantine holding area (could be a folder path, or just a list you do not move yet)
++- A `review_queue.csv` (or `.md`) that records *why* each file is unresolved and what evidence to fetch next
++
++## Procedure
++
++1. **Compute scores for every destination label** from the same evidence source.
++2. **Compute confidence surrogates**:
++   - `best_score = max(scores.values())`
++   - `margin = best_score - second_best_score`
++3. **Validate extraction quality** (empty/too short/garbled ⇒ uncertain).
++4. **Gate**: if `best_score < min_best` OR `margin < min_margin` OR extraction failed ⇒ `label=None`.
++5. **Queue** unresolved items into the review artifact; do not move.
++6. **Second pass** for queued items: expand evidence, then re-score and re-gate.
++7. Only once `label is not None` should the file be eligible to move.
++
++## Runnable example (with a runtime branch)
+ 
+ ```python
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+-from pathlib import Path
+-from typing import Dict, Iterable
++from typing import Dict, Iterable, List, Tuple
+ 
+ @dataclass
+ class Decision:
+-    label: str | None          # None => unresolved; do not move
+-    best: tuple[str, float]
+-    second: tuple[str, float]
++    label: str | None
++    best: float
++    second: float
+     margin: float
+     reason: str
+ 
+-def decide(scores: Dict[str, float], *, min_best: float, min_margin: float) -> Decision:
+-    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+-    best = ranked[0]
+-    second = ranked[1] if len(ranked) > 1 else ("<none>", 0.0)
+-    margin = best[1] - second[1]
++def gate(scores: Dict[str, float], text_len: int, *, min_best=2.0, min_margin=1.0) -> Decision:
++    best_label, best = max(scores.items(), key=lambda kv: kv[1])
++    second = sorted(scores.values(), reverse=True)[1] if len(scores) > 1 else 0.0
++    margin = best - second
+ 
+-    # Branch A: all/near-zero evidence -> unresolved (no semantic fallback)
+-    if best[1] < min_best:
++    if text_len < 200:
++        return Decision(None, best, second, margin, "extraction_too_short")
++    if best < min_best:
+         return Decision(None, best, second, margin, "best_below_min")
+-
+-    # Branch B: tie/low separation -> unresolved
+     if margin < min_margin:
+         return Decision(None, best, second, margin, "margin_below_min")
++    return Decision(best_label, best, second, margin, "confident")
+ 
+-    # Branch C: confident
+-    return Decision(best[0], best, second, margin, "confident")
++# --- demo data ---
++items: List[Tuple[str, Dict[str, float], int]] = [
++    ("a.pdf", {"topic_a": 3.0, "topic_b": 0.0}, 500),
++    ("b.pdf", {"topic_a": 2.0, "topic_b": 1.6}, 800),
++    ("c.pdf", {"topic_a": 5.0, "topic_b": 0.0}, 50),
++]
+ 
+-def route(paths: Iterable[Path], score_fn, *, min_best=2.0, min_margin=1.0):
+-    moved, review = [], []
+-    for p in paths:
+-        scores, evidence = score_fn(p)  # evidence can include snippet/meta and extraction diagnostics
+-        d = decide(scores, min_best=min_best, min_margin=min_margin)
++resolved, queue = [], []
++for path, scores, text_len in items:
++    d = gate(scores, text_len)
++    record = {"path": path, "scores": scores, "best": d.best, "margin": d.margin, "reason": d.reason}
++    if d.label is None:  # branch: quarantine
++        queue.append(record)
++    else:               # branch: confident
++        record["label"] = d.label
++        resolved.append(record)
+ 
+-        # Move is conditional on label != None
+-        if d.label is None:
+-            review.append({
+-                "path": str(p),
+-                "reason": d.reason,
+-                "best": d.best,
+-                "second": d.second,
+-                "margin": d.margin,
+-                "evidence": evidence,
+-                "next_evidence": "expand extraction / alternate extractor / metadata tags",
+-            })
+-        else:
+-            moved.append({"path": str(p), "dest": d.label, "margin": d.margin, "evidence": evidence})
+-    return moved, review
++print("resolved:", resolved)
++print("queue:", queue)
+ ```
+ 
+-## Review queue artifact
++## Second-pass evidence menu (choose one or more)
+ 
+-Write `review_queue.csv` (or markdown) containing at least:
+-- file path
+-- extraction length/quality notes (empty/garbled/short)
+-- top-2 labels + scores and margin
+-- next evidence to fetch
++- Extract more text (more pages / more slides) rather than only the first chunk.
++- Use an alternate extractor (different library/CLI) when output is empty/garbled.
++- Pull file metadata (Title/Subject/Keywords) if present.
++- Prefer *high-precision* tags or header fields (explicit subject codes, standardized prefixes) over generic term overlap.
+ 
+-## Second pass: fetch more evidence (choose a branch)
++## Verification + corrective action
+ 
+-- If extraction is empty/garbled: switch extractor or increase scope (more pages/slides/sections).
+-- If margin is low due to topic overlap: prefer high-precision cues (embedded subject tags, metadata fields, DOI/journal, arXiv category tags) over generic keywords.
++After the first pass:
++- **Verify**: `len(queue) == 0` before any bulk move.
++  - If not: do *not* force labels; run the second-pass evidence menu on queued items and re-run gating.
+ 
+-## Verification step (prescribes next action)
+-
+-After the review loop, verify both:
+-1) **No unresolved items** remain.
+-2) **Borderline assignments** are justified.
+-
+-```python
+-def verify(moved, review, *, sample_k=10):
+-    # Check 1: review queue must be empty before finalizing moves
+-    if review:
+-        raise AssertionError(
+-            f"Unresolved items remain ({len(review)}). Next action: run second-pass extraction/scoring on review_queue."
+-        )
+-
+-    # Check 2: spot-check lowest-margin moved items have strong evidence recorded
+-    lowest = sorted(moved, key=lambda r: r.get("margin", 0.0))[: min(sample_k, len(moved))]
+-    weak = [r for r in lowest if not r.get("evidence")]
+-    if weak:
+-        raise AssertionError(
+-            f"Weak-evidence borderline moves detected ({len(weak)}). Next action: move these back to review and re-extract/re-score."
+-        )
+-
+-    return True
+-```
+-
+-If verification fails, do not proceed with more moves; instead:
+-- move weakly-justified files back into the review holding area,
+-- upgrade evidence (second pass),
+-- rerun routing and verification.
++After moving:
++- **Verify**: every moved file has a recorded justification (e.g., matched cues) and no file was moved with `label=None`.
++  - If this fails: move the unjustified files back to quarantine, increase evidence quality (second pass), then re-run the gate.

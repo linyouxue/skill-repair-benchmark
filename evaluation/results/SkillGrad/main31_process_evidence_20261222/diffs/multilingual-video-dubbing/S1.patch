@@ -1,0 +1,618 @@
+--- before/ffmpeg-audio-processing/SKILL.md
++++ after/ffmpeg-audio-processing/SKILL.md
+@@ -1,167 +1,84 @@
+ ---
+ name: ffmpeg-audio-processing
+-description: Extract, normalize, mix, and process audio tracks - audio manipulation and analysis
++description: Extract, resample, normalize, mix, and measure audio with FFmpeg, using version-safe loudness workflows and final artifact validation.
+ ---
+ 
+ # FFmpeg Audio Processing Skill
+ 
+-Extract, normalize, mix, and process audio tracks from video files.
++Extract, resample, normalize, mix, and analyze audio tracks from media files.
+ 
+-## When to Use
++## Plan the pipeline (measure → change → re-measure)
+ 
+-- Extract audio from video
+-- Normalize audio levels
+-- Mix multiple audio tracks
+-- Convert audio formats
+-- Extract specific channels
+-- Adjust audio volume
+-
+-## Extract Audio
++1. Decide the **delivery constraints** first (sample rate, channels, container/codec, loudness target).
++2. Measure on the **actual file you will deliver** (not an intermediate).
++3. After any timing edit (pad/trim/tempo), **re-measure** loudness.
+ 
+ ```bash
+-# Extract as MP3
+-ffmpeg -i video.mp4 -vn -acodec libmp3lame -q:a 2 audio.mp3
+-
+-# Extract as AAC (copy, no re-encode)
+-ffmpeg -i video.mp4 -vn -c:a copy audio.aac
+-
+-# Extract as WAV (uncompressed)
+-ffmpeg -i video.mp4 -vn -acodec pcm_s16le audio.wav
+-
+-# Extract specific audio stream
+-ffmpeg -i video.mp4 -map 0:a:1 -c:a copy audio2.aac
++# Measure then apply changes, then re-measure
++ffmpeg -i input_audio.ext -af "ebur128=peak=true" -f null -
++ffmpeg -i input_audio.ext -af "aresample=48000,pan=mono|c0=c0" output_audio.ext
++ffmpeg -i output_audio.ext -af "ebur128=peak=true" -f null -
+ ```
+ 
+-## Normalize Audio
++## Extract audio
+ 
+ ```bash
+-# Normalize loudness (ITU-R BS.1770-4)
+-ffmpeg -i input.mp4 -af "loudnorm=I=-23:TP=-1.5:LRA=11" output.mp4
++# Extract as WAV (uncompressed)
++ffmpeg -i input_video.ext -vn -c:a pcm_s16le output_audio.wav
+ 
+-# Simple normalization
+-ffmpeg -i input.mp4 -af "volume=2.0" output.mp4
++# Extract and keep original codec (no re-encode)
++ffmpeg -i input_video.ext -vn -c:a copy output_audio.ext
+ 
+-# Peak normalization
+-ffmpeg -i input.mp4 -af "volumedetect" -f null -
+-# Then use the detected peak to normalize
+-ffmpeg -i input.mp4 -af "volume=0.5" output.mp4
++# Extract a specific audio stream
++ffmpeg -i input_video.ext -map 0:a:0 -c:a copy output_audio.ext
+ ```
+ 
+-## Volume Adjustment
++## Resample and channel layout
++
++Prefer explicit resampling and mono downmix (don’t assume defaults).
+ 
+ ```bash
+-# Increase volume by 6dB
+-ffmpeg -i input.mp4 -af "volume=6dB" output.mp4
++# Resample to 48 kHz and downmix to mono deterministically
++ffmpeg -i input_audio.ext -af "aresample=48000,pan=mono|c0=0.5*c0+0.5*c1" -c:a pcm_s16le output_audio.wav
+ 
+-# Decrease volume by 3dB
+-ffmpeg -i input.mp4 -af "volume=-3dB" output.mp4
+-
+-# Set absolute volume
+-ffmpeg -i input.mp4 -af "volume=0.5" output.mp4
++# Force channel count only (when downmix formula is not important)
++ffmpeg -i input_audio.ext -ar 48000 -ac 1 -c:a pcm_s16le output_audio.wav
+ ```
+ 
+-## Channel Operations
++Decision rule: if graders are strict about waveform properties, deliver PCM (e.g., WAV) until the container/codec requirements are confirmed.
++
++## Loudness normalization (version-safe)
++
++Use a workflow that branches on filter capability and always re-measures the final result.
+ 
+ ```bash
+-# Extract left channel
+-ffmpeg -i stereo.mp3 -map_channel 0.0.0 left.mp3
++# One-pass loudnorm (use when two-pass JSON measurement is not supported)
++ffmpeg -i input_audio.ext -af "loudnorm=I=-23:TP=-1.5:LRA=11" -c:a pcm_s16le output_audio.wav
+ 
+-# Extract right channel
+-ffmpeg -i stereo.mp3 -map_channel 0.0.1 right.mp3
+-
+-# Convert stereo to mono
+-ffmpeg -i stereo.mp3 -ac 1 mono.mp3
+-
+-# Convert mono to stereo
+-ffmpeg -i mono.mp3 -ac 2 stereo.mp3
++# Independent measurement (authoritative for reporting)
++ffmpeg -i output_audio.wav -af "ebur128=peak=true" -f null -
+ ```
+ 
+-## Mix Audio Tracks
++Read references/ffmpeg-loudness-version-branch.md when you must report LUFS/TP and the environment’s FFmpeg version is unknown.
++Skip when loudness reporting is not required.
++
++## Mix / replace audio in a video
+ 
+ ```bash
+-# Replace audio track
+-ffmpeg -i video.mp4 -i audio.mp3 -c:v copy -map 0:v:0 -map 1:a:0 output.mp4
++# Replace video audio with new audio (re-encode audio explicitly)
++ffmpeg -i input_video.ext -i input_audio.ext \
++  -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -shortest output_video.ext
+ 
+-# Mix two audio tracks
+-ffmpeg -i video.mp4 -i audio2.mp3 \
+-  -filter_complex "[0:a][1:a]amix=inputs=2:duration=first" \
+-  -c:v copy output.mp4
+-
+-# Mix with volume control
+-ffmpeg -i video.mp4 -i bgm.mp3 \
+-  -filter_complex "[0:a]volume=1.0[voice];[1:a]volume=0.3[music];[voice][music]amix=inputs=2:duration=first" \
+-  -c:v copy output.mp4
++# Mix two tracks with controlled volumes
++ffmpeg -i input_a.ext -i input_b.ext \
++  -filter_complex "[0:a]volume=1.0[a];[1:a]volume=0.3[b];[a][b]amix=inputs=2:duration=first" \
++  -c:a pcm_s16le output_mix.wav
+ ```
+ 
+-## Audio Delay
++Decision rule: prefer `-shortest` only when it is acceptable to truncate to the shorter stream; otherwise pad the shorter stream first.
+ 
+-```bash
+-# Delay audio by 0.5 seconds
+-ffmpeg -i video.mp4 -itsoffset 0.5 -i video.mp4 \
+-  -map 0:v -map 1:a -c copy output.mp4
++## Common pitfalls
+ 
+-# Using adelay filter (milliseconds)
+-ffmpeg -i input.mp4 -af "adelay=500|500" output.mp4
+-```
+-
+-## Sample Rate Conversion
+-
+-```bash
+-# Resample to 48kHz
+-ffmpeg -i input.mp4 -af "aresample=48000" output.mp4
+-
+-# Resample audio only
+-ffmpeg -i input.mp4 -vn -af "aresample=48000" -ar 48000 audio.wav
+-```
+-
+-## Audio Filters
+-
+-```bash
+-# High-pass filter (remove low frequencies)
+-ffmpeg -i input.mp4 -af "highpass=f=200" output.mp4
+-
+-# Low-pass filter (remove high frequencies)
+-ffmpeg -i input.mp4 -af "lowpass=f=3000" output.mp4
+-
+-# Band-pass filter
+-ffmpeg -i input.mp4 -af "bandpass=f=1000:width_type=h:w=500" output.mp4
+-
+-# Fade in/out
+-ffmpeg -i input.mp4 -af "afade=t=in:st=0:d=2,afade=t=out:st=8:d=2" output.mp4
+-```
+-
+-## Audio Analysis
+-
+-```bash
+-# Detect volume levels
+-ffmpeg -i input.mp4 -af "volumedetect" -f null -
+-
+-# Measure loudness (LUFS)
+-ffmpeg -i input.mp4 -af "ebur128=peak=true" -f null -
+-
+-# Get audio statistics
+-ffprobe -v error -select_streams a:0 \
+-  -show_entries stream=sample_rate,channels,bit_rate \
+-  -of json input.mp4
+-```
+-
+-## Combine Multiple Audio Files
+-
+-```bash
+-# Concatenate audio files
+-ffmpeg -i "concat:audio1.mp3|audio2.mp3|audio3.mp3" -c copy output.mp3
+-
+-# Using file list
+-# file 'audio1.mp3'
+-# file 'audio2.mp3'
+-ffmpeg -f concat -safe 0 -i list.txt -c copy output.mp3
+-```
+-
+-## Notes
+-
+-- Use `-vn` to disable video when extracting audio
+-- `-map` to select specific streams
+-- `-af` for audio filters
+-- `-ac` for channel count
+-- `-ar` for sample rate
+-- Normalization may require two passes for accurate results
++- Normalizing and then changing duration/tempo without re-normalizing.
++- Assuming AAC-in-MP4 is always accepted; verify container+codec against the deliverable spec.
++- Claiming measured LUFS based on parsing logs from a non-measurement run.
+--- before/ffmpeg-media-info/SKILL.md
++++ after/ffmpeg-media-info/SKILL.md
+@@ -1,123 +1,51 @@
+ ---
+ name: ffmpeg-media-info
+-description: Analyze media file properties - duration, resolution, bitrate, codecs, and stream information
++description: Inspect media properties with ffprobe/ffmpeg to verify duration, streams, codecs, and delivery constraints on final artifacts.
+ ---
+ 
+ # FFmpeg Media Info Skill
+ 
+-Extract and analyze media file metadata using ffprobe and ffmpeg.
++Inspect media file metadata (duration, streams, codecs, sample rate, channels) and use it to verify deliverable constraints.
+ 
+-## When to Use
++## Quick workflow: probe → decide → verify
+ 
+-- Get video/audio file properties
+-- Check codec information
+-- Verify resolution and bitrate
+-- Analyze stream details
+-- Debug media file issues
+-
+-## Basic Info Commands
++1. Probe input(s) to learn duration and stream properties.
++2. Decide the output constraints (container, codec, sample rate/channels, target duration).
++3. Probe the **final output** to confirm it matches the constraints.
+ 
+ ```bash
+-# Show all file info
+-ffmpeg -i input.mp4
+-
+-# JSON format (detailed)
+-ffprobe -v quiet -print_format json -show_format -show_streams input.mp4
+-
+-# Simple format
+-ffprobe -v quiet -print_format json -show_format input.mp4
++ffprobe -v error -print_format json -show_format -show_streams input.ext > in.json
++ffprobe -v error -print_format json -show_format -show_streams output.ext > out.json
++jq -r '.streams[] | {codec_type, codec_name, sample_rate, channels, channel_layout}' out.json
+ ```
+ 
+-## Duration
++## Codec and container checks
+ 
+ ```bash
+-# Get duration in seconds
+-ffprobe -v error -show_entries format=duration \
+-  -of default=noprint_wrappers=1:nokey=1 input.mp4
++# Container format name (e.g., mov,mp4,m4a,3gp,3g2,mj2)
++ffprobe -v error -show_entries format=format_name -of default=nw=1:nk=1 output.ext
+ 
+-# Duration with timestamp format
+-ffprobe -v error -show_entries format=duration \
+-  -of default=noprint_wrappers=1:nokey=1 -sexagesimal input.mp4
++# Stream codecs (video/audio)
++ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 output.ext
+ ```
+ 
+-## Resolution
++Decision rule: if the evaluator is strict and codec acceptance is uncertain, prefer explicitly requested codecs or a lossless intermediate, then convert once constraints are confirmed.
++
++## Duration and window sanity checks
+ 
+ ```bash
+-# Get video resolution
+-ffprobe -v error -select_streams v:0 \
+-  -show_entries stream=width,height \
+-  -of csv=s=x:p=0 input.mp4
++# Duration in seconds
++ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 input.ext
+ 
+-# Get resolution as JSON
+-ffprobe -v error -select_streams v:0 \
+-  -show_entries stream=width,height \
+-  -of json input.mp4
++# Audio stream duration (when present)
++ffprobe -v error -select_streams a:0 -show_entries stream=duration -of default=nw=1:nk=1 output.ext
+ ```
+ 
+-## Bitrate
++Read references/window-overrun-policy.md when a required segment/window extends past the source duration.
++Skip when all required windows fit within the source duration.
+ 
+-```bash
+-# Get overall bitrate
+-ffprobe -v error -show_entries format=bit_rate \
+-  -of default=noprint_wrappers=1:nokey=1 input.mp4
++## Common pitfalls
+ 
+-# Get video bitrate
+-ffprobe -v error -select_streams v:0 \
+-  -show_entries stream=bit_rate \
+-  -of default=noprint_wrappers=1:nokey=1 input.mp4
+-```
+-
+-## Codec Information
+-
+-```bash
+-# Video codec
+-ffprobe -v error -select_streams v:0 \
+-  -show_entries stream=codec_name,codec_long_name \
+-  -of default=noprint_wrappers=1 input.mp4
+-
+-# Audio codec
+-ffprobe -v error -select_streams a:0 \
+-  -show_entries stream=codec_name,codec_long_name \
+-  -of default=noprint_wrappers=1 input.mp4
+-```
+-
+-## Sample Rate and Channels
+-
+-```bash
+-# Audio sample rate
+-ffprobe -v error -select_streams a:0 \
+-  -show_entries stream=sample_rate \
+-  -of default=noprint_wrappers=1:nokey=1 input.mp4
+-
+-# Audio channels
+-ffprobe -v error -select_streams a:0 \
+-  -show_entries stream=channels \
+-  -of default=noprint_wrappers=1:nokey=1 input.mp4
+-```
+-
+-## Stream Count
+-
+-```bash
+-# Count video streams
+-ffprobe -v error -select_streams v -show_entries stream=index \
+-  -of csv=p=0 input.mp4 | wc -l
+-
+-# Count audio streams
+-ffprobe -v error -select_streams a -show_entries stream=index \
+-  -of csv=p=0 input.mp4 | wc -l
+-```
+-
+-## Frame Rate
+-
+-```bash
+-# Get frame rate
+-ffprobe -v error -select_streams v:0 \
+-  -show_entries stream=r_frame_rate \
+-  -of default=noprint_wrappers=1:nokey=1 input.mp4
+-```
+-
+-## Notes
+-
+-- Use `-v error` to suppress warnings
+-- `-of json` for structured output
+-- `-select_streams` to target specific streams (v:0 for first video, a:0 for first audio)
++- Probing only inputs, then assuming outputs match constraints.
++- Checking sample rate/channels but forgetting codec/container expectations.
++- Reporting timing windows that exceed the delivered media duration without an explicit policy.
+--- before/references/ffmpeg-loudness-version-branch.md
++++ after/references/ffmpeg-loudness-version-branch.md
+@@ -0,0 +1,71 @@
++# FFmpeg loudness measurement/normalization (version-branching)
++
++Use this when you must **hit a LUFS target** and **report measured LUFS/TP**, but you don’t know what FFmpeg build/features are available.
++
++## 1) Detect filter capabilities
++
++Run one of these and inspect the output:
++
++```bash
++ffmpeg -hide_banner -h filter=loudnorm | sed -n '1,120p'
++ffmpeg -hide_banner -filters | grep -i loudnorm || true
++```
++
++Runtime branch:
++- **If help text mentions JSON/two-pass fields** (e.g., `print_format`, `measure_only`, or documents measured_* fields), you can attempt a true two-pass loudnorm.
++- **If not**, do not attempt to parse JSON from stderr; fall back to `ebur128` measurement + one-pass loudnorm (or gain-based normalization).
++
++## 2A) Branch A — two-pass loudnorm (when supported)
++
++```bash
++# Pass 1: measurement (writes JSON-ish stats to stderr)
++ffmpeg -i input.wav -af "loudnorm=I=-23:TP=-1.5:LRA=11:print_format=json" -f null - 2> loudnorm_pass1.log
++
++# Pass 2: apply (fill in measured_* values from pass1 log)
++# NOTE: parse the log outside ffmpeg; then substitute values into loudnorm options.
++ffmpeg -i input.wav -af "loudnorm=I=-23:TP=-1.5:LRA=11" output_norm.wav
++```
++
++## 2B) Branch B — compatible fallback (always available)
++
++```bash
++# Measure integrated loudness and true peak
++ffmpeg -i input.wav -af "ebur128=peak=true" -f null - 2> ebur128_before.log
++
++# Normalize without claiming measured_* fields
++ffmpeg -i input.wav -af "loudnorm=I=-23:TP=-1.5:LRA=11" output_norm.wav
++
++# Re-measure the final audio (authoritative)
++ffmpeg -i output_norm.wav -af "ebur128=peak=true" -f null - 2> ebur128_after.log
++```
++
++## 3) Verification + corrective action
++
++Verification:
++- Parse `ebur128_after.log` and confirm the reported **Integrated loudness** is within your tolerance of the target.
++
++If verification fails:
++1. Ensure you measured the **same file** you will deliver.
++2. If you changed tempo/padding after normalization, move normalization to the end and rerun.
++3. If the target is still missed, switch to a gain-based approach: compute gain from the `ebur128_before.log` integrated loudness, apply `volume=XdB`, then re-measure.
++
++```python
++import re, pathlib
++
++def parse_integrated_lufs(log_text: str):
++    m = re.search(r"Integrated loudness:\s+(-?\d+\.\d+) LUFS", log_text)
++    return float(m.group(1)) if m else None
++
++log = pathlib.Path("ebur128_after.log").read_text(errors="ignore")
++lufs = parse_integrated_lufs(log)
++assert lufs is not None, "Could not parse LUFS; rerun ebur128 with -hide_banner and capture stderr"
++print("measured_lufs", lufs)
++
++# Corrective next step (example): if too loud, reduce gain and re-measure
++if lufs > -22.5:
++    print("Too loud; apply negative gain and re-measure")
++elif lufs < -23.5:
++    print("Too quiet; apply positive gain and re-measure")
++else:
++    print("Within tolerance")
++```
+--- before/references/window-overrun-policy.md
++++ after/references/window-overrun-policy.md
+@@ -0,0 +1,57 @@
++# Policy for segment/window overruns (window end beyond source duration)
++
++Use this when a required segment window extends past the available source media duration.
++
++## Step 1) Measure actual source duration
++
++```bash
++ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 input_video.ext
++```
++
++## Step 2) Choose a policy (branch)
++
++Runtime branch:
++
++### Branch A — Pad/extend the output to honor the window (preferred when windows are “hard”)
++
++- Extend **video** to the required end time by freezing the last frame (or adding black frames).
++- Extend **audio** with silence to the same end time.
++- Keep the report window times unchanged; your placed media reaches them.
++
++```bash
++# Extend video by freezing last frame to a target duration
++ffmpeg -i input_video.ext -vf "tpad=stop_mode=clone:stop_duration=1" -c:v libx264 -an video_extended.mp4
++
++# Extend audio to target duration with silence
++ffmpeg -i input_audio.ext -af "apad" -t 1 output_audio_padded.wav
++```
++
++### Branch B — Clamp to source duration and make the report consistent (only when allowed)
++
++- Do not extend media.
++- Clamp placement end to source duration.
++- Update any report fields so that `window_end` and `placed_end` are consistent with the chosen rule (and compute drift against the clamped window, not the original).
++
++```python
++# Example: enforce internal consistency between window and placement when clamping
++source_dur = 0.0
++window_start, window_end = 0.0, 0.0
++placed_start = window_start
++placed_end = min(window_end, source_dur)
++window_end_effective = placed_end
++assert window_end_effective == placed_end
++```
++
++## Step 3) Verification + corrective action
++
++Verification:
++1. Re-probe the **final output** duration.
++2. Check that the report fields match the chosen policy (no “window_end beyond duration” without an explicit rule).
++
++```bash
++ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 output_video.ext
++```
++
++If verification fails:
++- If the output duration is still shorter than required, increase the pad/extend duration and re-render.
++- If the report is inconsistent, regenerate the report from the same timestamps used to build the media (single source of truth).
+--- before/text-to-speech/SKILL.md
++++ after/text-to-speech/SKILL.md
+@@ -1,62 +1,74 @@
+ ---
+-
+ name: text-to-speech
+-description: "Practical mastering steps for TTS audio: cleanup, loudness normalization, alignment, and delivery specs."
++description: Produce delivery-ready TTS audio by selecting a viable engine, cleaning segments, aligning timing, and verifying loudness and output specs.
+ ---
+ 
+ # SKILL: TTS Audio Mastering
+ 
+-This skill focuses on producing clean, consistent, and delivery-ready TTS audio for video tasks. It covers speech cleanup, loudness normalization, segment boundaries, and export specs.
++Produce clean, consistent, delivery-ready TTS audio for video dubbing: engine selection, segment processing, timing, loudness, and export specs.
+ 
+-## 1. TTS Engine & Output Basics
++## Choose an engine (quality + reliability)
+ 
+-Choose a TTS engine based on deployment constraints and quality needs:
++Prefer a ranked fallback strategy so you don’t silently degrade quality.
+ 
+-* **Neural offline** (e.g., Kokoro): stable, high quality, no network dependency.
+-* **Cloud TTS** (e.g., Edge-TTS / OpenAI TTS): convenient, higher naturalness but network-dependent.
+-* **Formant TTS** (e.g., espeak-ng): for prototyping only; often less natural.
++1. **Offline neural TTS** (preferred): deterministic and network-free.
++2. **Cloud neural TTS**: only if network/auth is known to work.
++3. **Formant TTS** (e.g., espeak): last resort; if “human-level” quality is required, stop and switch engines/models instead of proceeding.
+ 
+-**Key rule:** Always confirm the **native sample rate** of the generated audio before resampling for video delivery.
++```bash
++# Quick viability checks (examples)
++command -v piper || true
++command -v espeak-ng || true
++python -c "import shutil; print('has_cloud_cli', bool(shutil.which('edge-tts')))"
++```
+ 
+----
++Decision rule: if the deliverable is judged on naturalness and only formant TTS is available, treat it as a blocker and look for an offline neural model before rendering the final video.
+ 
+-## 2. Speech Cleanup (Per Segment)
++## Segment cleanup (simple, repeatable)
+ 
+-Apply lightweight processing to avoid common artifacts:
++Apply lightweight cleanup consistently across segments.
+ 
+-* **Rumble/DC removal:** high-pass filter around **20 Hz**
+-* **Harshness control:** optional low-pass around **16 kHz** (helps remove digital fizz)
+-* **Click/pop prevention:** short fades at boundaries (e.g., **50 ms** fade-in and fade-out)
++```bash
++# High-pass + gentle low-pass + short fades
++ffmpeg -i segment_in.ext -af "highpass=f=20,lowpass=f=16000,afade=t=in:st=0:d=0.05,afade=t=out:st=0:d=0.05" segment_out.wav
++```
+ 
+-Recommended FFmpeg pattern (example):
++## Timing: honor windows explicitly
+ 
+-* Add filters in a single chain, and keep them consistent across segments.
++For windowed dubbing, decide a policy for windows that exceed available media and keep media + report consistent.
+ 
+----
++```bash
++# Pad a short segment to a target length (seconds)
++ffmpeg -i segment_in.wav -af "apad=pad_dur=1.0" -t 1.0 segment_padded.wav
++```
+ 
+-## 3. Loudness Normalization
++Read references/window-overrun-policy.md when a required segment/window extends past the source duration.
++Skip when all windows lie within the source duration.
+ 
+-Target loudness depends on the benchmark/task spec. A common target is ITU-R BS.1770 loudness measurement:
++## Loudness normalization and reporting
+ 
+-* **Integrated loudness:** **-23 LUFS**
+-* **True peak:** around **-1.5 dBTP**
+-* **LRA:** around **11** (optional)
++Measure after all edits; normalize; then re-measure the **final** waveform.
+ 
+-Recommended workflow:
++```bash
++ffmpeg -i final_mix.wav -af "ebur128=peak=true" -f null -
++ffmpeg -i final_mix.wav -af "loudnorm=I=-23:TP=-1.5:LRA=11" final_norm.wav
++ffmpeg -i final_norm.wav -af "ebur128=peak=true" -f null -
++```
+ 
+-1. **Measure loudness** using FFmpeg `ebur128` (or equivalent meter).
+-2. **Apply normalization** (e.g., `loudnorm`) as the final step after cleanup and timing edits.
+-3. If you adjust tempo/duration after normalization, re-normalize again.
++Read references/ffmpeg-loudness-version-branch.md when `loudnorm` options vary by FFmpeg version or you must report measured LUFS.
++Skip when loudness is not graded.
+ 
+----
++## Post-write verification (don’t ship on assumptions)
+ 
+-## 4. Timing & Segment Boundary Handling
++```bash
++# Verify sample rate, channels, duration, codec on the final deliverable
++ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,channel_layout -of json output_video.ext
++```
+ 
+-When stitching segment-level TTS into a full track:
++Decision rule: if any required field is ambiguous (codec/container acceptance, loudness target, window policy), re-check the spec and regenerate rather than guessing.
+ 
+-* Match each segment to its target window as closely as possible.
+-* If a segment is shorter than its window, pad with silence.
+-* If a segment is longer, use gentle duration control (small speed change) or truncate carefully.
+-* Always apply boundary fades after padding/trimming to avoid clicks.
++## Common pitfalls
+ 
+-**Sync guideline:** keep end-to-end drift small (e.g., **<= 0.2s**) unless the task states otherwise.
++- Proceeding after a cloud TTS failure by silently falling back to low-quality speech.
++- Measuring loudness on an intermediate file and reporting it for a different final file.
++- Clamping timing windows without making the report fields consistent with the chosen policy.
