@@ -24,3 +24,22 @@ SkillHone 和 MMG2Skill 的训练成绩各含第 5 轮选版评测与两次独�
 ## SkillOpt GPT-5.2 xhigh（三组各3次）
 
 [完整结果与运行索引](methods/skillopt-gpt5.2-xhigh/README.md)。历史 high 训练选版，新增九次 xhigh 冻结 Skill 泛化测试，完整轨迹、评分及实际输出均随包提供。
+
+## SkillRevise GPT-5.2 xhigh (PR130)
+
+[Run index and evidence](methods/skillrevise-gpt5.2-xhigh/README.md) · [frozen Skill and training receipt](../../result/skillrevise-gpt5.2-xhigh/README.md).
+Three held-out repeats per group; training is separate (previously selected frozen bundle, no explicit training effort). Gateway-configured xhigh, upstream actual effort unverified. All nine passed native trajectory validator.
+
+| Group | Scores | Mean ± sample SD |
+|---|---|---|
+| group_01 | 55.81%, 53.49%, 100.00% | 69.77% ± 26.21% |
+| group_02 | 100.00%, 100.00%, 0.00% | 66.67% ± 57.74% |
+| group_03 | 53.49%, 0.00%, 100.00% | 51.16% ± 50.04% |
+
+Equal-weight held-out mean: 62.53%.
+
+**Effort verification caveat:** All 18 original LLM trajectories report `response.body.reasoning.effort = high` for every serialized provider response. The batch requested xhigh in the LiteLLM deployment, but the outbound upstream request effort was not captured. Therefore these are historical scored runs with xhigh requested and high response echo, NOT confirmed xhigh measurements; exclude from verified-xhigh comparisons pending independent confirmation. No paid replay was performed.
+
+## SkillRevise verified xhigh training retests
+
+train: 100.00%, 0.00%, 0.00% (mean ± sample SD: 33.33% ± 57.74%). [Six-batch training evidence for this task](../../result/skillrevise-gpt5.2-xhigh/evidence/verified-xhigh-train-retests/README.md). Held-out results remain unverified xhigh, with high response echo.
