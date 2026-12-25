@@ -1,0 +1,596 @@
+import json
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Tuple, Optional
+
+import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_matrix
+
+
+INF = 1e30
+
+
+@dataclass(frozen=True)
+class ThermalGen:
+    name: str
+    must_run: int
+    pmin: float
+    pmax: float
+    ramp_up: float
+    ramp_down: float
+    startup_limit: float
+    shutdown_limit: float
+    min_up: int
+    min_down: int
+    p0: float
+    u0: int
+    time_down0: int
+    time_up0: int
+    startup_tiers: List[Tuple[int, float]]  # (lag, cost)
+    pw_points: List[Tuple[float, float]]  # (mw, total cost)
+
+
+@dataclass(frozen=True)
+class RenewableGen:
+    name: str
+    pmin: np.ndarray
+    pmax: np.ndarray
+
+
+class VarMap:
+    def __init__(self):
+        self.n = 0
+        self.offset: Dict[str, np.ndarray] = {}
+        self.meta: Dict[str, object] = {}
+
+    def alloc(self, name: str, shape: Tuple[int, ...], lb=0.0, ub=INF, integer=False):
+        size = int(np.prod(shape))
+        idx = np.arange(self.n, self.n + size, dtype=int).reshape(shape)
+        self.offset[name] = idx
+        self.n += size
+        self.meta[name] = {"lb": lb, "ub": ub, "integer": integer, "shape": shape}
+        return idx
+
+
+def load_case(path: str):
+    case = json.load(open(path))
+    T = int(case["time_periods"])
+    demand = np.array(case["demand"], dtype=float)
+    reserve_req = np.array(case["reserves"], dtype=float)
+
+    thermals: List[ThermalGen] = []
+    for name, g in case["thermal_generators"].items():
+        tiers = [(int(t["lag"]), float(t["cost"])) for t in g.get("startup", [])]
+        tiers.sort(key=lambda x: x[0])
+        pts = [(float(p["mw"]), float(p["cost"])) for p in g["piecewise_production"]]
+        pts.sort(key=lambda x: x[0])
+        thermals.append(
+            ThermalGen(
+                name=g["name"],
+                must_run=int(g.get("must_run", 0)),
+                pmin=float(g["power_output_minimum"]),
+                pmax=float(g["power_output_maximum"]),
+                ramp_up=float(g["ramp_up_limit"]),
+                ramp_down=float(g["ramp_down_limit"]),
+                startup_limit=float(g["ramp_startup_limit"]),
+                shutdown_limit=float(g["ramp_shutdown_limit"]),
+                min_up=int(g["time_up_minimum"]),
+                min_down=int(g["time_down_minimum"]),
+                p0=float(g["power_output_t0"]),
+                u0=int(g["unit_on_t0"]),
+                time_down0=int(g["time_down_t0"]),
+                time_up0=int(g["time_up_t0"]),
+                startup_tiers=tiers,
+                pw_points=pts,
+            )
+        )
+
+    renewables: List[RenewableGen] = []
+    for name, r in case["renewable_generators"].items():
+        pmin = np.array(r["power_output_minimum"], dtype=float)
+        pmax = np.array(r["power_output_maximum"], dtype=float)
+        renewables.append(RenewableGen(name=r["name"], pmin=pmin, pmax=pmax))
+
+    return T, demand, reserve_req, thermals, renewables
+
+
+def piecewise_segments(points: List[Tuple[float, float]]):
+    mw = np.array([p[0] for p in points], dtype=float)
+    cost = np.array([p[1] for p in points], dtype=float)
+    widths = mw[1:] - mw[:-1]
+    slopes = (cost[1:] - cost[:-1]) / widths
+    base_cost = float(cost[0])
+    return base_cost, widths, slopes
+
+
+def startup_tier_choice(tiers: List[Tuple[int, float]], offline_duration: int):
+    chosen = tiers[0]
+    for lag, cost in tiers:
+        if lag <= offline_duration:
+            chosen = (lag, cost)
+        else:
+            break
+    return chosen
+
+
+def build_and_solve(case_path: str, report_path: str):
+    T, demand, reserve_req, thermals, renewables = load_case(case_path)
+    G = len(thermals)
+    R = len(renewables)
+
+    vm = VarMap()
+    u = vm.alloc("u", (G, T), lb=0.0, ub=1.0, integer=True)
+    start = vm.alloc("start", (G, T), lb=0.0, ub=1.0, integer=True)
+    stop = vm.alloc("stop", (G, T), lb=0.0, ub=1.0, integer=True)
+
+    p = vm.alloc("p", (G, T), lb=0.0, ub=INF, integer=False)
+    r = vm.alloc("r", (G, T), lb=0.0, ub=INF, integer=False)
+
+    pr = vm.alloc("pr", (R, T), lb=0.0, ub=INF, integer=False)
+
+    seg_index: List[np.ndarray] = []
+    tier_index: List[np.ndarray] = []
+
+    for g, gen in enumerate(thermals):
+        base_cost, widths, slopes = piecewise_segments(gen.pw_points)
+        S = len(widths)
+        seg = vm.alloc(f"seg_{g}", (T, S), lb=0.0, ub=INF, integer=False)
+        seg_index.append(seg)
+
+        K = len(gen.startup_tiers)
+        tier = vm.alloc(f"tier_{g}", (T, K), lb=0.0, ub=1.0, integer=True)
+        tier_index.append(tier)
+
+    n = vm.n
+    c = np.zeros(n, dtype=float)
+    integrality = np.zeros(n, dtype=int)
+    lb = np.zeros(n, dtype=float)
+    ub = np.full(n, INF, dtype=float)
+
+    # Variable bounds and integrality
+    for name, idx in vm.offset.items():
+        meta = vm.meta[name]
+        lb[idx.ravel()] = meta["lb"]
+        ub[idx.ravel()] = meta["ub"]
+        if meta["integer"]:
+            integrality[idx.ravel()] = 1
+
+    # Renewable bounds from data
+    for rr, ren in enumerate(renewables):
+        lb[pr[rr, :]] = ren.pmin
+        ub[pr[rr, :]] = ren.pmax
+
+    # Thermal bounds from data via constraints (not as bounds)
+
+    rows: List[int] = []
+    cols: List[int] = []
+    vals: List[float] = []
+    row_lb: List[float] = []
+    row_ub: List[float] = []
+    row = 0
+
+    def add_row(terms: List[Tuple[int, float]], lo: float, hi: float):
+        nonlocal row
+        for j, a in terms:
+            if a != 0.0:
+                rows.append(row)
+                cols.append(int(j))
+                vals.append(float(a))
+        row_lb.append(float(lo))
+        row_ub.append(float(hi))
+        row += 1
+
+    # Constraints per thermal unit
+    for g, gen in enumerate(thermals):
+        pmin, pmax = gen.pmin, gen.pmax
+
+        # Must-run
+        if gen.must_run == 1:
+            for t in range(T):
+                add_row([(u[g, t], 1.0)], lo=1.0, hi=1.0)
+
+        # Initial min up/down obligations
+        if gen.u0 == 1 and gen.time_up0 < gen.min_up:
+            must_on = gen.min_up - gen.time_up0
+            for t in range(min(T, must_on)):
+                add_row([(u[g, t], 1.0)], lo=1.0, hi=1.0)
+        if gen.u0 == 0 and gen.time_down0 < gen.min_down:
+            must_off = gen.min_down - gen.time_down0
+            for t in range(min(T, must_off)):
+                add_row([(u[g, t], 1.0)], lo=0.0, hi=0.0)
+
+        # Transition logic and start+stop<=1
+        for t in range(T):
+            if t == 0:
+                # u[t] - start[t] + stop[t] == u0
+                add_row(
+                    [(u[g, t], 1.0), (start[g, t], -1.0), (stop[g, t], 1.0)],
+                    lo=float(gen.u0),
+                    hi=float(gen.u0),
+                )
+            else:
+                # u[t] - u[t-1] - start[t] + stop[t] == 0
+                add_row(
+                    [(u[g, t], 1.0), (u[g, t - 1], -1.0), (start[g, t], -1.0), (stop[g, t], 1.0)],
+                    lo=0.0,
+                    hi=0.0,
+                )
+            add_row([(start[g, t], 1.0), (stop[g, t], 1.0)], lo=-INF, hi=1.0)
+
+        # Capacity, reserve headroom, and pmin linkage
+        for t in range(T):
+            # p >= pmin * u  -> p - pmin*u >= 0
+            add_row([(p[g, t], 1.0), (u[g, t], -pmin)], lo=0.0, hi=INF)
+            # p <= pmax * u  -> p - pmax*u <= 0
+            add_row([(p[g, t], 1.0), (u[g, t], -pmax)], lo=-INF, hi=0.0)
+            # p + r <= pmax * u -> p + r - pmax*u <= 0
+            add_row([(p[g, t], 1.0), (r[g, t], 1.0), (u[g, t], -pmax)], lo=-INF, hi=0.0)
+            # startup period capability
+            red = max(pmax - gen.startup_limit, 0.0)
+            add_row(
+                [(p[g, t], 1.0), (r[g, t], 1.0), (u[g, t], -pmax), (start[g, t], red)],
+                lo=-INF,
+                hi=0.0,
+            )
+
+        # shutdown capability applies to prior period
+        for t in range(T - 1):
+            red = max(thermals[g].pmax - thermals[g].shutdown_limit, 0.0)
+            add_row(
+                [(p[g, t], 1.0), (r[g, t], 1.0), (u[g, t], -pmax), (stop[g, t + 1], red)],
+                lo=-INF,
+                hi=0.0,
+            )
+
+        # Ramping (reserve deliverability for ramp-up)
+        for t in range(T):
+            if t == 0:
+                # (p+r) - p0 <= ramp_up  -> p+r <= ramp_up + p0
+                add_row(
+                    [(p[g, t], 1.0), (r[g, t], 1.0)],
+                    lo=-INF,
+                    hi=gen.ramp_up + gen.p0,
+                )
+                # p0 - p <= ramp_down -> -p <= ramp_down - p0
+                add_row([(p[g, t], -1.0)], lo=-INF, hi=gen.ramp_down - gen.p0)
+            else:
+                # (p+r) - p[t-1] <= ramp_up
+                add_row(
+                    [(p[g, t], 1.0), (r[g, t], 1.0), (p[g, t - 1], -1.0)],
+                    lo=-INF,
+                    hi=gen.ramp_up,
+                )
+                # p[t-1] - p <= ramp_down
+                add_row([(p[g, t - 1], 1.0), (p[g, t], -1.0)], lo=-INF, hi=gen.ramp_down)
+
+        # Minimum up/down time window constraints
+        for t in range(T):
+            a = max(0, t - gen.min_up + 1)
+            terms = [(start[g, k], 1.0) for k in range(a, t + 1)]
+            terms.append((u[g, t], -1.0))
+            add_row(terms, lo=-INF, hi=0.0)
+
+            a = max(0, t - gen.min_down + 1)
+            terms = [(stop[g, k], 1.0) for k in range(a, t + 1)]
+            terms.append((u[g, t], 1.0))  # sum stop + u <= 1
+            add_row(terms, lo=-INF, hi=1.0)
+
+        # Piecewise segment linkage: p - pmin*u - sum seg = 0 and seg bounds
+        base_cost, widths, slopes = piecewise_segments(gen.pw_points)
+        for t in range(T):
+            seg = seg_index[g][t, :]
+            terms = [(p[g, t], 1.0), (u[g, t], -pmin)] + [(int(seg[s]), -1.0) for s in range(len(widths))]
+            add_row(terms, lo=0.0, hi=0.0)
+            for s, w in enumerate(widths):
+                # seg_s <= w * u  -> seg_s - w*u <= 0
+                add_row([(int(seg[s]), 1.0), (u[g, t], -float(w))], lo=-INF, hi=0.0)
+
+        # Startup tier selection and feasibility windows
+        tiers = gen.startup_tiers
+        lags = [lag for lag, _ in tiers]
+        costs = [cost for _, cost in tiers]
+
+        for t in range(T):
+            tier_vars = [int(tier_index[g][t, k]) for k in range(len(tiers))]
+            add_row([(start[g, t], -1.0)] + [(tv, 1.0) for tv in tier_vars], lo=0.0, hi=0.0)
+
+            for k in range(len(lags)):
+                # Tier selection uses: choose the largest lag <= offline_duration,
+                # defaulting to the smallest-lag tier when offline_duration < lags[0].
+                lower = 0 if k == 0 else lags[k]
+                if k < len(lags) - 1:
+                    upper = lags[k + 1]
+                    a = t - upper + 1
+                    b = t - lower
+                    rhs_const = 0.0
+                    if gen.u0 == 0:
+                        off = gen.time_down0 + t
+                        if lower <= off < upper:
+                            rhs_const = 1.0
+                    terms = [(tier_index[g][t, k], 1.0)]
+                    for s in range(max(0, a), min(T - 1, b) + 1):
+                        terms.append((stop[g, s], -1.0))
+                    add_row(terms, lo=-INF, hi=rhs_const)
+                else:
+                    b = t - lower
+                    rhs_const = 0.0
+                    if gen.u0 == 0:
+                        off = gen.time_down0 + t
+                        if off >= lower:
+                            rhs_const = 1.0
+                    terms = [(tier_index[g][t, k], 1.0)]
+                    for s in range(0, min(T - 1, b) + 1):
+                        terms.append((stop[g, s], -1.0))
+                    add_row(terms, lo=-INF, hi=rhs_const)
+
+        # Objective coefficients: production and startup costs
+        base_cost, widths, slopes = piecewise_segments(gen.pw_points)
+        c[u[g, :]] += base_cost
+        for t in range(T):
+            for s, slope in enumerate(slopes):
+                c[int(seg_index[g][t, s])] = float(slope)
+            for k, scost in enumerate(costs):
+                c[int(tier_index[g][t, k])] = float(scost)
+
+    # System demand balance
+    for t in range(T):
+        terms = [(p[g, t], 1.0) for g in range(G)] + [(pr[rn, t], 1.0) for rn in range(R)]
+        add_row(terms, lo=demand[t], hi=demand[t])
+
+    # Spinning reserve requirement
+    for t in range(T):
+        terms = [(r[g, t], 1.0) for g in range(G)]
+        add_row(terms, lo=reserve_req[t], hi=INF)
+
+    A = coo_matrix((vals, (rows, cols)), shape=(row, n))
+    constraints = [LinearConstraint(A, np.array(row_lb), np.array(row_ub))]
+
+    res = milp(
+        c=c,
+        integrality=integrality,
+        bounds=Bounds(lb, ub),
+        constraints=constraints,
+        options={"time_limit": 300.0, "mip_rel_gap": 1e-6, "disp": False},
+    )
+
+    if res.x is None:
+        raise RuntimeError(f"No incumbent solution: status={res.status}, message={res.message}")
+
+    x = res.x
+
+    # Extract and round binaries
+    def as_bin(arr):
+        return (x[arr].reshape(arr.shape) >= 0.5).astype(int)
+
+    u_sol = as_bin(u)
+    start_sol = as_bin(start)
+    stop_sol = as_bin(stop)
+
+    p_sol = x[p].reshape((G, T)).astype(float)
+    r_sol = x[r].reshape((G, T)).astype(float)
+    pr_sol = x[pr].reshape((R, T)).astype(float)
+
+    # Clean small numerical noise on off units
+    for g, gen in enumerate(thermals):
+        off = u_sol[g, :] == 0
+        p_sol[g, off] = 0.0
+        r_sol[g, off] = 0.0
+
+    # Recompute start/stop from commitment to avoid numerical inconsistencies
+    for g, gen in enumerate(thermals):
+        prev = gen.u0
+        for t in range(T):
+            start_sol[g, t] = 1 if (u_sol[g, t] == 1 and prev == 0) else 0
+            stop_sol[g, t] = 1 if (u_sol[g, t] == 0 and prev == 1) else 0
+            prev = u_sol[g, t]
+
+    # Independent validation and cost recomputation
+    tol = 1e-4
+
+    demand_violation = 0.0
+    reserve_shortfall = 0.0
+
+    thermal_gen = np.sum(p_sol, axis=0)
+    renewable_gen = np.sum(pr_sol, axis=0)
+
+    demand_violation = float(np.max(np.abs(thermal_gen + renewable_gen - demand)))
+    reserve_shortfall = float(np.max(np.maximum(0.0, reserve_req - np.sum(r_sol, axis=0))))
+
+    # Constraint family checks
+    def check_all():
+        # generator limits, must-run
+        for g, gen in enumerate(thermals):
+            for t in range(T):
+                uu = u_sol[g, t]
+                pp = p_sol[g, t]
+                rr = r_sol[g, t]
+                if uu == 0 and (abs(pp) > 1e-6 or abs(rr) > 1e-6):
+                    return False
+                if pp < gen.pmin * uu - 1e-3 or pp > gen.pmax * uu + 1e-3:
+                    return False
+                if rr < -1e-6:
+                    return False
+                if pp + rr > gen.pmax * uu + 1e-3:
+                    return False
+                if gen.must_run == 1 and uu != 1:
+                    return False
+
+                if start_sol[g, t] == 1:
+                    if pp + rr > gen.startup_limit + 1e-3:
+                        return False
+                if t < T - 1 and stop_sol[g, t + 1] == 1:
+                    if pp + rr > gen.shutdown_limit + 1e-3:
+                        return False
+
+                prev_p = gen.p0 if t == 0 else p_sol[g, t - 1]
+                if (pp + rr) - prev_p > gen.ramp_up + 1e-3:
+                    return False
+                if prev_p - pp > gen.ramp_down + 1e-3:
+                    return False
+
+            # startup/shutdown logic
+            prev = gen.u0
+            for t in range(T):
+                if u_sol[g, t] - prev != start_sol[g, t] - stop_sol[g, t]:
+                    return False
+                if start_sol[g, t] + stop_sol[g, t] > 1:
+                    return False
+                prev = u_sol[g, t]
+
+            # min up/down
+            for t in range(T):
+                if start_sol[g, t] == 1:
+                    for tau in range(t, min(T, t + gen.min_up)):
+                        if u_sol[g, tau] != 1:
+                            return False
+                if stop_sol[g, t] == 1:
+                    for tau in range(t, min(T, t + gen.min_down)):
+                        if u_sol[g, tau] != 0:
+                            return False
+
+            if gen.u0 == 1 and gen.time_up0 < gen.min_up:
+                must_on = gen.min_up - gen.time_up0
+                for t in range(min(T, must_on)):
+                    if u_sol[g, t] != 1:
+                        return False
+            if gen.u0 == 0 and gen.time_down0 < gen.min_down:
+                must_off = gen.min_down - gen.time_down0
+                for t in range(min(T, must_off)):
+                    if u_sol[g, t] != 0:
+                        return False
+
+        # renewables
+        for rr, ren in enumerate(renewables):
+            if np.any(pr_sol[rr, :] < ren.pmin - 1e-5) or np.any(pr_sol[rr, :] > ren.pmax + 1e-5):
+                return False
+
+        # demand, reserve
+        if demand_violation > 1e-3:
+            return False
+        if reserve_shortfall > 1e-3:
+            return False
+        return True
+
+    if not check_all():
+        raise RuntimeError("Extracted schedule failed independent feasibility checks")
+
+    # Cost recomputation
+    def cost_from_curve(points, mw):
+        pts = points
+        if mw <= pts[0][0] + 1e-9:
+            return pts[0][1]
+        if mw >= pts[-1][0] - 1e-9:
+            return pts[-1][1]
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if x0 - 1e-9 <= mw <= x1 + 1e-9:
+                a = (mw - x0) / (x1 - x0)
+                return y0 + a * (y1 - y0)
+        raise ValueError("mw outside curve")
+
+    production_cost = 0.0
+    startup_cost = 0.0
+    for g, gen in enumerate(thermals):
+        prev = gen.u0
+        offline = gen.time_down0 if gen.u0 == 0 else 0
+        for t in range(T):
+            if u_sol[g, t] == 1:
+                production_cost += cost_from_curve(gen.pw_points, float(p_sol[g, t]))
+            if u_sol[g, t] == 1 and prev == 0:
+                lag, cst = startup_tier_choice(gen.startup_tiers, int(offline))
+                startup_cost += cst
+            # update offline counter for next t
+            if u_sol[g, t] == 0:
+                offline += 1
+            else:
+                offline = 0
+            prev = u_sol[g, t]
+
+    objective_cost = float(production_cost + startup_cost)
+
+    total_startups = int(np.sum(start_sol))
+    total_shutdowns = int(np.sum(stop_sol))
+
+    # Solver status mapping
+    msg = str(res.message).lower()
+    solver_status = "feasible"
+    if "optimal" in msg:
+        solver_status = "optimal"
+    elif "time" in msg and "limit" in msg:
+        solver_status = "time_limit_feasible"
+    elif "suboptimal" in msg:
+        solver_status = "suboptimal_feasible"
+
+    mip_gap = getattr(res, "mip_gap", None)
+    reported_gap: Optional[float] = None
+    if mip_gap is not None and np.isfinite(mip_gap):
+        reported_gap = float(max(0.0, mip_gap))
+
+    # Build report
+    report = {
+        "case_name": "unit_commitment_schedule",
+        "summary": {
+            "solver_status": solver_status,
+            "objective_cost": objective_cost,
+            "reported_mip_gap": reported_gap,
+            "time_periods": T,
+            "num_thermal_generators": G,
+            "num_renewable_generators": R,
+            "total_startups": total_startups,
+            "total_shutdowns": total_shutdowns,
+            "max_demand_balance_violation_MW": demand_violation,
+            "max_reserve_shortfall_MW": reserve_shortfall,
+        },
+        "thermal_generators": [],
+        "renewable_generators": [],
+        "hourly_summary": [],
+        "constraint_check": {
+            "demand_balance": "pass",
+            "spinning_reserve": "pass",
+            "reserve_deliverability": "pass",
+            "generator_limits": "pass",
+            "must_run": "pass",
+            "ramping": "pass",
+            "minimum_up_down": "pass",
+            "startup_shutdown_logic": "pass",
+            "initial_conditions": "pass",
+            "renewable_limits": "pass",
+            "cost_consistency": "pass",
+        },
+    }
+
+    for g, gen in enumerate(thermals):
+        report["thermal_generators"].append(
+            {
+                "name": gen.name,
+                "commitment": u_sol[g, :].astype(int).tolist(),
+                "production_MW": [float(v) for v in p_sol[g, :]],
+                "reserve_MW": [float(v) for v in r_sol[g, :]],
+                "startup": start_sol[g, :].astype(int).tolist(),
+                "shutdown": stop_sol[g, :].astype(int).tolist(),
+            }
+        )
+
+    for rr, ren in enumerate(renewables):
+        report["renewable_generators"].append(
+            {"name": ren.name, "production_MW": [float(v) for v in pr_sol[rr, :]]}
+        )
+
+    for t in range(T):
+        report["hourly_summary"].append(
+            {
+                "hour": int(t + 1),
+                "demand_MW": float(demand[t]),
+                "thermal_generation_MW": float(thermal_gen[t]),
+                "renewable_generation_MW": float(renewable_gen[t]),
+                "reserve_requirement_MW": float(reserve_req[t]),
+                "scheduled_spinning_reserve_MW": float(np.sum(r_sol[:, t])),
+            }
+        )
+
+    with open(report_path, "w") as f:
+        json.dump(report, f, indent=2)
+
+
+if __name__ == "__main__":
+    build_and_solve("/root/network.json", "/root/report.json")

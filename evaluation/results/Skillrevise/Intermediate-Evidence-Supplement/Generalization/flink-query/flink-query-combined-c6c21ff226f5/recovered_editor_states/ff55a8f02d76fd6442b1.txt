@@ -1,0 +1,197 @@
+package clusterdata.query;
+
+import clusterdata.datatypes.JobEvent;
+import clusterdata.datatypes.TaskEvent;
+import clusterdata.utils.AppBase;
+import clusterdata.utils.GzipCsvSource;
+import clusterdata.utils.LocalTextFileSink;
+import org.apache.flink.api.common.RuntimeExecutionMode;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.common.functions.AggregateFunction;
+import org.apache.flink.api.common.functions.MapFunction;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.api.java.tuple.Tuple2;
+import org.apache.flink.api.java.utils.ParameterTool;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction;
+import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
+import org.apache.flink.streaming.api.windowing.assigners.EventTimeSessionWindows;
+import org.apache.flink.streaming.api.windowing.time.Time;
+import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
+import org.apache.flink.util.Collector;
+
+public class LongestSessionPerJob extends AppBase {
+
+    private static final long END_TIMER_TS = Long.MAX_VALUE - 1;
+
+    private static class TaskEventSource extends GzipCsvSource<TaskEvent> {
+        public TaskEventSource(String path) {
+            super(path);
+        }
+
+        @Override
+        protected TaskEvent parseLine(String line) {
+            return TaskEvent.fromCsv(line);
+        }
+    }
+
+    private static class JobEventSource extends GzipCsvSource<JobEvent> {
+        public JobEventSource(String path) {
+            super(path);
+        }
+
+        @Override
+        protected JobEvent parseLine(String line) {
+            return JobEvent.fromCsv(line);
+        }
+    }
+
+    private static class CountAgg implements AggregateFunction<TaskEvent, Integer, Integer> {
+        @Override
+        public Integer createAccumulator() {
+            return 0;
+        }
+
+        @Override
+        public Integer add(TaskEvent value, Integer accumulator) {
+            return accumulator + 1;
+        }
+
+        @Override
+        public Integer getResult(Integer accumulator) {
+            return accumulator;
+        }
+
+        @Override
+        public Integer merge(Integer a, Integer b) {
+            return a + b;
+        }
+    }
+
+    private static class AttachJobId extends ProcessWindowFunction<Integer, Tuple2<Long, Integer>, Long, TimeWindow> {
+        @Override
+        public void process(Long key, Context context, Iterable<Integer> elements, Collector<Tuple2<Long, Integer>> out) {
+            out.collect(Tuple2.of(key, elements.iterator().next()));
+        }
+    }
+
+    private static class EmitMaxStageForFinishedJob extends KeyedCoProcessFunction<Long, Tuple2<Long, Integer>, Long, String> {
+
+        private transient ValueState<Integer> maxStageCount;
+        private transient ValueState<Boolean> finished;
+        private transient ValueState<Boolean> timerRegistered;
+
+        @Override
+        public void open(Configuration parameters) {
+            maxStageCount = getRuntimeContext().getState(new ValueStateDescriptor<>("maxStageCount", Integer.class));
+            finished = getRuntimeContext().getState(new ValueStateDescriptor<>("finished", Boolean.class));
+            timerRegistered = getRuntimeContext().getState(new ValueStateDescriptor<>("timerRegistered", Boolean.class));
+        }
+
+        @Override
+        public void processElement1(Tuple2<Long, Integer> value, Context ctx, Collector<String> out) throws Exception {
+            Integer currentMax = maxStageCount.value();
+            int v = value.f1 == null ? 0 : value.f1;
+            if (currentMax == null || v > currentMax) {
+                maxStageCount.update(v);
+            }
+            ensureEndTimer(ctx);
+        }
+
+        @Override
+        public void processElement2(Long value, Context ctx, Collector<String> out) throws Exception {
+            finished.update(true);
+            ensureEndTimer(ctx);
+        }
+
+        @Override
+        public void onTimer(long timestamp, OnTimerContext ctx, Collector<String> out) throws Exception {
+            if (timestamp != END_TIMER_TS) {
+                return;
+            }
+
+            Boolean isFinished = finished.value();
+            Integer max = maxStageCount.value();
+            if (isFinished != null && isFinished && max != null && max > 0) {
+                out.collect("(" + ctx.getCurrentKey() + "," + max + ")");
+            }
+
+            clearAll();
+        }
+
+        private void ensureEndTimer(Context ctx) throws Exception {
+            Boolean registered = timerRegistered.value();
+            if (registered != null && registered) {
+                return;
+            }
+            ctx.timerService().registerEventTimeTimer(END_TIMER_TS);
+            timerRegistered.update(true);
+        }
+
+        private void clearAll() {
+            maxStageCount.clear();
+            finished.clear();
+            timerRegistered.clear();
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+
+        ParameterTool params = ParameterTool.fromArgs(args);
+        String taskInput = params.get("task_input", null);
+        String jobInput = params.get("job_input", null);
+        String outputPath = params.get("output", null);
+
+        if (taskInput == null || jobInput == null || outputPath == null) {
+            throw new IllegalArgumentException("Required args: --task_input --job_input --output");
+        }
+
+        System.out.println("task_input  " + taskInput);
+        System.out.println("job_input  " + jobInput);
+
+        final int sesssizeSeconds = params.getInt("sesssize", 600);
+
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setRuntimeMode(RuntimeExecutionMode.BATCH);
+        env.setParallelism(1);
+
+        DataStream<TaskEvent> taskEvents = env
+                .addSource(taskSourceOrTest(new TaskEventSource(taskInput)))
+                .assignTimestampsAndWatermarks(
+                        WatermarkStrategy.<TaskEvent>forMonotonousTimestamps()
+                                .withTimestampAssigner((e, ts) -> e.getTimestampUs() / 1000L)
+                );
+
+        DataStream<JobEvent> jobEvents = env
+                .addSource(jobSourceOrTest(new JobEventSource(jobInput)))
+                .assignTimestampsAndWatermarks(
+                        WatermarkStrategy.<JobEvent>forMonotonousTimestamps()
+                                .withTimestampAssigner((e, ts) -> e.getTimestampUs() / 1000L)
+                );
+
+        DataStream<Tuple2<Long, Integer>> stageCounts = taskEvents
+                .filter(e -> e.getEventType() == TaskEvent.EVENT_SUBMIT)
+                .keyBy(TaskEvent::getJobId)
+                .window(EventTimeSessionWindows.withGap(Time.seconds(sesssizeSeconds)))
+                .aggregate(new CountAgg(), new AttachJobId());
+
+        DataStream<Long> finishedJobs = jobEvents
+                .filter(JobEvent::isFinished)
+                .map((MapFunction<JobEvent, Long>) JobEvent::getJobId);
+
+        DataStream<String> resultLines = stageCounts
+                .keyBy(t -> t.f0)
+                .connect(finishedJobs.keyBy(id -> id))
+                .process(new EmitMaxStageForFinishedJob());
+
+        resultLines
+                .addSink((org.apache.flink.streaming.api.functions.sink.SinkFunction<String>) sinkOrTest(new LocalTextFileSink(outputPath)))
+                .setParallelism(1);
+
+        env.execute("LongestSessionPerJob");
+    }
+
+}

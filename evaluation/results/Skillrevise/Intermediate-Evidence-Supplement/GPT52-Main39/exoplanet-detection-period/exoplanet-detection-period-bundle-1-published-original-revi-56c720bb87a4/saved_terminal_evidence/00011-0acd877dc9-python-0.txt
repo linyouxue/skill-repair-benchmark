@@ -1,0 +1,84 @@
+import numpy as np
+import astropy.units as u
+import lightkurve as lk
+from transitleastsquares import transitleastsquares, transit_mask
+from astropy.timeseries import BoxLeastSquares
+
+# Prep same detrended series used above
+arr = np.genfromtxt('/root/data/tess_lc.txt', comments='#')
+t, flux, q, flux_err = arr.T
+mask = (q==0) & np.isfinite(t) & np.isfinite(flux) & np.isfinite(flux_err) & (flux_err>0)
+t, flux, flux_err = t[mask], flux[mask], flux_err[mask]
+idx=np.argsort(t)
+t, flux, flux_err = t[idx], flux[idx], flux_err[idx]
+
+baseline=t.max()-t.min()
+dt=np.median(np.diff(t))
+
+lc = lk.LightCurve(time=t, flux=flux, flux_err=flux_err).remove_outliers(sigma_upper=7, sigma_lower=20)
+window_days=0.70
+wl=int(round(window_days/dt)); wl=max(wl,101); wl += (wl%2==0)
+
+# initial TLS to mask transits for trend
+lc_flat1 = lc.flatten(window_length=wl, polyorder=2, break_tolerance=5, niters=1, sigma=10)
+period_min=0.3
+period_max=baseline*0.66
+m1=transitleastsquares(lc_flat1.time.value, lc_flat1.flux.value, lc_flat1.flux_err.value)
+out1=m1.power(period_min=period_min, period_max=period_max, show_progress_bar=False, verbose=False)
+mask_tr = transit_mask(lc.time.value, out1.period, out1.duration, out1.T0)
+lc_flat = lc.flatten(window_length=wl, polyorder=2, break_tolerance=5, niters=1, sigma=10, mask=mask_tr)
+
+time = lc_flat.time.value
+flux = lc_flat.flux.value
+err = lc_flat.flux_err.value
+
+
+def fit_bls(Pc):
+    bls=BoxLeastSquares(time*u.day, flux, dy=err)
+    min_dur=max(5*dt,0.02)
+    max_dur=min(0.30,Pc/5)
+    if max_dur<=min_dur: max_dur=min_dur*1.5
+    durations=np.linspace(min_dur,max_dur,15)*u.day
+    periods=np.linspace(Pc*0.98,Pc*1.02,3000)*u.day
+    pg=bls.power(periods,durations)
+    k=int(np.argmax(pg.power))
+    P=float(pg.period[k].to_value(u.day))
+    D=float(pg.duration[k].to_value(u.day))
+    T0=float(pg.transit_time[k].to_value(u.day))
+    stats=bls.compute_stats(pg.period[k], pg.duration[k], pg.transit_time[k])
+    tts=np.array([tt.to_value(u.day) for tt in stats['transit_times']])
+    return P,D,T0,tts
+
+
+def per_transit_depth(P,D,T0):
+    # compute transit times across baseline
+    n0=int(np.floor((time.min()-T0)/P))-1
+    n1=int(np.ceil((time.max()-T0)/P))+1
+    depths=[]
+    tcs=[]
+    for n in range(n0,n1+1):
+        tc=T0+n*P
+        in_tr = np.abs(time-tc) < 0.5*D
+        if in_tr.sum() < 5:
+            continue
+        # local baseline from nearby points excluding transit window
+        out = (np.abs(time-tc) < 2*D) & (~in_tr)
+        if out.sum() < 20:
+            continue
+        f0=np.median(flux[out])
+        f1=np.median(flux[in_tr])
+        depths.append(f0-f1)
+        tcs.append(tc)
+    return np.array(tcs), np.array(depths)
+
+for Pc in [5.356988534, 10.713977068]:
+    P,D,T0,tts = fit_bls(Pc)
+    tcs, depths = per_transit_depth(P,D,T0)
+    print('\nCandidate Pc',Pc)
+    print('BLS fit P',P,'D',D,'#transit_times',len(tts),'#measured',len(depths))
+    if len(depths):
+        print('depths (sorted)')
+        s=np.argsort(tcs)
+        for tc,dep in zip(tcs[s],depths[s]):
+            print(f"  tc={tc:.5f} depth={dep*1e3:.3f} ppt")
+        print('depth median ppt', np.median(depths)*1e3, 'min/max ppt', depths.min()*1e3, depths.max()*1e3)

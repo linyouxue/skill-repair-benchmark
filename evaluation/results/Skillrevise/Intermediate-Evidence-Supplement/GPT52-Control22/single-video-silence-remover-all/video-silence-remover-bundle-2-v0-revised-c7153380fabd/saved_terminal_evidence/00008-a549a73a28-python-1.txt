@@ -1,0 +1,118 @@
+import json, wave, numpy as np
+
+AUDIO_PATH='audio.wav'
+DURATION=600.004626  # from ffprobe
+WIN_SEC=0.25
+MIN_PAUSE_SEC=2.0
+MERGE_GAP=0.05
+
+with wave.open(AUDIO_PATH, 'rb') as w:
+    sr=w.getframerate()
+    win=int(sr*WIN_SEC)
+    energies=[]
+    while True:
+        frames=w.readframes(win)
+        if not frames:
+            break
+        x=np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+        if x.size==0:
+            break
+        energies.append(float(np.sqrt(np.mean(x*x))))
+
+arr=np.array(energies, dtype=np.float32)
+if arr.size < 10:
+    raise SystemExit('audio too short / energies too small')
+
+noise_floor=float(np.percentile(arr, 10))
+hi=float(np.percentile(arr, 80))
+speech_ref=float(np.median(arr[arr>=hi])) if np.any(arr>=hi) else float(np.median(arr))
+
+opening_trigger=max(noise_floor*4.0, speech_ref*0.25)
+opening_run=int(round(3.0/WIN_SEC))
+opening_end=0.0
+for i in range(0, len(arr)-opening_run):
+    if float(np.mean(arr[i:i+opening_run])) >= opening_trigger:
+        opening_end=i*WIN_SEC
+        break
+if opening_end < 1.0:
+    opening_end=0.0
+
+start_idx=int(opening_end/WIN_SEC)
+
+ratios=[0.05,0.06,0.07,0.08,0.09,0.10]
+chosen=None
+pause_segs=[]
+for r in ratios:
+    thr=max(noise_floor*2.5, speech_ref*r)
+    segs=[]
+    i=start_idx
+    while i < len(arr):
+        if arr[i] < thr:
+            j=i+1
+            while j < len(arr) and arr[j] < thr:
+                j+=1
+            s=i*WIN_SEC
+            e=j*WIN_SEC
+            if e - s >= MIN_PAUSE_SEC:
+                segs.append([s,e])
+            i=j
+        else:
+            i+=1
+    total=sum(e-s for s,e in segs)
+    if total >= MIN_PAUSE_SEC and total <= 0.35*DURATION:
+        chosen=(r,thr,total,len(segs))
+        pause_segs=segs
+        break
+
+if chosen is None:
+    r=0.06
+    thr=max(noise_floor*2.5, speech_ref*r)
+    chosen=(r,thr,0.0,0)
+    pause_segs=[]
+
+removed=[]
+if opening_end > 0:
+    removed.append([0.0, opening_end])
+removed.extend(pause_segs)
+
+removed=[(max(0.0,s), min(DURATION,e)) for s,e in removed if e> s]
+removed.sort(key=lambda x: (x[0], x[1]))
+merged=[]
+for s,e in removed:
+    if not merged:
+        merged.append([s,e])
+        continue
+    ps,pe=merged[-1]
+    if s <= pe + MERGE_GAP:
+        merged[-1][1]=max(pe,e)
+    else:
+        merged.append([s,e])
+
+out_segments=[{"start": round(s,3), "end": round(e,3), "duration": round(e-s,3)} for s,e in merged]
+
+total_dur=round(sum(s['duration'] for s in out_segments),3)
+
+out={
+  "method": "energy_rms_dynamic_threshold",
+  "segments": out_segments,
+  "total_segments": len(out_segments),
+  "total_duration_seconds": total_dur,
+  "parameters": {
+    "window_seconds": WIN_SEC,
+    "min_pause_seconds": MIN_PAUSE_SEC,
+    "merge_gap_seconds": MERGE_GAP,
+    "noise_floor_p10": round(noise_floor,3),
+    "speech_ref_median_top20pct": round(speech_ref,3),
+    "opening_trigger": round(opening_trigger,3),
+    "opening_end": round(opening_end,3),
+    "pause_ratio": chosen[0],
+    "pause_threshold": round(chosen[1],3)
+  }
+}
+
+with open('segments_removed.json','w') as f:
+    json.dump(out,f,indent=2)
+
+print('opening_end', round(opening_end,3))
+print('chosen_pause_ratio', chosen[0], 'threshold', round(chosen[1],3))
+print('segments', len(out_segments), 'total_removed', total_dur)

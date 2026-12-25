@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Analyze audio: compute per-second RMS energy, detect opening silence and pauses."""
+import json
+import wave
+import numpy as np
+from pathlib import Path
+
+AUDIO = "/root/work/audio.wav"
+OUT_DIR = Path("/root/work")
+
+# ---------- Load audio ----------
+with wave.open(AUDIO, "rb") as w:
+    sr = w.getframerate()
+    n = w.getnframes()
+    raw = w.readframes(n)
+samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+total_seconds = int(len(samples) // sr)
+print(f"sr={sr}, total_seconds={total_seconds}")
+
+# ---------- Per-second RMS energy ----------
+energies = []
+for i in range(total_seconds):
+    chunk = samples[i * sr:(i + 1) * sr]
+    rms = float(np.sqrt(np.mean(chunk * chunk))) if len(chunk) else 0.0
+    energies.append(rms)
+energies_np = np.array(energies)
+print(f"energy stats: min={energies_np.min():.1f} max={energies_np.max():.1f} "
+      f"mean={energies_np.mean():.1f} std={energies_np.std():.1f}")
+
+with open(OUT_DIR / "energies.json", "w") as f:
+    json.dump({
+        "sample_rate": sr,
+        "window_seconds": 1,
+        "total_seconds": total_seconds,
+        "energies": energies,
+        "stats": {"min": float(energies_np.min()),
+                  "max": float(energies_np.max()),
+                  "mean": float(energies_np.mean()),
+                  "std": float(energies_np.std())}
+    }, f)
+
+# ---------- Silence detector (opening) ----------
+# Baseline = first `initial_window` seconds. Smooth with moving average.
+# Find first index where smoothed > baseline * multiplier, map window index to center.
+threshold_multiplier = 1.5
+initial_window = 60
+smoothing_window = 30
+
+baseline = float(np.mean(energies_np[:initial_window]))
+# moving average, 'valid' mode -> length N - w + 1
+kernel = np.ones(smoothing_window) / smoothing_window
+smoothed = np.convolve(energies_np, kernel, mode="valid")
+threshold = baseline * threshold_multiplier
+print(f"baseline={baseline:.2f} threshold={threshold:.2f}")
+
+opening_segments = []
+above = np.where(smoothed > threshold)[0]
+if len(above) > 0:
+    idx = int(above[0])
+    # Window i in 'valid' convolution covers samples [i, i+w-1]; center ≈ i + w//2
+    end_sec = idx + smoothing_window // 2
+    end_sec = min(end_sec, total_seconds)
+    if end_sec > 0:
+        opening_segments.append({"start": 0, "end": end_sec, "duration": end_sec})
+print(f"opening: {opening_segments}")
+
+with open(OUT_DIR / "silence.json", "w") as f:
+    json.dump({"method": "energy_threshold", "segments": opening_segments,
+               "total_segments": len(opening_segments),
+               "total_duration_seconds": sum(s["duration"] for s in opening_segments),
+               "parameters": {"threshold_multiplier": threshold_multiplier,
+                              "initial_window": initial_window,
+                              "smoothing_window": smoothing_window}}, f)
+
+# ---------- Pause detector ----------
+# Local dynamic threshold: energy < local_avg * ratio for >= min_duration seconds.
+start_time = opening_segments[0]["end"] if opening_segments else 0
+threshold_ratio = 0.5
+min_duration = 2
+local_window = 30
+
+pauses = []
+# sliding local average via uniform filter (same length as energies)
+pad = local_window // 2
+# edge-reflect to avoid shrink near boundaries
+padded = np.pad(energies_np, (pad, pad), mode="edge")
+k = np.ones(local_window) / local_window
+local_avg = np.convolve(padded, k, mode="valid")
+# local_avg length may differ by 1 depending on even/odd; align
+local_avg = local_avg[:len(energies_np)]
+
+low_mask = np.zeros(len(energies_np), dtype=bool)
+for i in range(start_time, len(energies_np)):
+    if energies_np[i] < local_avg[i] * threshold_ratio:
+        low_mask[i] = True
+
+# group consecutive True segments
+i = start_time
+while i < len(low_mask):
+    if low_mask[i]:
+        j = i
+        while j < len(low_mask) and low_mask[j]:
+            j += 1
+        dur = j - i
+        if dur >= min_duration:
+            pauses.append({"start": int(i), "end": int(j), "duration": int(dur)})
+        i = j
+    else:
+        i += 1
+
+print(f"pauses found: {len(pauses)}, total {sum(p['duration'] for p in pauses)}s")
+for p in pauses:
+    print(f"  {p['start']}-{p['end']} ({p['duration']}s)")
+
+with open(OUT_DIR / "pauses.json", "w") as f:
+    json.dump({"method": "local_dynamic_threshold",
+               "segments": pauses,
+               "total_segments": len(pauses),
+               "total_duration_seconds": sum(p["duration"] for p in pauses),
+               "parameters": {"threshold_ratio": threshold_ratio,
+                              "window_size": local_window,
+                              "min_duration": min_duration}}, f)
+
+# ---------- Combine ----------
+all_segs = opening_segments + pauses
+all_segs.sort(key=lambda s: s["start"])
+# merge overlapping/adjacent
+merged = []
+for s in all_segs:
+    if merged and s["start"] <= merged[-1]["end"]:
+        merged[-1]["end"] = max(merged[-1]["end"], s["end"])
+        merged[-1]["duration"] = merged[-1]["end"] - merged[-1]["start"]
+    else:
+        merged.append(dict(s))
+# clamp
+for s in merged:
+    s["start"] = max(0, int(s["start"]))
+    s["end"] = min(total_seconds, int(s["end"]))
+    s["duration"] = s["end"] - s["start"]
+merged = [s for s in merged if s["duration"] > 0]
+
+with open(OUT_DIR / "all_segments.json", "w") as f:
+    json.dump({"segments": merged,
+               "total_segments": len(merged),
+               "total_duration_seconds": sum(s["duration"] for s in merged)}, f, indent=2)
+
+print(f"\nFinal: {len(merged)} segments, total {sum(s['duration'] for s in merged)}s")

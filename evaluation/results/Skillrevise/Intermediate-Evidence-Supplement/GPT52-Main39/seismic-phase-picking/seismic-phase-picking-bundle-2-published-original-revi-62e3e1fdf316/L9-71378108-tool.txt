@@ -1,0 +1,127 @@
+Tool: terminal
+Result:
+python3 - <<'PY'
+[?2004l[?2004himport os, glob, csv
+[?2004l[?2004himport numpy as np
+[?2004l[?2004hfrom obspy import Trace, Stream, UTCDateTime
+[?2004l[?2004himport seisbench.models as sbm
+[?2004l[?2004hfrom scipy.signal import find_peaks
+[?2004l[?2004h[?2004l[?2004hDATA_DIR='/root/data'
+[?2004l[?2004hOUT_PATH='/root/results.csv'
+[?2004l[?2004h[?2004l[?2004h# Load model once
+[?2004l[?2004hmodel = sbm.PhaseNet.from_pretrained('stead')
+[?2004l[?2004h[?2004l[?2004hrows=[]
+[?2004l[?2004h[?2004l[?2004hfiles=sorted(glob.glob(os.path.join(DATA_DIR,'*.npz')))
+[?2004l[?2004hassert len(files)==100, f"Expected 100 files, found {len(files)}"
+[?2004l[?2004h[?2004l[?2004hfor fn in files:
+[?2004l[?2004h    base=os.path.basename(fn)
+[?2004l[?2004h    d=np.load(fn, allow_pickle=True)
+[?2004l[?2004h    data=d['data']
+[?2004l[?2004h    dt=float(d['dt'])
+[?2004l[?2004h    fs=1.0/dt
+[?2004l[?2004h    chstr=str(d.get('channels',''))
+[?2004l[?2004h    chs=[c.strip() for c in chstr.split(',') if c.strip()]
+[?2004l[?2004h[?2004l[?2004h    if data.shape != (12000,3):
+[?2004l[?2004h        raise ValueError(f"{base}: unexpected data shape {data.shape}")
+[?2004l[?2004h[?2004l[?2004h    # Determine component indices for ZNE ordering
+[?2004l[?2004h    idx_map={}
+[?2004l[?2004h    for i,c in enumerate(chs if len(chs)==3 else ['E','N','Z']):
+[?2004l[?2004h        key=c[-1].upper()
+[?2004l[?2004h        idx_map[key]=i
+[?2004l[?2004h    # If some components missing, fall back to original order
+[?2004l[?2004h    order=['Z','N','E']
+[?2004l[?2004h    if not all(o in idx_map for o in order):
+[?2004l[?2004h        idx_map={'Z':2,'N':1,'E':0} if data.shape[1]==3 else {o:i for i,o in enumerate(order)}
+[?2004l[?2004h[?2004l[?2004h    arr=np.stack([data[:,idx_map[o]] for o in order], axis=0).astype('float32')
+[?2004l[?2004h[?2004l[?2004h    # Preprocess: demean + standardize per channel
+[?2004l[?2004h    arr = arr - np.mean(arr, axis=1, keepdims=True)
+[?2004l[?2004h    std = np.std(arr, axis=1, keepdims=True)
+[?2004l[?2004h    arr = arr / (std + 1e-8)
+[?2004l[?2004h[?2004l[?2004h    st=Stream()
+[?2004l[?2004h    for comp, x in zip(order, arr):
+[?2004l[?2004h        tr=Trace(x.copy())
+[?2004l[?2004h        tr.stats.sampling_rate=fs
+[?2004l[?2004h        tr.stats.starttime=UTCDateTime(0)
+[?2004l[?2004h        tr.stats.channel=comp
+[?2004l[?2004h        st += tr
+[?2004l[?2004h[?2004l[?2004h    ann = model.annotate(st)
+[?2004l[?2004h[?2004l[?2004h    # Extract P and S probability series
+[?2004l[?2004h    p_tr = ann.select(channel='*P')
+[?2004l[?2004h    s_tr = ann.select(channel='*S')
+[?2004l[?2004h    if len(p_tr)!=1 or len(s_tr)!=1:
+[?2004l[?2004h        # Unexpected annotation format; skip
+[?2004l[?2004h        continue
+[?2004l[?2004h    p_prob = p_tr[0].data.astype('float64')
+[?2004l[?2004h    s_prob = s_tr[0].data.astype('float64')
+[?2004l[?2004h[?2004l[?2004h    # Offset between annotation and original stream in samples
+[?2004l[?2004h    off_sec = float(p_tr[0].stats.starttime - st[0].stats.starttime)
+[?2004l[?2004h    off_samp = int(round(off_sec * fs))
+[?2004l[?2004h[?2004l[?2004h    n_in = data.shape[0]
+[?2004l[?2004h[?2004l[?2004h    def best_pick(prob, phase, after_idx=None):
+[?2004l[?2004h        pmax=float(np.max(prob))
+[?2004l[?2004h        if not np.isfinite(pmax) or pmax < 0.15:
+[?2004l[?2004h            return None
+[?2004l[?2004h        # Adaptive threshold: keep it permissive for weaker phases
+[?2004l[?2004h        thr = max(0.10, 0.35 * pmax)
+[?2004l[?2004h        min_dist = int(round(0.6 * fs))
+[?2004l[?2004h        peaks, props = find_peaks(prob, height=thr, distance=min_dist, prominence=0.05)
+[?2004l[?2004h        if after_idx is not None and len(peaks):
+[?2004l[?2004h            peaks = np.array([pk for pk in peaks if (pk + off_samp) > after_idx])
+[?2004l[?2004h        if len(peaks)==0:
+[?2004l[?2004h            # Fallback: use argmax if confident enough
+[?2004l[?2004h            if pmax >= 0.5:
+[?2004l[?2004h                pk=int(np.argmax(prob))
+[?2004l[?2004h                if after_idx is not None and (pk + off_samp) <= after_idx:
+[?2004l[?2004h                    return None
+[?2004l[?2004h                return pk + off_samp
+[?2004l[?2004h            return None
+[?2004l[?2004h        # choose highest peak
+[?2004l[?2004h        best = int(peaks[np.argmax(prob[peaks])])
+[?2004l[?2004h        return best + off_samp
+[?2004l[?2004h[?2004l[?2004h    p_idx = best_pick(p_prob, 'P')
+[?2004l[?2004h    if p_idx is not None and 0 <= p_idx < n_in:
+[?2004l[?2004h        rows.append((base,'P',int(p_idx)))
+[?2004l[?2004h    else:
+[?2004l[?2004h        p_idx = None
+[?2004l[?2004h[?2004l[?2004h    after = None
+[?2004l[?2004h    if p_idx is not None:
+[?2004l[?2004h        after = p_idx + int(round(0.2 * fs))
+[?2004l[?2004h[?2004l[?2004h    s_idx = best_pick(s_prob, 'S', after_idx=after)
+[?2004l[?2004h    if s_idx is not None and 0 <= s_idx < n_in:
+[?2004l[?2004h        rows.append((base,'S',int(s_idx)))
+[?2004l[?2004h[?2004l[?2004h# Write CSV
+[?2004l[?2004hwith open(OUT_PATH,'w',newline='') as f:
+[?2004l[?2004h    w=csv.writer(f)
+[?2004l[?2004h    w.writerow(['file_name','phase','pick_idx'])
+[?2004l[?2004h    w.writerows(rows)
+[?2004l[?2004h[?2004l[?2004h# Verify output
+[?2004l[?2004himport pandas as pd
+[?2004l[?2004hout=pd.read_csv(OUT_PATH)
+[?2004l[?2004hassert list(out.columns)==['file_name','phase','pick_idx']
+[?2004l[?2004hassert set(out['phase'].unique()).issubset({'P','S'})
+[?2004l[?2004hassert out['pick_idx'].map(lambda x: isinstance(x,(int,np.integer))).all()
+[?2004l[?2004hassert ((out['pick_idx']>=0) & (out['pick_idx']<12000)).all()
+[?2004l[?2004h[?2004l[?2004hprint('Wrote',OUT_PATH,'rows',len(out))
+[?2004l[?2004hprint(out.head(10).to_string(index=False))
+[?2004l[?2004hprint('P picks', (out.phase=='P').sum(), 'S picks', (out.phase=='S').sum())
+[?2004l[?2004hPY
+[?2004l/usr/local/lib/python3.12/site-packages/seisbench/__init__.py:7: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  import pkg_resources
+Wrote /root/results.csv rows 154
+             file_name phase  pick_idx
+BG.ACR..DP.0215954.npz     P      5995
+BG.ACR..DP.0346833.npz     P      5754
+BG.AL6..DP.0301915.npz     P      5996
+BG.AL6..DP.0301915.npz     S      6111
+BG.BRP..DP.0414480.npz     P      5999
+BG.BRP..DP.0414480.npz     S      6121
+BG.EPR..DP.0252305.npz     P      5997
+BG.EPR..DP.0252305.npz     S      6178
+BG.HER..DP.0254197.npz     P      5997
+BG.HER..DP.0254197.npz     S      6138
+P picks 72 S picks 82
+[?2004h
+
+📁 Working directory: /root
+🐍 Python interpreter: /home/agent/.local/bin/python
+✅ Exit code: 0

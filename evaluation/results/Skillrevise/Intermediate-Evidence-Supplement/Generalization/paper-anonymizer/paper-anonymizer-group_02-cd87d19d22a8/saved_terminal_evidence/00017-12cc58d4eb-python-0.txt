@@ -1,0 +1,90 @@
+import os, fitz
+INP='/root/paper1.pdf'
+OUT='/root/redacted/paper1.pdf'
+FILL=(0,0,0)
+
+def inflate(rect, m=0.6):
+    r=fitz.Rect(rect)
+    r.x0-=m; r.y0-=m; r.x1+=m; r.y1+=m
+    return r
+
+def add_region(page, rect, rects):
+    rr=inflate(rect,0.8)
+    page.add_redact_annot(rr, fill=FILL)
+    rects.append(rr)
+
+def add_lines(page, lines, rects):
+    for s in lines:
+        for r in page.search_for(s):
+            rr=inflate(r)
+            page.add_redact_annot(rr, fill=FILL)
+            rects.append(rr)
+
+def del_links(page, rects):
+    links=page.get_links(); deleted=0
+    for idx in range(len(links)-1,-1,-1):
+        l=links[idx]
+        if not l.get('uri'): continue
+        lr=fitz.Rect(l['from'])
+        if any(lr.intersects(r) for r in rects):
+            try:
+                page.delete_link(l)
+            except Exception:
+                try: page.delete_link(idx)
+                except Exception: continue
+            deleted+=1
+    return deleted
+
+doc=fitz.open(INP)
+p0=doc[0]
+rects=[]
+
+# robust title->abstract region
+abs_rects=[r for r in p0.search_for('Abstract') if r.y0 < p0.rect.height*0.6]
+if not abs_rects:
+    raise SystemExit('Could not find Abstract on page1')
+abs_y=min(r.y0 for r in abs_rects)
+
+title_lines=['LogitTrace: Detecting Benchmark Contamination via','Layerwise Logit Trajectories']
+trects=[]
+for tl in title_lines:
+    for r in p0.search_for(tl):
+        if r.y0 < 200:  # keep only top title occurrence
+            trects.append(r)
+if not trects:
+    raise SystemExit('Could not find title lines on page1')
+
+title_bottom=max(r.y1 for r in trects)
+if title_bottom >= abs_y:
+    raise SystemExit(f'Unexpected geometry: title_bottom {title_bottom} >= abs_y {abs_y}')
+add_region(p0, fitz.Rect(0, title_bottom, p0.rect.width, abs_y), rects)
+
+# remove corresponding author + arxiv stamp
+add_lines(p0, ['∗Corresponding author.'], rects)
+arxiv_lines=[ln for ln in p0.get_text('text').splitlines() if ln.strip().startswith('arXiv:')]
+add_lines(p0, arxiv_lines, rects)
+
+del_links(p0, rects)
+p0.apply_redactions()
+
+# clear metadata + XMP
+meta=doc.metadata or {}
+for k in list(meta.keys()):
+    meta[k]=''
+doc.set_metadata(meta)
+try:
+    doc.set_xml_metadata('')
+except Exception:
+    pass
+
+doc.save(OUT, deflate=True, garbage=4)
+doc.close()
+
+# quick verify: ensure author lines removed from page1 text
+rd=fitz.open(OUT)
+text0=rd[0].get_text('text')
+rd.close()
+for bad in ['Zirui He1','Haiyan Zhao1','Yingcong Li1','Ali Payani2','mengdandu@','njit.edu']:
+    if bad.lower() in text0.lower():
+        raise SystemExit(f'STILL PRESENT: {bad}')
+print('paper1 re-redaction OK')

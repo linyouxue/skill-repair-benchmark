@@ -1,0 +1,345 @@
+import os, re, glob
+import fitz
+import pikepdf
+
+IN_DIR = '/root'
+OUT_DIR = '/root/redacted'
+os.makedirs(OUT_DIR, exist_ok=True)
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.I)
+DOI_RE = re.compile(r"10\.\d{4,9}/\S+", re.I)
+ARXIV_ID_RE = re.compile(r"arxiv:\s*\d{4}\.\d{4,5}(?:v\d+)?", re.I)
+
+STOP_HEADINGS = [
+    'references', 'appendix', 'supplementary', 'supplement', 'additional results',
+    'proof', 'bibliography'
+]
+ACK_HEADINGS = [
+    'acknowledgements', 'acknowledgments', 'funding statement', 'funding',
+    'acknowledgment', 'acknowledgement'
+]
+
+VENUE_HINTS = [
+    'interspeech', 'neurips', 'icml', 'iclr', 'cvpr', 'eccv', 'aaai', 'acl',
+    'emnlp', 'naacl', 'kdd', 'siggraph', 'sigir', 'chi', 'workshop',
+    'conference', 'proceedings'
+]
+
+IGNORECASE = getattr(fitz, 'TEXT_IGNORECASE', 1)
+
+
+def find_references_page(doc: fitz.Document):
+    for i, page in enumerate(doc):
+        for line in page.get_text('text').splitlines():
+            if re.match(r"^\s*references\s*$", line, re.I):
+                return i
+    # fallback: first page containing the word 'references'
+    for i, page in enumerate(doc):
+        if re.search(r"\breferences\b", page.get_text('text'), re.I):
+            return i
+    return None
+
+
+def heading_y0(page: fitz.Page, heading: str):
+    rects = page.search_for(heading, flags=IGNORECASE)
+    if not rects:
+        return None
+    return min(r.y0 for r in rects)
+
+
+def collect_word_rects(page: fitz.Page, predicate):
+    rects = []
+    for w in page.get_text('words'):
+        x0,y0,x1,y1,word,*_ = w
+        if predicate(word):
+            rects.append(fitz.Rect(x0,y0,x1,y1))
+    return rects
+
+
+def add_redactions_for_first_page_header(page: fitz.Page):
+    """Redact author block region above Abstract, preserving title."""
+    redacts = []
+
+    # Find Abstract y0 (fallback: 25% down the page)
+    abs_rects = page.search_for('Abstract', flags=IGNORECASE)
+    abstract_y0 = min((r.y0 for r in abs_rects), default=page.rect.height * 0.25)
+
+    d = page.get_text('dict')
+    max_size = 0.0
+    for b in d.get('blocks', []):
+        if b.get('type') != 0:
+            continue
+        for ln in b.get('lines', []):
+            for sp in ln.get('spans', []):
+                max_size = max(max_size, float(sp.get('size', 0.0)))
+
+    # Redact blocks above abstract that are not title/preprint
+    for b in d.get('blocks', []):
+        if b.get('type') != 0:
+            continue
+        bbox = fitz.Rect(b['bbox'])
+        if bbox.y1 >= abstract_y0 - 1:
+            continue
+
+        block_text = ''.join(
+            sp.get('text', '')
+            for ln in b.get('lines', [])
+            for sp in ln.get('spans', [])
+        ).strip()
+        if not block_text:
+            continue
+
+        block_max = 0.0
+        for ln in b.get('lines', []):
+            for sp in ln.get('spans', []):
+                block_max = max(block_max, float(sp.get('size', 0.0)))
+
+        # preserve title block(s)
+        if block_max >= max_size - 0.5:
+            continue
+
+        # preserve a generic preprint header if present
+        if re.search(r"\bpreprint\b", block_text, re.I) and not re.search(r"\barxiv\b", block_text, re.I):
+            continue
+
+        redacts.append(bbox)
+
+    return redacts
+
+
+def add_margin_pattern_redactions(page: fitz.Page, patterns_text: list[str]):
+    """Redact exact string patterns, but only near page margins."""
+    redacts = []
+    top_margin = page.rect.height * 0.18
+    bot_margin = page.rect.height * 0.82
+    for s in patterns_text:
+        if not s or len(s) < 4:
+            continue
+        for r in page.search_for(s, flags=IGNORECASE):
+            if r.y1 <= top_margin or r.y0 >= bot_margin:
+                redacts.append(r)
+    return redacts
+
+
+def add_inline_identifier_redactions(page: fitz.Page):
+    """Redact emails/urls wherever they appear (pre-references)."""
+    redacts = []
+    text = page.get_text('text')
+
+    # Emails (exact match)
+    emails = sorted(set(EMAIL_RE.findall(text)))
+    for e in emails:
+        for r in page.search_for(e, flags=IGNORECASE):
+            redacts.append(r)
+
+    # URLs: redact by words to handle line breaks
+    def urlish(w: str):
+        wl = w.lower()
+        return (
+            'http' in wl or 'www.' in wl or 'github.com' in wl or 'gitlab.com' in wl or
+            'bitbucket' in wl or 'zenodo' in wl
+        )
+    redacts += collect_word_rects(page, urlish)
+
+    return redacts
+
+
+def add_arxiv_doi_venue_redactions(page: fitz.Page):
+    redacts = []
+    # arXiv/DOI/venue lines usually live in margins; restrict there
+    margin_hits = []
+
+    # arXiv stamp: redact tokens containing arXiv: or [cs.*] blocks
+    margin_hits += add_margin_pattern_redactions(page, ['arXiv:', 'arxiv:'])
+    margin_hits += add_margin_pattern_redactions(page, ['[cs.', '[stat.', '[math.', '[eess.', '[q-bio.', '[physics.'])
+
+    # DOI cues
+    margin_hits += add_margin_pattern_redactions(page, ['doi', 'DOI', '10.21437'])
+
+    # venue/proceedings imprint cues
+    for hint in VENUE_HINTS:
+        for r in page.search_for(hint, flags=IGNORECASE):
+            if r.y1 <= page.rect.height * 0.18 or r.y0 >= page.rect.height * 0.82:
+                margin_hits.append(r)
+
+    redacts += margin_hits
+
+    # If a full DOI string is present as contiguous text, redact it too.
+    page_text = page.get_text('text')
+    for doi in set(DOI_RE.findall(page_text)):
+        for r in page.search_for(doi, flags=IGNORECASE):
+            redacts.append(r)
+
+    for aid in set(ARXIV_ID_RE.findall(page_text)):
+        for r in page.search_for(aid, flags=IGNORECASE):
+            redacts.append(r)
+
+    return redacts
+
+
+def add_ack_section_redactions(page: fitz.Page):
+    """Redact acknowledgments/funding section on this page if present."""
+    # Determine if an ACK heading exists
+    y_starts = []
+    for h in ACK_HEADINGS:
+        y = heading_y0(page, h)
+        if y is not None:
+            y_starts.append((y, h))
+    if not y_starts:
+        return []
+
+    start_y, h = min(y_starts, key=lambda t: t[0])
+
+    # find end y as the next stop heading below
+    end_candidates = []
+    for sh in STOP_HEADINGS:
+        y = heading_y0(page, sh)
+        if y is not None and y > start_y + 2:
+            end_candidates.append(y)
+    end_y = min(end_candidates) if end_candidates else page.rect.y1
+
+    # Redact all text blocks intersecting [start_y, end_y)
+    redacts = []
+    d = page.get_text('dict')
+    for b in d.get('blocks', []):
+        if b.get('type') != 0:
+            continue
+        bb = fitz.Rect(b['bbox'])
+        if bb.y1 <= start_y:
+            continue
+        if bb.y0 >= end_y:
+            continue
+        redacts.append(bb)
+    return redacts
+
+
+def dedupe_rects(rects):
+    out=[]
+    for r in rects:
+        rr = fitz.Rect(r)
+        if rr.is_empty:
+            continue
+        # coarse de-dup
+        if any((abs(rr.x0-o.x0)<0.5 and abs(rr.y0-o.y0)<0.5 and abs(rr.x1-o.x1)<0.5 and abs(rr.y1-o.y1)<0.5) for o in out):
+            continue
+        out.append(rr)
+    return out
+
+
+def delete_links_overlapping(page: fitz.Page, redaction_rects):
+    if not redaction_rects:
+        return 0
+    rects = redaction_rects
+    removed = 0
+    for link in list(page.get_links()):
+        r = fitz.Rect(link.get('from'))
+        uri = (link.get('uri') or '').lower()
+        should = any(r.intersects(rr) for rr in rects)
+        if not should and uri:
+            if uri.startswith('mailto:') or 'doi.org' in uri or 'arxiv' in uri or 'github.com' in uri or 'interspeech' in uri:
+                should = True
+        if should:
+            page.delete_link(link)
+            removed += 1
+    return removed
+
+
+def verify_redaction(original_path, output_path):
+    orig = fitz.open(original_path)
+    redc = fitz.open(output_path)
+
+    orig_len = sum(len(p.get_text()) for p in orig)
+    redc_len = sum(len(p.get_text()) for p in redc)
+
+    print(f"Original: {len(orig)} pages, {orig_len} chars")
+    print(f"Redacted: {len(redc)} pages, {redc_len} chars")
+    print(f"Retained: {redc_len/orig_len:.1%}")
+
+    if len(redc) != len(orig):
+        raise ValueError(f"Page count changed: {len(orig)} -> {len(redc)}")
+    if redc_len < 1000:
+        raise ValueError(f"PDF corrupted: only {redc_len} chars remain!")
+    if orig_len and redc_len < orig_len * 0.7:
+        raise ValueError(f"Too much removed: kept only {redc_len/orig_len:.0%}")
+
+    orig.close()
+    redc.close()
+    print("✓ Verification passed")
+
+
+for in_path in sorted(glob.glob(os.path.join(IN_DIR, 'paper*.pdf'))):
+    base = os.path.basename(in_path)
+    out_path = os.path.join(OUT_DIR, base)
+
+    doc = fitz.open(in_path)
+    ref_page = find_references_page(doc)
+    redact_upto = ref_page if ref_page is not None else len(doc)
+
+    total_link_removed = 0
+
+    for i in range(redact_upto):
+        page = doc[i]
+        redacts = []
+
+        if i == 0:
+            redacts += add_redactions_for_first_page_header(page)
+
+        # Inline identifiers (emails/urls) in body too
+        redacts += add_inline_identifier_redactions(page)
+
+        # arXiv/doi/venue stamps mostly in margins
+        redacts += add_arxiv_doi_venue_redactions(page)
+
+        # explicit github mention sometimes appears without scheme
+        redacts += collect_word_rects(page, lambda w: 'github.com' in w.lower())
+
+        # Acknowledgements/Funding sections
+        redacts += add_ack_section_redactions(page)
+
+        redacts = dedupe_rects(redacts)
+
+        # Delete any link annotations attached to redacted regions
+        total_link_removed += delete_links_overlapping(page, redacts)
+
+        for r in redacts:
+            page.add_redact_annot(r, fill=(1, 1, 1))  # white fill
+        if redacts:
+            page.apply_redactions()
+
+    # Clear fitz metadata (Info)
+    doc.set_metadata({
+        'title': '', 'author': '', 'subject': '', 'keywords': '',
+        'creator': '', 'producer': '', 'creationDate': '', 'modDate': ''
+    })
+    try:
+        doc.set_xml_metadata('')
+    except Exception:
+        pass
+
+    doc.save(out_path, garbage=4, deflate=True, clean=True)
+    doc.close()
+
+    # Clear docinfo + XMP with pikepdf
+    with pikepdf.open(out_path, allow_overwriting_input=True) as pdf:
+        try:
+            pdf.docinfo.clear()
+        except Exception:
+            # older pikepdf: assign empty docinfo fields
+            for k in list(pdf.docinfo.keys()):
+                del pdf.docinfo[k]
+        # remove XMP metadata stream if present
+        try:
+            with pdf.open_metadata(set_pikepdf_as_editor=False) as md:
+                md.clear()
+        except Exception:
+            pass
+        if '/Metadata' in pdf.Root:
+            del pdf.Root['/Metadata']
+        pdf.save(out_path)
+
+    print(f"\n== {base} ==")
+    print('references page:', ref_page, 'redacted pages:', redact_upto, 'links removed:', total_link_removed)
+    verify_redaction(in_path, out_path)
+
+print('\nDone. Output in', OUT_DIR)

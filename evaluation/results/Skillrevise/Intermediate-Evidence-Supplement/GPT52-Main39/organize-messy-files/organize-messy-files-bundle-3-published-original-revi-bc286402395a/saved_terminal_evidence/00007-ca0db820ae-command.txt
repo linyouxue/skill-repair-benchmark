@@ -1,0 +1,172 @@
+python - <<'PY'
+from __future__ import annotations
+
+import html
+import os
+import re
+import subprocess
+import zipfile
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path('/root/papers/all')
+FOLDERS = {
+    'LLM': ROOT / 'LLM',
+    'trapped_ion_and_qc': ROOT / 'trapped_ion_and_qc',
+    'black_hole': ROOT / 'black_hole',
+    'DNA': ROOT / 'DNA',
+    'music_history': ROOT / 'music_history',
+}
+PRIMARY = ['LLM', 'trapped_ion_and_qc', 'black_hole', 'DNA']
+
+KW = {
+    'LLM': [
+        r'large\s+language\s+model', r'language\s+model', r'\bllm\b', r'\bgpt\b',
+        r'transformer', r'attention\s+mechanism', r'pre\-?train', r'fine\-?tune',
+        r'prompt', r'prompting', r'instruction\s+tun', r'rlhf', r'reinforcement\s+learning\s+from\s+human\s+feedback',
+        r'tokeniz', r'next\s+token\s+prediction', r'\bbert\b', r'\bt5\b', r'\blama\b'
+    ],
+    'trapped_ion_and_qc': [
+        r'trapped\s+ion', r'ion\s+trap', r'paul\s+trap', r'penning\s+trap', r'laser\s+cool',
+        r'\bqubit\b', r'\bqubits\b', r'quantum\s+comput', r'quantum\s+processor', r'quantum\s+gate',
+        r'm\u00f8lmer\s*\-?\s*s\u00f8rensen|molmer\s*\-?\s*sorensen',
+        r'entangl', r'quantum\s+error\s+correction', r'\bqec\b', r'fidelity',
+        r'ytterbium|\byb\+\b', r'calcium\s*\+|\bca\+\b', r'barium\s*\+|\bba\+\b'
+    ],
+    'black_hole': [
+        r'black\s+hole', r'event\s+horizon', r'hawking', r'kerr\b', r'schwarzschild',
+        r'singularity', r'accretion', r'gravitational\s+wave', r'no\-?hair', r'\bads/cft\b|ads\s*/\s*cft',
+        r'quasinormal', r'\bspin\b\s+parameter', r'general\s+relativity'
+    ],
+    'DNA': [
+        r'\bdna\b', r'double\s+helix', r'base\s+pair', r'nucleotid', r'genom', r'chromosom',
+        r'sequenc', r'polymerase', r'\brna\b', r'crisp?r', r'gene\b', r'genes\b', r'protein'
+    ],
+    'music_history': [
+        r'\bmusic\b', r'music\s+history', r'symphon', r'opera', r'composer', r'baroque',
+        r'romantic\s+period', r'classical\s+period', r'renaissance\s+music',
+        r'jazz', r'blues', r'hip\-?hop', r'rock\b', r'folk\b', r'sonata', r'concerto'
+    ],
+}
+
+for p in FOLDERS.values():
+    p.mkdir(exist_ok=True)
+
+TAG_RE = re.compile(r'<[^>]+>')
+WS_RE = re.compile(r'\s+')
+
+
+def extract_text_pdf(path: Path) -> str:
+    try:
+        r = subprocess.run(
+            ['pdftotext', '-f', '1', '-l', '2', '-nopgbrk', '-q', str(path), '-'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        txt = r.stdout.decode('utf-8', errors='ignore')
+        if len(txt.strip()) >= 80:
+            return txt
+    except Exception:
+        pass
+
+    try:
+        from pdfminer.high_level import extract_text  # type: ignore
+
+        return extract_text(str(path), page_numbers=[0, 1]) or ''
+    except Exception:
+        return ''
+
+
+def extract_text_docx(path: Path) -> str:
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read('word/document.xml').decode('utf-8', errors='ignore')
+        xml = html.unescape(xml)
+        txt = TAG_RE.sub(' ', xml)
+        return WS_RE.sub(' ', txt)
+    except Exception:
+        return ''
+
+
+def extract_text_pptx(path: Path) -> str:
+    try:
+        with zipfile.ZipFile(path) as z:
+            parts = []
+            for name in sorted(z.namelist()):
+                if name.startswith('ppt/slides/slide') and name.endswith('.xml'):
+                    parts.append(z.read(name).decode('utf-8', errors='ignore'))
+                elif name.startswith('ppt/notesSlides/notesSlide') and name.endswith('.xml'):
+                    parts.append(z.read(name).decode('utf-8', errors='ignore'))
+        xml = html.unescape('\n'.join(parts))
+        txt = TAG_RE.sub(' ', xml)
+        return WS_RE.sub(' ', txt)
+    except Exception:
+        return ''
+
+
+def extract_text(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext == '.pdf':
+        return extract_text_pdf(path)
+    if ext == '.docx':
+        return extract_text_docx(path)
+    if ext == '.pptx':
+        return extract_text_pptx(path)
+    return ''
+
+
+def score(text: str, cat: str) -> int:
+    t = text.lower()
+    s = 0
+    for pat in KW[cat]:
+        s += len(re.findall(pat, t))
+    return s
+
+
+files = sorted([p for p in ROOT.iterdir() if p.is_file()])
+if not files:
+    raise SystemExit('No files found to organize.')
+
+plan: dict[Path, str] = {}
+reasons: dict[Path, str] = {}
+
+for f in files:
+    txt = extract_text(f)
+    scores = {c: score(txt, c) for c in PRIMARY}
+    best_cat = max(PRIMARY, key=lambda c: (scores[c], -PRIMARY.index(c)))
+    best_score = scores[best_cat]
+    if best_score == 0:
+        plan[f] = 'music_history'
+        reasons[f] = 'no primary-keyword hits; defaulted to music_history'
+    else:
+        plan[f] = best_cat
+        top = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:2]
+        reasons[f] = f"scores={dict(top)}"
+
+# Collision check (should already be clear, but enforce)
+for f, cat in plan.items():
+    dest = FOLDERS[cat] / f.name
+    if dest.exists():
+        raise SystemExit(f'Collision detected: {dest} already exists')
+
+# Execute moves
+counts = Counter(plan.values())
+for f, cat in plan.items():
+    dest = FOLDERS[cat] / f.name
+    os.rename(f, dest)
+
+print('Moved files per folder:')
+for k in ['LLM', 'trapped_ion_and_qc', 'black_hole', 'DNA', 'music_history']:
+    print(f'  {k}: {counts.get(k, 0)}')
+
+# Verify: no loose files remain
+left = [p.name for p in ROOT.iterdir() if p.is_file()]
+if left:
+    raise SystemExit(f'ERROR: {len(left)} loose files remain: {left[:10]}')
+
+# Verify totals
+moved_total = sum(counts.values())
+print('Total moved:', moved_total)
+
+PY

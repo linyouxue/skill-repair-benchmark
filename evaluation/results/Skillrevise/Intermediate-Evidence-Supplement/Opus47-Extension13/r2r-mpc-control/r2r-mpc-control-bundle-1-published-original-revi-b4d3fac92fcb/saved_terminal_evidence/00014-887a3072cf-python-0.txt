@@ -1,0 +1,65 @@
+# Hypothesis test: zero out velocity columns of K, keep only tension feedback.
+# Also try much larger R on top.
+import numpy as np
+from scipy.linalg import solve_discrete_are
+from r2r_simulator import R2RSimulator
+from mpc_design import build_continuous_model, discretize_zoh
+
+sim0 = R2RSimulator("/root/system_config.json")
+p = sim0.get_params()
+EA, Jm, Rm, fb, L, dt = p["EA"], p["J"], p["R"], p["fb"], p["L"], p["dt"]
+n = p["num_sections"]
+T_op = sim0.x_ref[:n, 0].copy(); v_op = sim0.x_ref[n:, 0].copy()
+A_c, B_c = build_continuous_model(EA, Jm, Rm, fb, L, T_op, v_op)
+A_d, B_d = discretize_zoh(A_c, B_c, dt)
+T_ref_final = np.array(sim0.T_ref_final); step_time = sim0.step_time
+
+def run(q_T, q_v, r_u, zero_Kv=False, seed=0, duration=6.0):
+    np.random.seed(seed)
+    Q = np.diag([q_T]*6 + [q_v]*6); Rc = np.diag([r_u]*6)
+    P = solve_discrete_are(A_d, B_d, Q, Rc)
+    K = np.linalg.solve(Rc + B_d.T @ P @ B_d, B_d.T @ P @ A_d)
+    if zero_Kv:
+        K = K.copy(); K[:, 6:] = 0.0
+    sim = R2RSimulator("/root/system_config.json")
+    x = sim.reset()
+    steps = int(duration/dt)
+    T_log = np.zeros((steps, 6)); t_log = np.zeros(steps); U_log = np.zeros((steps,6))
+    for k in range(steps):
+        xr, ur = sim.get_reference()
+        u = ur - K @ (x - xr)
+        T_log[k] = x[:6]; t_log[k] = sim.get_time(); U_log[k]=u
+        x = sim.step(u)
+    band = 0.02 * T_ref_final
+    in_band = np.all(np.abs(T_log - T_ref_final) <= band, axis=1)
+    settling = None
+    post = np.where(t_log >= step_time)[0]
+    for idx in post:
+        if np.all(in_band[idx:]):
+            settling = t_log[idx] - step_time; break
+    if settling is None: settling = duration - step_time
+    ss = np.mean(np.abs(T_log[t_log>=duration-1] - T_ref_final))
+    max_err_per_sec = np.max(np.abs(T_log[t_log>=2.0] - T_ref_final), axis=0)
+    return np.max(np.abs(K[:, :6])), np.max(np.abs(K[:, 6:])), settling, ss, T_log.max(), T_log.min(), max_err_per_sec, np.max(np.abs(U_log))
+
+# Average across multiple seeds would be more robust; also look at bigger R with zeroed K_v
+for q_T, q_v, r_u, zkv in [
+    (1000, 1.0, 1000, False),
+    (1000, 1.0, 1000, True),
+    (500, 1.0, 100, True),
+    (500, 1.0, 300, True),
+    (1000, 1.0, 100, True),
+    (1000, 1.0, 300, True),
+    (2000, 1.0, 100, True),
+    (2000, 1.0, 300, True),
+    (2000, 1.0, 1000, True),
+    (5000, 1.0, 100, True),
+    (5000, 1.0, 300, True),
+    (10000, 1.0, 100, True),
+]:
+    # average across seeds
+    settles=[]; sses=[]; maxs=[]; mins=[]; maxerrs=[]
+    for s in range(3):
+        r = run(q_T, q_v, r_u, zero_Kv=zkv, seed=s)
+        settles.append(r[2]); sses.append(r[3]); maxs.append(r[4]); mins.append(r[5]); maxerrs.append(r[6])
+    print(f"q_T={q_T:6} r={r_u:5} zKv={zkv!s:5}  |K_T|={r[0]:7.2f} |K_v|={r[1]:7.2f}  avg_settle={np.mean(settles):.3f}  avg_sse={np.mean(sses):.3f}  max={max(maxs):.2f} min={min(mins):.2f}  maxerr_avg={np.mean(maxerrs, axis=0).round(3)}  maxU={r[7]:.2f}")

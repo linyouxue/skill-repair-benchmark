@@ -1,0 +1,268 @@
+import re, os, glob
+import fitz
+
+OUT_DIR = '/root/redacted'
+os.makedirs(OUT_DIR, exist_ok=True)
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-{}]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+DOI_RE = re.compile(r"\b10\.\d{4,9}/\S+", re.I)
+ARXIV_RE = re.compile(r"\barxiv\b|\barxiv:\s*\d{4}\.\d{4,5}", re.I)
+URL_RE = re.compile(r"\bhttps?://\S+|\bwww\.\S+", re.I)
+YEAR_RE = re.compile(r"\b20\d{2}\b")
+
+CONF_KWS = {
+    'workshop','conference','proceedings','symposium','meeting','interspeech','neurips','icml','iclr',
+    'acl','emnlp','naacl','eacl','cvpr','iccv','eccv','aaai','ijcai','kdd','www','sigir','chi',
+    'coling','icassp','isca','hild'
+}
+
+ACK_KWS = ('acknowledg', 'acknowledgement', 'acknowledgment', 'funding', 'financial support')
+ACK_PHRASES = (
+    'this work was supported', 'supported by', 'funded by', 'we thank', 'we would like to thank',
+    'acknowledge', 'grant', 'funding', 'financial support'
+)
+
+
+def norm_text(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def extract_lines(page: fitz.Page):
+    d = page.get_text('dict')
+    lines = []
+    for b in d.get('blocks', []):
+        if b.get('type') != 0:
+            continue
+        for ln in b.get('lines', []):
+            parts = []
+            sizes = []
+            for sp in ln.get('spans', []):
+                t = sp.get('text', '')
+                if t:
+                    parts.append(t)
+                sizes.append(sp.get('size', 0))
+            text = norm_text("".join(parts))
+            if not text:
+                continue
+            bbox = fitz.Rect(ln['bbox'])
+            lines.append({
+                'text': text,
+                'bbox': bbox,
+                'size_max': max(sizes) if sizes else 0,
+            })
+    # sort by y then x for deterministic traversal
+    lines.sort(key=lambda x: (round(x['bbox'].y0, 1), round(x['bbox'].x0, 1)))
+    return lines
+
+
+def find_section_page(doc: fitz.Document, name: str):
+    target = name.lower()
+    for i in range(doc.page_count):
+        page = doc[i]
+        # cheap check first
+        t = page.get_text('text').lower()
+        if target not in t:
+            continue
+        # stricter: standalone line
+        for ln in extract_lines(page):
+            if ln['text'].strip().lower() == target:
+                return i
+    return None
+
+
+def redact_doc(in_path: str, out_path: str):
+    doc = fitz.open(in_path)
+    orig_geom = [tuple(doc[i].rect) for i in range(doc.page_count)]
+
+    # determine references start (do not redact at/after references)
+    ref_page = find_section_page(doc, 'references')
+
+    # compute original text length for sanity
+    orig_len = sum(len(doc[i].get_text()) for i in range(doc.page_count))
+
+    for pi in range(doc.page_count):
+        page = doc[pi]
+
+        # Remove all external URI links (safer than trying to overlap-match)
+        for link in list(page.get_links() or []):
+            if link.get('uri'):
+                try:
+                    page.delete_link(link)
+                except Exception:
+                    pass
+
+        if ref_page is not None and pi >= ref_page:
+            continue
+
+        lines = extract_lines(page)
+        if not lines:
+            continue
+
+        page_h = page.rect.height
+        max_size = max(ln['size_max'] for ln in lines) or 1
+
+        # estimate body font size (median of sizes excluding very top header region)
+        body_sizes = [ln['size_max'] for ln in lines if ln['bbox'].y0 > page_h*0.15]
+        body_sizes.sort()
+        body_med = body_sizes[len(body_sizes)//2] if body_sizes else max_size
+
+        # find Abstract y
+        abstract_y0 = None
+        for ln in lines:
+            t = ln['text'].strip().lower()
+            if t == 'abstract' or t.startswith('abstract '):
+                abstract_y0 = ln['bbox'].y0
+                break
+            if t == 'abstract:' or t.startswith('abstract:'):
+                abstract_y0 = ln['bbox'].y0
+                break
+            if t == 'abstract—' or t.startswith('abstract—'):
+                abstract_y0 = ln['bbox'].y0
+                break
+        # first page: redact author block between title and abstract
+        to_redact = []
+
+        def is_title_line(ln):
+            if ln['size_max'] < max_size * 0.85:
+                return False
+            low = ln['text'].lower()
+            if '@' in low or 'http' in low or 'www.' in low:
+                return False
+            if any(k in low for k in ACK_KWS):
+                return False
+            return True
+
+        if pi == 0 and abstract_y0 is not None:
+            for ln in lines:
+                if ln['bbox'].y1 < abstract_y0 - 0.5:
+                    if is_title_line(ln):
+                        continue
+                    # keep generic preprint label if present (optional)
+                    if ln['text'].strip().lower() == 'preprint':
+                        continue
+                    to_redact.append(ln)
+
+        # redact emails/doi/arxiv/urls (pre-references)
+        for ln in lines:
+            low = ln['text'].lower()
+            if EMAIL_RE.search(ln['text']):
+                to_redact.append(ln)
+                continue
+            if DOI_RE.search(ln['text']) or 'doi' in low:
+                to_redact.append(ln)
+                continue
+            if ARXIV_RE.search(ln['text']):
+                to_redact.append(ln)
+                continue
+            # URLs: redact (common identifying code/data repos)
+            if URL_RE.search(ln['text']):
+                to_redact.append(ln)
+                continue
+
+        # conference imprint/header/footer: redact if in header/footer and looks like venue+year
+        for ln in lines:
+            low = ln['text'].lower()
+            in_header_footer = (ln['bbox'].y0 < 80) or (ln['bbox'].y1 > page_h - 60)
+            if not in_header_footer:
+                continue
+            if YEAR_RE.search(ln['text']) and any(k in low for k in CONF_KWS):
+                to_redact.append(ln)
+
+        # acknowledgments/funding paragraphs
+        ack_active = False
+        for idx, ln in enumerate(lines):
+            t = ln['text'].strip()
+            low = t.lower()
+
+            # start conditions
+            if any(low.startswith(k) for k in ACK_KWS) or low in ('acknowledgements', 'acknowledgments'):
+                ack_active = True
+            elif any(p in low for p in ACK_PHRASES) and ln['bbox'].y0 > page_h * 0.35:
+                # heuristic: only treat as ack-like in lower part of page
+                ack_active = True
+
+            if ack_active:
+                to_redact.append(ln)
+
+                # stop at a new section heading
+                if idx + 1 < len(lines):
+                    nxt = lines[idx + 1]
+                    nxt_low = nxt['text'].strip().lower()
+                    if nxt_low in ('references', 'appendix'):
+                        ack_active = False
+                    # numbered section titles
+                    elif re.match(r"^\s*(\d+|[ivx]+)\.?\s+\S+", nxt['text'], re.I) and nxt['size_max'] >= body_med * 1.05:
+                        ack_active = False
+                    # big title-like heading
+                    elif nxt['size_max'] >= body_med * 1.25 and (nxt['bbox'].y0 - ln['bbox'].y1) > 8:
+                        ack_active = False
+
+        # de-duplicate (rect + text)
+        seen = set()
+        uniq = []
+        for ln in to_redact:
+            key = (round(ln['bbox'].x0,2), round(ln['bbox'].y0,2), round(ln['bbox'].x1,2), round(ln['bbox'].y1,2), ln['text'])
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(ln)
+
+        # apply redactions for this page
+        for ln in uniq:
+            page.add_redact_annot(ln['bbox'], fill=(1,1,1))
+        if uniq:
+            page.apply_redactions()
+
+    # Clear classic docinfo metadata fields
+    meta = doc.metadata or {}
+    for k in ['title','author','subject','keywords']:
+        meta[k] = ''
+    doc.set_metadata(meta)
+
+    # Remove XMP metadata if present
+    try:
+        doc.del_xml_metadata()
+    except Exception:
+        try:
+            doc.set_xml_metadata('')
+        except Exception:
+            pass
+
+    # Save
+    doc.save(out_path, garbage=4, deflate=True)
+    doc.close()
+
+    # Verification: open output and check geometry + retained text
+    red = fitz.open(out_path)
+    red_len = sum(len(red[i].get_text()) for i in range(red.page_count))
+    red_geom = [tuple(red[i].rect) for i in range(red.page_count)]
+
+    if red.page_count != len(orig_geom):
+        raise RuntimeError(f"{in_path}: page count changed")
+    if red_geom != orig_geom:
+        raise RuntimeError(f"{in_path}: page geometry changed")
+    if red_len < 1000:
+        raise RuntimeError(f"{in_path}: output seems corrupted (very little text)")
+    if orig_len and red_len < orig_len * 0.7:
+        raise RuntimeError(f"{in_path}: too much text removed ({red_len/orig_len:.0%} kept)")
+
+    m = red.metadata or {}
+    # some producers leave these as None; normalize
+    def mval(x):
+        return (x or '').strip()
+    if any(mval(m.get(k)) for k in ['title','author','subject','keywords']):
+        raise RuntimeError(f"{in_path}: metadata not cleared: { {k:m.get(k) for k in ['title','author','subject','keywords']} }")
+    try:
+        xmp = red.get_xml_metadata()
+        if xmp and xmp.strip():
+            raise RuntimeError(f"{in_path}: XMP metadata still present")
+    except Exception:
+        pass
+    red.close()
+
+    print(f"OK {os.path.basename(in_path)} -> {out_path} | kept {red_len/orig_len:.1%} text | refs_page={ref_page}")
+
+
+for in_path in sorted(glob.glob('/root/paper*.pdf')):
+    out_path = os.path.join(OUT_DIR, os.path.basename(in_path))
+    redact_doc(in_path, out_path)

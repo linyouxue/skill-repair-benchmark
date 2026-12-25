@@ -1,0 +1,126 @@
+import json, statistics
+
+energies_path = '/root/energies.json'
+out_path = '/root/remove_segments.json'
+
+p = json.load(open(energies_path))
+E = p['energies']
+N = len(E)
+
+# --- helpers ---
+def moving_avg(x, w):
+    if w <= 1:
+        return x[:]
+    out = [0.0]*len(x)
+    half = w//2
+    for i in range(len(x)):
+        s = max(0, i-half)
+        e = min(len(x), i+half+1)
+        out[i] = sum(x[s:e])/(e-s)
+    return out
+
+Es = moving_avg(E, 5)
+
+# Estimate typical "content" energy using a robust median after 60s.
+content_slice = Es[min(60, N-1):min(300, N)] if N else []
+content_med = statistics.median(content_slice) if content_slice else (statistics.median(Es) if Es else 0.0)
+
+# --- opening detection ---
+# Find first time where energy stays above a threshold for a few seconds.
+opening_search_limit = min(150, N)
+opening_thr = content_med * 0.45
+k = 3
+opening_end = 0
+for t in range(opening_search_limit - k):
+    if all(Es[t+j] >= opening_thr for j in range(k)):
+        opening_end = t
+        break
+
+# Be conservative: only remove opening if it's at least 3 seconds.
+opening_seg = None
+if opening_end >= 3:
+    opening_seg = (0, int(opening_end))
+
+# --- pause detection ---
+start_time = int(opening_end)
+window = 30
+half = window//2
+threshold_ratio = 0.45
+
+# Additional global low-energy gate to reduce false positives
+content_region = Es[start_time:]
+low_gate = 0.0
+if content_region:
+    sorted_vals = sorted(content_region)
+    low_gate = sorted_vals[int(0.25*len(sorted_vals))]  # 25th percentile
+
+low_flags = [False]*N
+for i in range(start_time, N):
+    s = max(start_time, i-half)
+    e = min(N, i+half+1)
+    local_mean = sum(Es[s:e])/(e-s)
+    thr = local_mean * threshold_ratio
+    # require both locally low and absolutely low relative to typical content
+    low_flags[i] = (Es[i] <= thr) and (Es[i] <= max(low_gate, content_med*0.22))
+
+segments = []
+i = start_time
+min_dur = 2
+while i < N:
+    if not low_flags[i]:
+        i += 1
+        continue
+    j = i
+    while j < N and low_flags[j]:
+        j += 1
+    # segment covers [i, j)
+    if (j - i) >= min_dur:
+        segments.append((int(i), int(j)))
+    i = j
+
+# prepend opening
+if opening_seg:
+    segments = [opening_seg] + segments
+
+# --- merge/clamp/sort ---
+segments.sort()
+merged = []
+for s,e in segments:
+    s = max(0, s)
+    e = max(s, e)
+    if not merged:
+        merged.append([s,e])
+        continue
+    ps,pe = merged[-1]
+    if s <= pe:  # overlap/adjacent
+        merged[-1][1] = max(pe, e)
+    else:
+        merged.append([s,e])
+
+final = []
+for s,e in merged:
+    if e > s:
+        final.append({'start': float(s), 'end': float(e), 'duration': float(e - s)})
+
+total_removed = sum(seg['duration'] for seg in final)
+
+out = {
+    'segments': final,
+    'total_segments': len(final),
+    'total_duration_seconds': float(total_removed),
+    'parameters': {
+        'opening_thr': opening_thr,
+        'content_median': content_med,
+        'pause_threshold_ratio': threshold_ratio,
+        'pause_window_size': window,
+        'pause_min_duration': min_dur,
+        'opening_search_limit': opening_search_limit,
+    }
+}
+
+with open(out_path, 'w') as f:
+    json.dump(out, f)
+
+print('opening_end', opening_end, 'opening_removed', opening_seg)
+print('segments', len(final), 'total_removed', total_removed)
+print('wrote', out_path)

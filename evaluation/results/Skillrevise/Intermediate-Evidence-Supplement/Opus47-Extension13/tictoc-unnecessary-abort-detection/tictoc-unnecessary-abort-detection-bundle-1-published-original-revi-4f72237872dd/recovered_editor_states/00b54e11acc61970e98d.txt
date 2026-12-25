@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Identify unnecessary TicToc aborts.
+
+Rule (per-abort): An abort on key k with (local_wts, current_wts, commit_ts,
+ats_at_abort) is NECESSARY iff there exists a committed write w on k with:
+    local_wts < w.new_wts <= commit_ts
+    AND w.ats_at_write <= ats_at_abort
+Otherwise the abort is UNNECESSARY (the version read was still valid at
+commit_ts and no interleaving overwrite was visible at abort time).
+
+Transaction-level: a txn is in the unnecessary-aborts list iff every abort
+record attributed to it is unnecessary.
+"""
+import json
+from collections import defaultdict
+from bisect import bisect_right, bisect_left
+
+WRITES = '/root/traces/writes.tsv'
+ABORTS = '/root/traces/aborts.tsv'
+OUT = '/root/unnecessary_aborts.json'
+
+
+def load_writes():
+    # key -> list of (new_wts, ats_at_write), sorted later
+    per_key = defaultdict(list)
+    with open(WRITES) as f:
+        for line in f:
+            txn, key, new_wts, ats = line.rstrip('\n').split('\t')
+            per_key[int(key)].append((int(new_wts), int(ats)))
+    # Sort each key's writes by new_wts ascending.
+    for k in per_key:
+        per_key[k].sort()
+    return per_key
+
+
+def main():
+    per_key = load_writes()
+    # For each key, also build parallel arrays for bisect by new_wts
+    key_wts = {k: [w[0] for w in v] for k, v in per_key.items()}
+    key_ats = {k: [w[1] for w in v] for k, v in per_key.items()}
+
+    # Per-txn: all_unnecessary flag; starts True, set False if any necessary.
+    txn_all_unnec = {}
+    txn_has_abort = set()
+
+    n_aborts = 0
+    n_unnec_recs = 0
+    samples_unnec = []
+    samples_nec = []
+
+    with open(ABORTS) as f:
+        for line in f:
+            parts = line.rstrip('\n').split('\t')
+            txn = int(parts[0])
+            key = int(parts[1])
+            local_wts = int(parts[2])
+            current_wts = int(parts[3])
+            commit_ts = int(parts[4])
+            ats_at_abort = int(parts[5])
+            n_aborts += 1
+            txn_has_abort.add(txn)
+
+            necessary = False
+            wts_list = key_wts.get(key, [])
+            ats_list = key_ats.get(key, [])
+            if wts_list:
+                # find writes with new_wts in (local_wts, commit_ts]
+                lo = bisect_right(wts_list, local_wts)
+                hi = bisect_right(wts_list, commit_ts)
+                # check if any of those have ats_at_write <= ats_at_abort
+                for i in range(lo, hi):
+                    if ats_list[i] <= ats_at_abort:
+                        necessary = True
+                        break
+
+            if necessary:
+                txn_all_unnec[txn] = False
+                if len(samples_nec) < 5:
+                    samples_nec.append((txn, key, local_wts, current_wts,
+                                        commit_ts, ats_at_abort))
+            else:
+                n_unnec_recs += 1
+                if txn not in txn_all_unnec:
+                    txn_all_unnec[txn] = True
+                if len(samples_unnec) < 5:
+                    samples_unnec.append((txn, key, local_wts, current_wts,
+                                          commit_ts, ats_at_abort))
+
+    unnec_txns = sorted(t for t, v in txn_all_unnec.items() if v)
+
+    with open(OUT, 'w') as f:
+        json.dump(unnec_txns, f, indent=2)
+        f.write('\n')
+
+    print(f"total abort records: {n_aborts}")
+    print(f"unique abort txns:   {len(txn_has_abort)}")
+    print(f"unnecessary records: {n_unnec_recs}")
+    print(f"txns all-unnecessary (output): {len(unnec_txns)}")
+    print("sample unnecessary records (txn,key,lwts,cwts,cts,ats_a):")
+    for s in samples_unnec:
+        print(" ", s)
+    print("sample necessary records:")
+    for s in samples_nec:
+        print(" ", s)
+
+
+if __name__ == '__main__':
+    main()

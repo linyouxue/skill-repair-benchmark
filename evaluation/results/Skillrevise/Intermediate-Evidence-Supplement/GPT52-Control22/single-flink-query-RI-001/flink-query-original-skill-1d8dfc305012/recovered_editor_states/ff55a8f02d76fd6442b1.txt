@@ -1,0 +1,295 @@
+package clusterdata.query;
+
+import clusterdata.datatypes.JobEvent;
+import clusterdata.datatypes.TaskEvent;
+import clusterdata.utils.AppBase;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.zip.GZIPInputStream;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.java.functions.KeySelector;
+import org.apache.flink.api.java.utils.ParameterTool;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.KeyedStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction;
+import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
+import org.apache.flink.streaming.api.functions.source.SourceFunction;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.util.Collector;
+
+public class LongestSessionPerJob extends AppBase {
+
+    public static void main(String[] args) throws Exception {
+
+        ParameterTool params = ParameterTool.fromArgs(args);
+        String taskInput = params.get("task_input", null);
+        String jobInput = params.get("job_input", null);
+        String outputPath = params.get("output", null);
+        System.out.println("task_input  " + taskInput);
+        System.out.println("job_input  " + jobInput);
+
+        // inactivity threshold (seconds); default 10 minutes
+        final int sesssize = params.getInt("sesssize", 600);
+        final long inactivityGapMillis = sesssize * 1000L;
+
+        if (taskInput == null || jobInput == null || outputPath == null) {
+            throw new IllegalArgumentException("Required parameters: --task_input --job_input --output");
+        }
+
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        DataStream<TaskEvent> taskEventsStream =
+                env.addSource(
+                                taskSourceOrTest(
+                                        new GzippedCsvSource<>(
+                                                taskInput, TaskEvent::fromCsvLine, TypeInformation.of(TaskEvent.class))))
+                        .assignTimestampsAndWatermarks(
+                                WatermarkStrategy.<TaskEvent>forMonotonousTimestamps()
+                                        .withTimestampAssigner((e, ts) -> e.getTimestampMillis()));
+
+        DataStream<JobEvent> jobEventsStream =
+                env.addSource(
+                                jobSourceOrTest(
+                                        new GzippedCsvSource<>(
+                                                jobInput, JobEvent::fromCsvLine, TypeInformation.of(JobEvent.class))))
+                        .assignTimestampsAndWatermarks(
+                                WatermarkStrategy.<JobEvent>forMonotonousTimestamps()
+                                        .withTimestampAssigner((e, ts) -> e.getTimestampMillis()));
+
+        KeyedStream<TaskEvent, Long> submitsByJob =
+                taskEventsStream
+                        .filter(TaskEvent::isSubmit)
+                        .keyBy((KeySelector<TaskEvent, Long>) TaskEvent::getJobId);
+
+        KeyedStream<JobEvent, Long> finishesByJob =
+                jobEventsStream
+                        .filter(JobEvent::isFinish)
+                        .keyBy((KeySelector<JobEvent, Long>) JobEvent::getJobId);
+
+        DataStream<String> longestStagePerJob =
+                submitsByJob
+                        .connect(finishesByJob)
+                        .process(new LongestStageCountPerJob(inactivityGapMillis));
+
+        // sinkOrTest uses raw generics for test substitution
+        longestStagePerJob
+                .addSink((org.apache.flink.streaming.api.functions.sink.SinkFunction<String>)
+                        sinkOrTest(new LocalFileSink(outputPath)))
+                .setParallelism(1);
+
+        env.execute("LongestSessionPerJob");
+    }
+
+    public interface LineParser<T> extends Serializable {
+        T parse(String line);
+    }
+
+    public static final class GzippedCsvSource<T> implements SourceFunction<T>, org.apache.flink.api.java.typeutils.ResultTypeQueryable<T> {
+        private final String path;
+        private final LineParser<T> parser;
+        private final TypeInformation<T> typeInfo;
+        private volatile boolean running = true;
+
+        public GzippedCsvSource(String path, LineParser<T> parser, TypeInformation<T> typeInfo) {
+            this.path = path;
+            this.parser = parser;
+            this.typeInfo = typeInfo;
+        }
+
+        @Override
+        public void run(SourceContext<T> ctx) throws Exception {
+            Path p = Path.of(path);
+            try (InputStream inRaw = Files.newInputStream(p);
+                    InputStream in = path.endsWith(".gz") ? new GZIPInputStream(inRaw) : inRaw;
+                    BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+
+                String line;
+                while (running && (line = br.readLine()) != null) {
+                    if (line.isEmpty()) {
+                        continue;
+                    }
+                    ctx.collect(parser.parse(line));
+                }
+            }
+        }
+
+        @Override
+        public void cancel() {
+            running = false;
+        }
+
+        @Override
+        public TypeInformation<T> getProducedType() {
+            return typeInfo;
+        }
+    }
+
+    public static final class LocalFileSink extends RichSinkFunction<String> {
+        private final String outputPath;
+        private transient BufferedWriter writer;
+
+        public LocalFileSink(String outputPath) {
+            this.outputPath = outputPath;
+        }
+
+        @Override
+        public void open(Configuration parameters) throws Exception {
+            Path p = Path.of(outputPath);
+            Path parent = p.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            writer =
+                    Files.newBufferedWriter(
+                            p,
+                            StandardCharsets.UTF_8,
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.TRUNCATE_EXISTING,
+                            StandardOpenOption.WRITE);
+        }
+
+        @Override
+        public void invoke(String value, Context context) throws Exception {
+            writer.write(value);
+            writer.newLine();
+        }
+
+        @Override
+        public void close() throws Exception {
+            if (writer != null) {
+                writer.flush();
+                writer.close();
+            }
+        }
+    }
+
+    public static final class LongestStageCountPerJob
+            extends KeyedCoProcessFunction<Long, TaskEvent, JobEvent, String> {
+
+        private final long inactivityGapMillis;
+
+        private transient ValueState<Boolean> hasQualifyingActivity;
+        private transient ValueState<Long> lastSubmitTsMillis;
+        private transient ValueState<Long> currentStageCount;
+        private transient ValueState<Long> maxStageCount;
+        private transient ValueState<Long> finishTimerTsMillis;
+
+        public LongestStageCountPerJob(long inactivityGapMillis) {
+            this.inactivityGapMillis = inactivityGapMillis;
+        }
+
+        @Override
+        public void open(Configuration parameters) {
+            hasQualifyingActivity =
+                    getRuntimeContext()
+                            .getState(new ValueStateDescriptor<>("hasQualifyingActivity", Boolean.class));
+            lastSubmitTsMillis =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("lastSubmitTsMillis", Long.class));
+            currentStageCount =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("currentStageCount", Long.class));
+            maxStageCount =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("maxStageCount", Long.class));
+            finishTimerTsMillis =
+                    getRuntimeContext().getState(new ValueStateDescriptor<>("finishTimerTsMillis", Long.class));
+        }
+
+        @Override
+        public void processElement1(TaskEvent value, Context ctx, Collector<String> out) throws Exception {
+            if (!value.isSubmit()) {
+                return;
+            }
+
+            hasQualifyingActivity.update(true);
+
+            long ts = value.getTimestampMillis();
+
+            Long lastTs = lastSubmitTsMillis.value();
+            Long curr = currentStageCount.value();
+            if (curr == null) {
+                curr = 0L;
+            }
+
+            if (lastTs != null) {
+                long gap = ts - lastTs;
+                if (gap >= inactivityGapMillis) {
+                    Long max = maxStageCount.value();
+                    if (max == null || curr > max) {
+                        maxStageCount.update(curr);
+                    }
+                    curr = 0L;
+                }
+            }
+
+            curr += 1L;
+            currentStageCount.update(curr);
+            lastSubmitTsMillis.update(ts);
+        }
+
+        @Override
+        public void processElement2(JobEvent value, Context ctx, Collector<String> out) throws Exception {
+            if (!value.isFinish()) {
+                return;
+            }
+
+            long finishTs = value.getTimestampMillis();
+            Long existing = finishTimerTsMillis.value();
+
+            // Delay emission until the connected stream watermark passes finishTs.
+            if (existing == null || finishTs > existing) {
+                if (existing != null) {
+                    ctx.timerService().deleteEventTimeTimer(existing);
+                }
+                finishTimerTsMillis.update(finishTs);
+                ctx.timerService().registerEventTimeTimer(finishTs);
+            }
+        }
+
+        @Override
+        public void onTimer(long timestamp, OnTimerContext ctx, Collector<String> out) throws Exception {
+            Long finishTs = finishTimerTsMillis.value();
+            if (finishTs == null || timestamp != finishTs) {
+                return;
+            }
+
+            if (!Boolean.TRUE.equals(hasQualifyingActivity.value())) {
+                clearAll();
+                return;
+            }
+
+            Long curr = currentStageCount.value();
+            if (curr == null) {
+                curr = 0L;
+            }
+
+            Long max = maxStageCount.value();
+            if (max == null || curr > max) {
+                max = curr;
+            }
+
+            if (max != null) {
+                out.collect("(" + ctx.getCurrentKey() + "," + max + ")");
+            }
+
+            clearAll();
+        }
+
+        private void clearAll() throws Exception {
+            hasQualifyingActivity.clear();
+            lastSubmitTsMillis.clear();
+            currentStageCount.clear();
+            maxStageCount.clear();
+            finishTimerTsMillis.clear();
+        }
+    }
+}

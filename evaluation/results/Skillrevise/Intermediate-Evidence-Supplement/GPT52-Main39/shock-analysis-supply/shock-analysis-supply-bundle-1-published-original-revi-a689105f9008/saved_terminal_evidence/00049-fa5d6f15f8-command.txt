@@ -1,0 +1,145 @@
+python - <<'PY'
+import openpyxl, urllib.request, csv, math
+from collections import defaultdict
+
+wb_path='/root/test-supply.xlsx'
+wb=openpyxl.load_workbook(wb_path)
+ws_pwt=wb['PWT']
+ws_cfc=wb['CFC data']
+ws_prod=wb['Production']
+ws_weo=wb['WEO_Data']
+
+# Load PWT 11 to get rnna and xr
+pwt_path='/tmp/pwt11.xlsx'
+try:
+    open(pwt_path,'rb').close()
+except FileNotFoundError:
+    urllib.request.urlretrieve('https://dataverse.nl/api/access/datafile/554105', pwt_path)
+
+pwt=openpyxl.load_workbook(pwt_path, read_only=True, data_only=True)
+ws=pwt['Data']
+hdr=[ws.cell(1,c).value for c in range(1, 52)]
+col={name:i+1 for i,name in enumerate(hdr) if name}
+for n in ['countrycode','year','rnna','xr']:
+    if n not in col:
+        raise RuntimeError(f'Missing {n}')
+
+rnna={}
+xr={}
+for row in ws.iter_rows(min_row=2, values_only=True):
+    if row[col['countrycode']-1] != 'GEO':
+        continue
+    y=row[col['year']-1]
+    if y is None:
+        continue
+    y=int(y)
+    if 1990<=y<=2023:
+        rnna[y]=row[col['rnna']-1]
+        xr[y]=row[col['xr']-1]
+
+# Update PWT sheet
+ws_pwt['B1'].value='rnna'
+ws_pwt['C1'].value='xr'
+for r in range(2,36):
+    y=ws_pwt.cell(r,1).value
+    if y in rnna:
+        ws_pwt.cell(r,2).value=float(rnna[y]) if rnna[y] is not None else None
+        ws_pwt.cell(r,3).value=float(xr[y]) if xr[y] is not None else None
+
+# Update CFC formulas: D = capital stock in billions of LCU: (rnna*xr)/1000 ; E = (CFC in billions)/D
+for r in range(2,30):
+    # pull rnna and xr via lookups
+    k_mil_usd = f'INDEX(PWT!$B$2:$B$35,MATCH(B{r},PWT!$A$2:$A$35,0))'
+    xr_lcu = f'INDEX(PWT!$C$2:$C$35,MATCH(B{r},PWT!$A$2:$A$35,0))'
+    ws_cfc.cell(r,4).value=f'=({k_mil_usd}*{xr_lcu})/1000'
+    ws_cfc.cell(r,5).value=f'=(C{r}/1000000000)/D{r}'
+
+# Production sheet: K in billions LCU for 2002-2023
+for r in range(6,28):
+    # D: K
+    k_mil_usd = f'INDEX(PWT!$B$2:$B$35,MATCH(C{r},PWT!$A$2:$A$35,0))'
+    xr_lcu = f'INDEX(PWT!$C$2:$C$35,MATCH(C{r},PWT!$A$2:$A$35,0))'
+    ws_prod.cell(r,4).value=f'=({k_mil_usd}*{xr_lcu})/1000'
+
+# Recompute HP trend because K changed (use same lambda=100)
+# Need WEO Y values (2002-2023)
+# map years to rows
+weo_year_to_row={}
+for r in range(8,100):
+    y=ws_weo.cell(r,2).value
+    if isinstance(y,int):
+        weo_year_to_row[y]=r
+    else:
+        break
+
+alpha=ws_prod['B2'].value
+years=[ws_prod.cell(r,3).value for r in range(6,28)]
+
+# compute lnZ from data maps (using rnna*xr/1000 and WEO Y)
+# Use rnna and xr dict from above for K
+lnz=[]
+for y in years:
+    Y=ws_weo.cell(weo_year_to_row[y],3).value
+    K=(rnna[y]*xr[y])/1000
+    lnz.append(math.log(Y) - alpha*math.log(K))
+
+T=len(lnz)
+lam=100.0
+A=[[0.0]*T for _ in range(T)]
+for i in range(T):
+    A[i][i]=1.0
+for k in range(T-2):
+    idx=[k,k+1,k+2]
+    d=[1.0,-2.0,1.0]
+    for ii,ri in enumerate(idx):
+        for jj,rj in enumerate(idx):
+            A[ri][rj]+=lam*d[ii]*d[jj]
+
+M=[A[i][:]+[lnz[i]] for i in range(T)]
+for i in range(T):
+    pivot=i
+    maxabs=abs(M[i][i])
+    for r in range(i+1,T):
+        if abs(M[r][i])>maxabs:
+            maxabs=abs(M[r][i]); pivot=r
+    if maxabs==0:
+        raise RuntimeError('Singular')
+    if pivot!=i:
+        M[i],M[pivot]=M[pivot],M[i]
+    pv=M[i][i]
+    for c in range(i,T+1):
+        M[i][c]/=pv
+    for r in range(i+1,T):
+        f=M[r][i]
+        if f==0:
+            continue
+        for c in range(i,T+1):
+            M[r][c]-=f*M[i][c]
+
+x=[0.0]*T
+for i in range(T-1,-1,-1):
+    x[i]=M[i][T] - sum(M[i][j]*x[j] for j in range(i+1,T))
+
+for i,r in enumerate(range(6,28)):
+    ws_prod.cell(r,12).value=float(x[i])
+
+# Production function table baseline K: use same K definition through 2023
+# and ensure investment scaled to billions (Investment sheet is in millions)
+anchor_range='$D$49:$D$57'
+alpha_cell='$B$2'
+for r in range(36,58):
+    y=ws_prod.cell(r,3).value
+    k_mil_usd = f'INDEX(PWT!$B$2:$B$35,MATCH(C{r},PWT!$A$2:$A$35,0))'
+    xr_lcu = f'INDEX(PWT!$C$2:$C$35,MATCH(C{r},PWT!$A$2:$A$35,0))'
+    ws_prod.cell(r,5).value=f'=({k_mil_usd}*{xr_lcu})/1000'
+
+# Link lnZ trend and trend extension are still valid (they reference $L$6:$L$27)
+
+# Investment column I: convert from millions to billions
+for r in range(36,76):
+    ws_prod.cell(r,9).value=f'=IFERROR(VLOOKUP(C{r},Investment!$B$2:$C$9,2,FALSE),0)/1000'
+
+# Save
+wb.save(wb_path)
+print('Rebased K to LCU billions and updated depreciation/HP trend')
+PY

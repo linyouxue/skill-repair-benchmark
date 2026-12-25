@@ -1,0 +1,66 @@
+import os
+import glob
+import csv
+import numpy as np
+import obspy
+from obspy import Trace, Stream, UTCDateTime
+import seisbench.models as sbm
+
+DATA_DIR = "/root/data"
+OUT_CSV = "/root/results.csv"
+
+P_THRESHOLD = 0.2
+S_THRESHOLD = 0.2
+
+model = sbm.PhaseNet.from_pretrained("original")
+model.eval()
+
+files = sorted(glob.glob(os.path.join(DATA_DIR, "*.npz")))
+print(f"Found {len(files)} files")
+
+rows = []
+
+for fp in files:
+    name = os.path.basename(fp)
+    f = np.load(fp, allow_pickle=True)
+    data = f["data"]  # (12000, 3)
+    dt = float(f["dt"])
+    sr = 1.0 / dt
+    n_samples = data.shape[0]
+    channels = str(f["channels"]).split(",")  # e.g. DPE,DPN,DPZ
+
+    # Per-trace rescale guard (compute across all channels)
+    s = float(np.max(np.abs(data)))
+    if s < 1e-6:
+        scale = 1.0 / max(s, 1e-30)
+        data = data * scale
+
+    traces = []
+    for ci, ch in enumerate(channels):
+        tr = Trace(data=np.ascontiguousarray(data[:, ci], dtype=np.float32))
+        tr.stats.network = str(f["network"]) if "network" in f.files else "XX"
+        tr.stats.station = str(f["station"]) if "station" in f.files else "STA"
+        tr.stats.channel = ch
+        tr.stats.sampling_rate = sr
+        tr.stats.starttime = UTCDateTime(0)
+        traces.append(tr)
+    stream = Stream(traces)
+
+    out = model.classify(stream, P_threshold=P_THRESHOLD, S_threshold=S_THRESHOLD)
+    picks = out.picks if hasattr(out, "picks") else out[0]
+
+    t0 = stream[0].stats.starttime
+    for pk in picks:
+        idx = int(round((pk.peak_time - t0) * sr))
+        if 0 <= idx < n_samples:
+            rows.append((name, pk.phase, idx))
+
+    print(f"{name}: {len(picks)} picks")
+
+with open(OUT_CSV, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["file_name", "phase", "pick_idx"])
+    for r in rows:
+        w.writerow(r)
+
+print(f"Wrote {len(rows)} picks to {OUT_CSV}")

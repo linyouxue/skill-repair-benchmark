@@ -1,0 +1,151 @@
+python3 - <<'PY'
+import wave, json, math
+from statistics import median
+
+wav_path='/root/audio.wav'
+win_s=0.5
+min_pause_s=2.0
+lookback_s=30.0
+threshold_ratio=0.38
+max_opening_s=180.0
+
+with wave.open(wav_path,'rb') as w:
+    assert w.getnchannels()==1
+    sr=w.getframerate()
+    nframes=w.getnframes()
+    raw=w.readframes(nframes)
+
+import numpy as np
+samples=np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+# normalize to [-1,1]
+samples/=32768.0
+
+win_n=int(sr*win_s)
+if win_n<=0:
+    raise SystemExit('bad window')
+
+energies=[]
+for i in range(0, len(samples), win_n):
+    chunk=samples[i:i+win_n]
+    if len(chunk)==0:
+        break
+    # RMS energy
+    e=float(math.sqrt(float(np.mean(chunk*chunk))))
+    energies.append(e)
+
+total_windows=len(energies)
+
+def wtime(i):
+    return i*win_s
+
+# Compute content median from after first 30s (or last half if shorter)
+skip=int(30.0/win_s)
+ref=energies[skip:] if total_windows>skip+10 else energies
+content_med=median(ref) if ref else 0.0
+
+# Opening detection: prefix below threshold until sustained speech appears
+opening_thr=max(1e-6, content_med*0.35)
+max_opening_w=int(max_opening_s/win_s)
+
+opening_end_w=0
+sustain=0
+for i,e in enumerate(energies[:max_opening_w]):
+    if e>opening_thr:
+        sustain += 1
+    else:
+        sustain = 0
+    if sustain>=4:  # 2 seconds sustained above threshold
+        opening_end_w=max(0, i-3)  # start of sustained run
+        break
+else:
+    opening_end_w=min(max_opening_w, total_windows)
+
+opening_end=wtime(opening_end_w)
+# If opening is tiny, don't remove
+if opening_end < 3.0:
+    opening_end=0.0
+
+# Pause detection after opening
+lookback_w=max(10, int(lookback_s/win_s))
+abs_gate=content_med*0.30  # additional safety to avoid cutting quiet speech
+
+is_pause=[False]*total_windows
+for i in range(total_windows):
+    t=wtime(i)
+    if t < opening_end:
+        continue
+    start=max(0, i-lookback_w)
+    hist=energies[start:i]
+    if len(hist)<5:
+        continue
+    base=median(hist)
+    thr=base*threshold_ratio
+    e=energies[i]
+    if e < thr and e < abs_gate:
+        is_pause[i]=True
+
+# Group contiguous pause windows into segments
+segments=[]
+i=0
+while i<total_windows:
+    if not is_pause[i]:
+        i+=1
+        continue
+    j=i
+    while j<total_windows and is_pause[j]:
+        j+=1
+    start_t=wtime(i)
+    end_t=wtime(j)
+    dur=end_t-start_t
+    if dur >= min_pause_s:
+        segments.append({'start':start_t,'end':end_t,'duration':dur})
+    i=j
+
+# Add opening segment if any
+if opening_end>0:
+    segments.insert(0, {'start':0.0,'end':opening_end,'duration':opening_end})
+
+# Merge overlaps/adjacent (<=0.05s gap)
+segments=sorted(segments, key=lambda s: s['start'])
+merged=[]
+for s in segments:
+    if not merged:
+        merged.append(s)
+        continue
+    prev=merged[-1]
+    if s['start'] <= prev['end'] + 0.05:
+        prev['end']=max(prev['end'], s['end'])
+        prev['duration']=prev['end']-prev['start']
+    else:
+        merged.append(s)
+segments=merged
+
+out={'segments':segments,'total_segments':len(segments),'total_duration_seconds':sum(s['duration'] for s in segments),
+     'parameters':{'window_seconds':win_s,'min_pause_seconds':min_pause_s,'lookback_seconds':lookback_s,'threshold_ratio':threshold_ratio,
+                   'content_median':content_med,'opening_threshold':opening_thr,'opening_end_seconds':opening_end,'abs_gate':abs_gate}}
+
+with open('/root/segments_removed.json','w') as f:
+    json.dump(out,f,indent=2)
+
+print('windows', total_windows, 'win_s', win_s)
+print('content_median', content_med)
+print('opening_end', opening_end)
+print('segments', len(segments), 'removed_s', out['total_duration_seconds'])
+PY
+
+python3 - <<'PY'
+import json,math
+p='/root/segments_removed.json'
+d=json.load(open(p))
+seg=d['segments']
+tol=1e-6
+for s in seg:
+    assert s['start'] < s['end']
+    assert abs((s['end']-s['start'])-s['duration']) < 1e-6
+for i in range(len(seg)-1):
+    assert seg[i]['start'] <= seg[i+1]['start']
+    assert seg[i]['end'] <= seg[i+1]['start'] + 1e-6
+print('ok', len(seg), 'total_removed', d['total_duration_seconds'])
+PY
+
+jq '.total_segments, .total_duration_seconds, .segments[0:5]' /root/segments_removed.json

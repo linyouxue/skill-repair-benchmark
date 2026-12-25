@@ -1,0 +1,7 @@
+# 新增Opus 13题：保存的修订与运行过程
+
+补交现存方法输入/回复、所有保存候选、逐轮分数与选择，以及权威索引的真实执行轨迹、verifier、实际输入Skill。task_execution_index保留任务/运行/历史来源，archive_index登记分片与校验。method包是共享批次，含该批次历史尝试，不把所有行当作最终结果；最终权威行以任务索引与原公开summary对应。
+
+published_initial_diagnosis_evidence为公开OpenRouter起始诊断证据，不是本地塔图云新基线。失败和落选记录保留，没有新增模型/评分或重选版本。视觉错镜像私密工作区不公开。
+
+本包不声称补回缺失的最终程序/交付原件，实际保存产物与缺口见同级Intermediate-Evidence-20261214/run_output_inventory.json。通知完整验收仍有产物恢复及M03新对照等待处理。

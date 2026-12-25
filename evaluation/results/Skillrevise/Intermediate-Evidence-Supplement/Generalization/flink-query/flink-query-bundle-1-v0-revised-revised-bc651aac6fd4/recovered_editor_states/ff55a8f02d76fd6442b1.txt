@@ -1,0 +1,154 @@
+package clusterdata.query;
+
+import clusterdata.datatypes.JobEvent;
+import clusterdata.datatypes.TaskEvent;
+import clusterdata.utils.AppBase;
+import clusterdata.utils.JobEventSource;
+import clusterdata.utils.LocalTextFileSink;
+import clusterdata.utils.TaskEventSource;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
+import org.apache.flink.api.common.state.ListState;
+import org.apache.flink.api.common.state.ListStateDescriptor;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.api.java.utils.ParameterTool;
+import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.co.KeyedCoProcessFunction;
+import org.apache.flink.streaming.api.functions.sink.SinkFunction;
+import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.util.Collector;
+
+public class LongestSessionPerJob extends AppBase {
+
+    public static void main(String[] args) throws Exception {
+
+        ParameterTool params = ParameterTool.fromArgs(args);
+        String taskInput = params.get("task_input", null);
+        String jobInput = params.get("job_input", null);
+        String outputPath = params.get("output", null);
+        final int sesssizeSeconds = params.getInt("sesssize", 600);
+
+        if (taskInput == null || jobInput == null || outputPath == null) {
+            throw new IllegalArgumentException("Required parameters: --task_input --job_input --output");
+        }
+
+        long sessionGapMicros = sesssizeSeconds * 1_000_000L;
+
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+        DataStream<TaskEvent> taskEvents = env
+                .addSource(taskSourceOrTest(new TaskEventSource(taskInput)))
+                .name("task-events")
+                .assignTimestampsAndWatermarks(
+                        WatermarkStrategy.<TaskEvent>forMonotonousTimestamps()
+                                .withTimestampAssigner((e, ts) -> e.getTimestampMicros())
+                )
+                .filter(e -> e.getEventType() == TaskEvent.EVENT_SUBMIT);
+
+        DataStream<JobEvent> jobEvents = env
+                .addSource(jobSourceOrTest(new JobEventSource(jobInput)))
+                .name("job-events")
+                .assignTimestampsAndWatermarks(
+                        WatermarkStrategy.<JobEvent>forMonotonousTimestamps()
+                                .withTimestampAssigner((e, ts) -> e.getTimestampMicros())
+                )
+                .filter(e -> e.getEventType() == JobEvent.EVENT_FINISH);
+
+        DataStream<String> results = taskEvents
+                .connect(jobEvents)
+                .keyBy(TaskEvent::getJobId, JobEvent::getJobId)
+                .process(new LongestStageOnFinish(sessionGapMicros))
+                .name("longest-stage-per-job")
+                .returns(Types.STRING);
+
+        @SuppressWarnings("unchecked")
+        SinkFunction<String> sink = (SinkFunction<String>) sinkOrTest(new LocalTextFileSink(outputPath));
+        results.addSink(sink).name("output").setParallelism(1);
+
+        env.execute("LongestSessionPerJob");
+    }
+
+    private static class LongestStageOnFinish extends KeyedCoProcessFunction<Long, TaskEvent, JobEvent, String> {
+
+        private final long sessionGapMicros;
+
+        private transient ListState<Long> submitTimestamps;
+        private transient ValueState<Long> finishTs;
+
+        private LongestStageOnFinish(long sessionGapMicros) {
+            this.sessionGapMicros = sessionGapMicros;
+        }
+
+        @Override
+        public void open(org.apache.flink.configuration.Configuration parameters) {
+            submitTimestamps = getRuntimeContext().getListState(new ListStateDescriptor<>("submitTimestamps", Types.LONG));
+            finishTs = getRuntimeContext().getState(new ValueStateDescriptor<>("finishTs", Types.LONG));
+        }
+
+        @Override
+        public void processElement1(TaskEvent event, Context ctx, Collector<String> out) throws Exception {
+            Long fts = finishTs.value();
+            long ts = event.getTimestampMicros();
+            if (fts != null && ts > fts) {
+                return;
+            }
+            submitTimestamps.add(ts);
+        }
+
+        @Override
+        public void processElement2(JobEvent event, Context ctx, Collector<String> out) throws Exception {
+            Long existingFinish = finishTs.value();
+            long ts = event.getTimestampMicros();
+            if (existingFinish == null || ts < existingFinish) {
+                finishTs.update(ts);
+                ctx.timerService().registerEventTimeTimer(ts);
+            }
+        }
+
+        @Override
+        public void onTimer(long timestamp, OnTimerContext ctx, Collector<String> out) throws Exception {
+            Long fts = finishTs.value();
+            if (fts == null || timestamp != fts) {
+                return;
+            }
+
+            List<Long> tsList = new ArrayList<>();
+            for (Long v : submitTimestamps.get()) {
+                if (v != null) {
+                    tsList.add(v);
+                }
+            }
+            Collections.sort(tsList);
+
+            int longest = 0;
+            int cur = 0;
+            Long last = null;
+            for (Long t : tsList) {
+                if (last == null) {
+                    cur = 1;
+                } else {
+                    long gap = t - last;
+                    if (gap >= sessionGapMicros) {
+                        longest = Math.max(longest, cur);
+                        cur = 1;
+                    } else {
+                        cur++;
+                    }
+                }
+                last = t;
+            }
+            longest = Math.max(longest, cur);
+
+            out.collect("(" + ctx.getCurrentKey() + "," + longest + ")");
+
+            submitTimestamps.clear();
+            finishTs.clear();
+        }
+    }
+}

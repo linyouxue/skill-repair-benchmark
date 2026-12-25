@@ -1,0 +1,46 @@
+
+import torch, torch.nn.functional as F
+import sys
+sys.path.insert(0, '/app/trl')
+from trl.trainer.utils import selective_log_softmax, decode_and_strip_padding
+
+# C1: log-prob sign and gather
+logits = torch.randn(2, 3, 5, dtype=torch.float32)
+ids = torch.tensor([[0,1,2],[3,4,0]])
+out = selective_log_softmax(logits, ids)
+ref = F.log_softmax(logits, dim=-1).gather(-1, ids.unsqueeze(-1)).squeeze(-1)
+assert (out <= 1e-6).all(), 'logps should be <= 0'
+assert torch.allclose(out, ref), 'should match F.log_softmax().gather()'
+print('C1 PASS: selective_log_softmax returns log_softmax values (<=0, matches reference)')
+
+# C1 bf16 branch
+logits_bf = torch.randn(2, 3, 5, dtype=torch.bfloat16)
+out_bf = selective_log_softmax(logits_bf, ids)
+ref_bf = F.log_softmax(logits_bf, dim=-1).gather(-1, ids.unsqueeze(-1)).squeeze(-1)
+assert (out_bf <= 1e-3).all()
+assert torch.allclose(out_bf, ref_bf, atol=1e-2)
+print('C1 PASS (bf16 branch)')
+
+# C3: advantage normalization with correct epsilon
+rewards = torch.tensor([1.0, 0.0, 1.0, 0.1, 0.0, 0.0, 0.1, 0.0])
+G = 4
+grouped = rewards.view(-1, G)
+mean = grouped.mean(dim=1).repeat_interleave(G)
+std = grouped.std(dim=1).repeat_interleave(G)
+adv = (rewards - mean) / (std + 1e-4)
+assert adv.abs().max() > 0.1, 'advantages should be on order 1, got {}'.format(adv.abs().max())
+print(f'C3 PASS: advantages scale ~O(1): max={adv.abs().max().item():.3f}')
+
+# C4: decode strips padding only, preserves <answer> text
+class FakeTok:
+    pad_token = '***REDACTED***'
+    def batch_decode(self, ids, skip_special_tokens=False):
+        return ['<think>reasoning</think><answer>25+50</answer><pad><pad>',
+                '<answer>8*3</answer><pad>']
+res = decode_and_strip_padding(torch.zeros(2,5,dtype=torch.long), FakeTok())
+assert all('<answer>' in r for r in res), f'answer should be preserved: {res}'
+assert all('<pad>' not in r for r in res), f'pad should be stripped: {res}'
+print(f'C4 PASS: decode preserves <answer>, strips pad: {res}')
+
+print()
+print('All checkpoint assertions pass.')

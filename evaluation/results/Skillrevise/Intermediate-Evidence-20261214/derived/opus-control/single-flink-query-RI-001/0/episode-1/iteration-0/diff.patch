@@ -1,0 +1,128 @@
+--- evaluated-SKILL.md
++++ proposed-SKILL.md
+@@ -64,7 +64,7 @@
+   reviews: 0
+ 
+ # === VERSIONING ===
+-version: v2.0.0
++version: v2.1.0
+ author: Claude Skills Team
+ contributors: []
+ created: 2025-10-20
+@@ -82,7 +82,7 @@
+ 
+ Apply this gate before implementing any keyed or connected Flink aggregation in which lifecycle events can be observed independently of contributing activity.
+ 
+-Maintain explicit keyed eligibility state. Update it only after a qualifying activity event has contributed to the aggregate. A lifecycle or completion event controls when finalization runs; it never makes a key eligible for output.
++Maintain explicit keyed eligibility state. Update it only after a qualifying activity event has contributed to the aggregate. A completion event controls when finalization runs; it never makes a key eligible for output.
+ 
+ ```java
+ // Set only in the contributing-event handler, after updating the aggregate.
+@@ -100,7 +100,24 @@
+ out.collect(Tuple2.of(ctx.getCurrentKey(), result));
+ ```
+ 
+-Missing aggregate state means no output row, not a zero-valued row. The implementation is incomplete until every output call has been enumerated and shown to be dominated by this gate, and a lifecycle-only negative fixture executes the real operator path without producing a row.
++Missing aggregate state means no output row, not a zero-valued row. The implementation is incomplete until every output call has been enumerated and shown to be dominated by this gate, and a completion-only negative fixture executes the real operator path without producing a row.
++
++### Companion: Completion-Predicate Specification (mandatory)
++
++A keyed aggregation that triggers on a "lifecycle" or "completion" event must not treat "completion" as a free-form concept. Before writing any trigger code, record a Completion-Predicate Specification with these fields:
++
++1. **Schema enumeration.** List every terminal or lifecycle event-type value defined by the source schema (read the schema doc; do not guess). Example dimensions: successful finish, user kill, system kill, failure, eviction, lost, unknown.
++2. **Task wording quote.** Copy the exact phrase from the task that describes the trigger (for example "once the job has finished", "when the job completes successfully", "after the job terminates"). Do not paraphrase.
++3. **Selected set P_finish.** A single, documented set of numeric event-type values that satisfies the quoted wording. Default: if the task says "finished" or "completed successfully", P_finish is the single success event-type, not any terminal event. If the task says "terminated" or "ended for any reason", P_finish is the union of terminal events. If the wording is ambiguous, choose the strictest interpretation and record why.
++4. **Explicit exclusions.** List at least one terminal event-type that is deliberately excluded from P_finish, with a one-line justification tying each exclusion back to the task wording.
++5. **Resubmission rule.** State whether a given logical task that was failed/evicted and later resubmitted should contribute multiple observations, and encode this in the contributing-event handler, not in the completion handler.
++
++Forbidden shortcuts:
++- Do not default to "any terminal event" when the task wording is "finished" or "completed".
++- Do not infer P_finish from output size matching; size parity across different predicates is not evidence of correctness.
++- Do not place the completion predicate inline as a magic number without a comment referencing the schema enumeration.
++
++Pre-finalization check: reload the generated output and confirm the set of emitted keys equals the set of keys for which both (a) at least one contributing event was observed and (b) at least one event-type value in P_finish was observed. If not, stop and revise the predicate before claiming done.
+ 
+ ## Core Capabilities
+ 
+@@ -133,11 +150,13 @@
+ **Steps:**
+ 1. Select streaming architecture (Kappa vs Lambda) based on requirements
+ 2. Configure streaming pipeline YAML (sources, processing, sinks, quality)
+-3. Generate Kafka configurations with `kafka_config_generator.py`
+-4. Generate Flink/Spark job scaffolding with `stream_processor.py`
+-5. Deploy and monitor with `streaming_quality_validator.py`
+-
+-**Expected Output:** Streaming pipeline processing 10K+ events/sec with P99 latency < 1s, exactly-once delivery, and real-time quality monitoring
++3. **Semantic Contract Gate (mandatory):** Write down the Contributing-event predicate, the Completion-Predicate Specification (see Non-negotiable Flink Emission Gate section), and the Output-eligibility predicate before any job code is produced. Enumerate every terminal/lifecycle event-type in the source schema, quote the task wording, select a single P_finish set, and record at least one excluded terminal event-type with justification.
++4. Generate Kafka configurations with `kafka_config_generator.py`
++5. Generate Flink/Spark job scaffolding with `stream_processor.py`
++6. Validate with hand-checkable positive and negative fixtures (see Semantic Contract Gate for Keyed Event Aggregations below).
++7. Deploy and monitor with `streaming_quality_validator.py`
++
++**Expected Output:** Streaming pipeline processing 10K+ events/sec with P99 latency < 1s, exactly-once delivery, a documented Completion-Predicate Specification, and real-time quality monitoring.
+ 
+ 
+ World-class data engineering for production-grade data systems, scalable pipelines, and enterprise data platforms.
+@@ -308,20 +327,24 @@
+ 
+ #### Semantic Contract Gate for Keyed Event Aggregations
+ 
+-Before implementing a keyed aggregation that combines activity events with lifecycle events, write down and preserve three separate predicates:
+-
+-1. **Contributing-event predicate:** which event types add observations to a window, stage, or aggregate.
+-3. **Output-eligibility predicate:** whether a key with no contributing observations is allowed to produce a result.
+-
+- Likewise, receiving a completion event does not by itself create an aggregate: do not synthesize a zero-count group for a key with no qualifying activity unless zero-valued output is explicitly required.
+-
+-For the code-level output-eligibility invariant and completion criterion, apply the top-level `Non-negotiable Flink Emission Gate`.
+-
+-Before declaring the job complete, validate both positive and negative semantics with small hand-checkable fixtures:
+-
+-- a key with qualifying activity and the required completion event must be emitted;
+-- a key with the required completion event but no qualifying activity must not be emitted unless the contract explicitly requires an empty aggregate;
+-- compare the output key set as well as aggregate values, and investigate unexpected extra keys even when all expected keys are present.
++Before implementing a keyed aggregation that combines activity events with lifecycle events, write down and preserve three separate predicates, each as an explicit set of event-type values from the source schema:
++
++1. **Contributing-event predicate P_contrib:** which event-type values add observations to a window, stage, or aggregate. Resubmission after failure or eviction counts as a new observation if and only if the task text says so.
++2. **Completion predicate P_finish:** the single documented set of event-type values that satisfies the task's completion wording. Produce the full Completion-Predicate Specification (schema enumeration, task wording quote, selected set, explicit exclusions) described in the Non-negotiable Flink Emission Gate section. When the task wording is "finished" or "completed", default to the success-only event-type; include other terminal types only if the task wording explicitly covers them.
++3. **Output-eligibility predicate P_emit:** whether a key with no contributing observations may produce a result. By default, no.
++
++Receiving a completion event does not by itself create an aggregate: do not synthesize a zero-count group for a key with no qualifying activity unless zero-valued output is explicitly required.
++
++For the code-level output-eligibility invariant, apply the top-level `Non-negotiable Flink Emission Gate`.
++
++Before declaring the job complete, validate the semantics with small hand-checkable fixtures that exercise the real operator path:
++
++- a key with qualifying activity and an event-type in P_finish must be emitted;
++- a key with an event-type in P_finish but no qualifying activity must not be emitted unless the contract explicitly requires an empty aggregate;
++- a key whose only terminal event is a type explicitly excluded from P_finish must not be emitted;
++- compare the emitted key set as well as aggregate values against the fixture expectation, and investigate unexpected extra keys even when all expected keys are present.
++
++If the emitted key set is larger than expected, the first suspect is an over-broad P_finish. Re-read the Completion-Predicate Specification and the task wording before touching any other logic.
+ 
+ ## Python Tools
+ 
+@@ -600,6 +623,13 @@
+ 4. Document runbooks for incidents
+ 5. Regular performance reviews
+ 
++**Event-Driven Semantics:**
++1. Always enumerate the source event-type schema before coding a trigger
++2. Match the task's completion wording to the strictest consistent event-type set
++3. Document included and excluded terminal types in the code and in a side note
++4. Prefer success-only completion when the task says "finished" or "completed"
++5. Re-validate the emitted key set against the Completion-Predicate Specification before claiming done
++
+ ## Performance Targets
+ 
+ **Batch Pipeline Execution:**
+@@ -640,7 +670,7 @@
+ 
+ ---
+ 
+-**Version:** 2.0.0
++**Version:** 2.1.0
+ **Last Updated:** December 16, 2025
+ **Documentation Structure:** Progressive disclosure with comprehensive references
+-**Streaming Enhancement:** Task #8 - Real-time streaming capabilities added
++**Streaming Enhancement:** Completion-Predicate Specification added to prevent over-broad "any terminal event" interpretations in keyed event aggregations.

@@ -1,0 +1,427 @@
+"""ACOPF solver for network.json using CasADi + IPOPT.
+
+Follows the model in /root/math-model.md exactly (no reserves).
+"""
+
+import json
+import math
+import numpy as np
+import casadi as ca
+
+
+def main():
+    data = json.load(open("/root/network.json"))
+    baseMVA = float(data["baseMVA"])
+    buses = np.array(data["bus"], dtype=float)
+    gens = np.array(data["gen"], dtype=float)
+    branches = np.array(data["branch"], dtype=float)
+    gencost = np.array(data["gencost"], dtype=float)
+
+    n_bus = len(buses)
+    n_gen = len(gens)
+    n_br = len(branches)
+
+    # Bus columns
+    BUS_I, BUS_TYPE, PD, QD, GS, BS = 0, 1, 2, 3, 4, 5
+    VM, VA = 7, 8
+    VMAX, VMIN = 11, 12
+
+    # Gen columns
+    GEN_BUS, PG, QG, QMAX, QMIN, VG, MBASE, GEN_STATUS, PMAX, PMIN = range(10)
+
+    # Branch columns
+    F_BUS, T_BUS, BR_R, BR_X, BR_B, RATE_A = 0, 1, 2, 3, 4, 5
+    TAP, SHIFT, BR_STATUS, ANGMIN, ANGMAX = 8, 9, 10, 11, 12
+
+    bus_id_to_idx = {int(buses[i, BUS_I]): i for i in range(n_bus)}
+
+    # Reference (slack) buses
+    ref_buses = [i for i in range(n_bus) if int(buses[i, BUS_TYPE]) == 3]
+
+    # ------------------------------------------------------------------
+    # Decision variables
+    # ------------------------------------------------------------------
+    Vm = ca.MX.sym("Vm", n_bus)
+    Va = ca.MX.sym("Va", n_bus)      # radians
+    Pg = ca.MX.sym("Pg", n_gen)      # per-unit
+    Qg = ca.MX.sym("Qg", n_gen)      # per-unit
+    x = ca.vertcat(Vm, Va, Pg, Qg)
+
+    # ------------------------------------------------------------------
+    # Bounds
+    # ------------------------------------------------------------------
+    Vm_lo = buses[:, VMIN].copy()
+    Vm_hi = buses[:, VMAX].copy()
+
+    Va_lo = -np.pi * np.ones(n_bus)
+    Va_hi = np.pi * np.ones(n_bus)
+    for r in ref_buses:
+        Va_lo[r] = 0.0
+        Va_hi[r] = 0.0
+
+    Pg_lo = np.zeros(n_gen)
+    Pg_hi = np.zeros(n_gen)
+    Qg_lo = np.zeros(n_gen)
+    Qg_hi = np.zeros(n_gen)
+    for k in range(n_gen):
+        if int(gens[k, GEN_STATUS]) == 1:
+            Pg_lo[k] = gens[k, PMIN] / baseMVA
+            Pg_hi[k] = gens[k, PMAX] / baseMVA
+            Qg_lo[k] = gens[k, QMIN] / baseMVA
+            Qg_hi[k] = gens[k, QMAX] / baseMVA
+
+    lbx = np.concatenate([Vm_lo, Va_lo, Pg_lo, Qg_lo]).tolist()
+    ubx = np.concatenate([Vm_hi, Va_hi, Pg_hi, Qg_hi]).tolist()
+
+    # ------------------------------------------------------------------
+    # Objective (cost is expressed as function of MW)
+    # ------------------------------------------------------------------
+    obj = ca.MX(0)
+    for k in range(n_gen):
+        # gencost: MODEL(0), STARTUP(1), SHUTDOWN(2), NCOST(3), c2, c1, c0
+        c2 = gencost[k, 4]
+        c1 = gencost[k, 5]
+        c0 = gencost[k, 6]
+        Pg_MW = Pg[k] * baseMVA
+        obj = obj + c2 * Pg_MW * Pg_MW + c1 * Pg_MW + c0
+
+    # ------------------------------------------------------------------
+    # Compute branch admittance parameters (pre-compute constants)
+    # ------------------------------------------------------------------
+    br_info = []
+    for l in range(n_br):
+        br = branches[l]
+        if int(br[BR_STATUS]) != 1:
+            br_info.append(None)
+            continue
+        r = br[BR_R]
+        x_ = br[BR_X]
+        b_c = br[BR_B]
+        tap = br[TAP] if br[TAP] != 0 else 1.0
+        shift = math.radians(br[SHIFT])
+        if r == 0 and x_ == 0:
+            g = 0.0
+            b = 0.0
+        else:
+            denom = r * r + x_ * x_
+            g = r / denom
+            b = -x_ / denom
+        i_ = bus_id_to_idx[int(br[F_BUS])]
+        j_ = bus_id_to_idx[int(br[T_BUS])]
+        br_info.append({
+            "i": i_, "j": j_, "g": g, "b": b, "bc": b_c,
+            "tap": tap, "shift": shift,
+            "rateA": br[RATE_A],
+            "angmin": math.radians(br[ANGMIN]),
+            "angmax": math.radians(br[ANGMAX]),
+        })
+
+    # Bus injection accumulators (symbolic)
+    P_out = [ca.MX(0) for _ in range(n_bus)]
+    Q_out = [ca.MX(0) for _ in range(n_bus)]
+
+    # Store branch S flows (symbolic) for MVA constraints
+    S_ij_expr = []  # tuple(P_ij, Q_ij, P_ji, Q_ji)
+
+    g_expr = []
+    lbg = []
+    ubg = []
+
+    for info in br_info:
+        if info is None:
+            S_ij_expr.append(None)
+            continue
+        i_ = info["i"]
+        j_ = info["j"]
+        g_ = info["g"]
+        b_ = info["b"]
+        bc_ = info["bc"]
+        tap = info["tap"]
+        shift = info["shift"]
+        inv_t = 1.0 / tap
+        inv_t2 = inv_t * inv_t
+
+        Vi = Vm[i_]
+        Vj = Vm[j_]
+        dij = Va[i_] - Va[j_] - shift
+        dji = Va[j_] - Va[i_] + shift
+
+        cos_ij = ca.cos(dij)
+        sin_ij = ca.sin(dij)
+        cos_ji = ca.cos(dji)
+        sin_ji = ca.sin(dji)
+
+        P_ij = g_ * Vi * Vi * inv_t2 - Vi * Vj * inv_t * (g_ * cos_ij + b_ * sin_ij)
+        Q_ij = -(b_ + bc_ / 2.0) * Vi * Vi * inv_t2 - Vi * Vj * inv_t * (g_ * sin_ij - b_ * cos_ij)
+        P_ji = g_ * Vj * Vj - Vi * Vj * inv_t * (g_ * cos_ji + b_ * sin_ji)
+        Q_ji = -(b_ + bc_ / 2.0) * Vj * Vj - Vi * Vj * inv_t * (g_ * sin_ji - b_ * cos_ji)
+
+        S_ij_expr.append((P_ij, Q_ij, P_ji, Q_ji))
+
+        P_out[i_] = P_out[i_] + P_ij
+        Q_out[i_] = Q_out[i_] + Q_ij
+        P_out[j_] = P_out[j_] + P_ji
+        Q_out[j_] = Q_out[j_] + Q_ji
+
+        # MVA (apparent power) limit both directions
+        if info["rateA"] > 0:
+            s2 = (info["rateA"] / baseMVA) ** 2
+            g_expr.append(P_ij * P_ij + Q_ij * Q_ij)
+            lbg.append(-ca.inf); ubg.append(s2)
+            g_expr.append(P_ji * P_ji + Q_ji * Q_ji)
+            lbg.append(-ca.inf); ubg.append(s2)
+
+        # Angle-difference bounds
+        g_expr.append(Va[i_] - Va[j_])
+        lbg.append(info["angmin"]); ubg.append(info["angmax"])
+
+    # ------------------------------------------------------------------
+    # Nodal balance
+    # ------------------------------------------------------------------
+    # Aggregate generator injection per bus
+    Pg_bus = [ca.MX(0) for _ in range(n_bus)]
+    Qg_bus = [ca.MX(0) for _ in range(n_bus)]
+    for k in range(n_gen):
+        if int(gens[k, GEN_STATUS]) != 1:
+            continue
+        b_idx = bus_id_to_idx[int(gens[k, GEN_BUS])]
+        Pg_bus[b_idx] += Pg[k]
+        Qg_bus[b_idx] += Qg[k]
+
+    for i in range(n_bus):
+        Pd_pu = buses[i, PD] / baseMVA
+        Qd_pu = buses[i, QD] / baseMVA
+        gs_pu = buses[i, GS] / baseMVA  # per-unit shunt conductance
+        bs_pu = buses[i, BS] / baseMVA  # per-unit shunt susceptance
+        # Shunt injection consumes P = gs*|V|^2 and Q = -bs*|V|^2
+        # From model: - sum (Y^s)^* |V|^2 on LHS. Y^s = gs + j bs, conj = gs - j bs
+        # Real: - gs*|V|^2  ;   Imag: bs*|V|^2
+        Vi2 = Vm[i] * Vm[i]
+        P_bal = Pg_bus[i] - Pd_pu - gs_pu * Vi2 - P_out[i]
+        Q_bal = Qg_bus[i] - Qd_pu + bs_pu * Vi2 - Q_out[i]
+        g_expr.append(P_bal); lbg.append(0.0); ubg.append(0.0)
+        g_expr.append(Q_bal); lbg.append(0.0); ubg.append(0.0)
+
+    g = ca.vertcat(*g_expr)
+
+    # ------------------------------------------------------------------
+    # Initial guess
+    # ------------------------------------------------------------------
+    Vm0 = buses[:, VM].copy()
+    # Clip inside bounds
+    Vm0 = np.clip(Vm0, Vm_lo + 1e-6, Vm_hi - 1e-6)
+    Va0 = np.deg2rad(buses[:, VA].copy())
+    for r in ref_buses:
+        Va0[r] = 0.0
+    Pg0 = np.clip(gens[:, PG] / baseMVA, Pg_lo, Pg_hi)
+    Qg0 = np.clip(gens[:, QG] / baseMVA, Qg_lo, Qg_hi)
+    x0_data = np.concatenate([Vm0, Va0, Pg0, Qg0])
+
+    # Flat start
+    Vm0f = np.ones(n_bus)
+    Vm0f = np.clip(Vm0f, Vm_lo + 1e-6, Vm_hi - 1e-6)
+    Va0f = np.zeros(n_bus)
+    Pg0f = np.clip((Pg_lo + Pg_hi) / 2.0, Pg_lo, Pg_hi)
+    Qg0f = np.clip(np.zeros(n_gen), Qg_lo, Qg_hi)
+    x0_flat = np.concatenate([Vm0f, Va0f, Pg0f, Qg0f])
+
+    nlp = {"x": x, "f": obj, "g": g}
+    opts = {
+        "ipopt.print_level": 5,
+        "ipopt.max_iter": 3000,
+        "ipopt.tol": 1e-8,
+        "ipopt.acceptable_tol": 1e-6,
+        "ipopt.mu_strategy": "adaptive",
+        "print_time": False,
+    }
+    solver = ca.nlpsol("solver", "ipopt", nlp, opts)
+
+    best_sol = None
+    best_status = None
+    for name, x0 in [("data", x0_data), ("flat", x0_flat)]:
+        print(f"\n=== Solving from init: {name} ===")
+        try:
+            sol = solver(x0=x0, lbx=lbx, ubx=ubx, lbg=lbg, ubg=ubg)
+            stats = solver.stats()
+            status = stats.get("return_status", "")
+            print(f"  return_status = {status}, f = {float(sol['f']):.4f}")
+            if stats.get("success", False) or status in ("Solve_Succeeded", "Solved_To_Acceptable_Level"):
+                if best_sol is None or float(sol["f"]) < float(best_sol["f"]):
+                    best_sol = sol
+                    best_status = status
+        except Exception as e:
+            print("  Exception:", e)
+
+    if best_sol is None:
+        raise RuntimeError("Solver failed from all initializations")
+
+    x_opt = np.array(best_sol["x"]).flatten()
+    Vm_v = x_opt[:n_bus]
+    Va_v = x_opt[n_bus:2 * n_bus]
+    Pg_v = x_opt[2 * n_bus:2 * n_bus + n_gen]
+    Qg_v = x_opt[2 * n_bus + n_gen:]
+
+    # ------------------------------------------------------------------
+    # Post-processing: compute flows, mismatches, violations
+    # ------------------------------------------------------------------
+    P_out_num = np.zeros(n_bus)
+    Q_out_num = np.zeros(n_bus)
+    branch_report = []
+    max_over = 0.0
+
+    for l, info in enumerate(br_info):
+        if info is None:
+            branch_report.append(None)
+            continue
+        i_, j_ = info["i"], info["j"]
+        g_, b_, bc_ = info["g"], info["b"], info["bc"]
+        tap, shift = info["tap"], info["shift"]
+        inv_t = 1.0 / tap
+        inv_t2 = inv_t * inv_t
+        Vi = Vm_v[i_]; Vj = Vm_v[j_]
+        dij = Va_v[i_] - Va_v[j_] - shift
+        dji = Va_v[j_] - Va_v[i_] + shift
+        P_ij = g_ * Vi * Vi * inv_t2 - Vi * Vj * inv_t * (g_ * math.cos(dij) + b_ * math.sin(dij))
+        Q_ij = -(b_ + bc_ / 2.0) * Vi * Vi * inv_t2 - Vi * Vj * inv_t * (g_ * math.sin(dij) - b_ * math.cos(dij))
+        P_ji = g_ * Vj * Vj - Vi * Vj * inv_t * (g_ * math.cos(dji) + b_ * math.sin(dji))
+        Q_ji = -(b_ + bc_ / 2.0) * Vj * Vj - Vi * Vj * inv_t * (g_ * math.sin(dji) - b_ * math.cos(dji))
+        P_out_num[i_] += P_ij; Q_out_num[i_] += Q_ij
+        P_out_num[j_] += P_ji; Q_out_num[j_] += Q_ji
+        S_ij_MVA = math.hypot(P_ij, Q_ij) * baseMVA
+        S_ji_MVA = math.hypot(P_ji, Q_ji) * baseMVA
+        rateA = info["rateA"]
+        loading = 100.0 * max(S_ij_MVA, S_ji_MVA) / rateA if rateA > 0 else 0.0
+        overload = max(0.0, max(S_ij_MVA, S_ji_MVA) - rateA) if rateA > 0 else 0.0
+        max_over = max(max_over, overload)
+        branch_report.append({
+            "from_bus": int(buses[i_, BUS_I]),
+            "to_bus": int(buses[j_, BUS_I]),
+            "loading_pct": loading,
+            "flow_from_MVA": S_ij_MVA,
+            "flow_to_MVA": S_ji_MVA,
+            "limit_MVA": rateA,
+        })
+
+    # Nodal mismatches
+    Pg_by_bus = np.zeros(n_bus)
+    Qg_by_bus = np.zeros(n_bus)
+    for k in range(n_gen):
+        if int(gens[k, GEN_STATUS]) != 1:
+            continue
+        bi = bus_id_to_idx[int(gens[k, GEN_BUS])]
+        Pg_by_bus[bi] += Pg_v[k]
+        Qg_by_bus[bi] += Qg_v[k]
+
+    max_p_mm = 0.0
+    max_q_mm = 0.0
+    for i in range(n_bus):
+        Pd_pu = buses[i, PD] / baseMVA
+        Qd_pu = buses[i, QD] / baseMVA
+        gs_pu = buses[i, GS] / baseMVA
+        bs_pu = buses[i, BS] / baseMVA
+        Vi2 = Vm_v[i] ** 2
+        P_bal = Pg_by_bus[i] - Pd_pu - gs_pu * Vi2 - P_out_num[i]
+        Q_bal = Qg_by_bus[i] - Qd_pu + bs_pu * Vi2 - Q_out_num[i]
+        max_p_mm = max(max_p_mm, abs(P_bal) * baseMVA)
+        max_q_mm = max(max_q_mm, abs(Q_bal) * baseMVA)
+
+    # Voltage violations
+    max_v_viol = 0.0
+    for i in range(n_bus):
+        if Vm_v[i] < buses[i, VMIN]:
+            max_v_viol = max(max_v_viol, buses[i, VMIN] - Vm_v[i])
+        if Vm_v[i] > buses[i, VMAX]:
+            max_v_viol = max(max_v_viol, Vm_v[i] - buses[i, VMAX])
+
+    # ------------------------------------------------------------------
+    # Cost and totals
+    # ------------------------------------------------------------------
+    total_cost = 0.0
+    for k in range(n_gen):
+        c2 = gencost[k, 4]; c1 = gencost[k, 5]; c0 = gencost[k, 6]
+        Pmw = Pg_v[k] * baseMVA
+        total_cost += c2 * Pmw * Pmw + c1 * Pmw + c0
+
+    total_gen_MW = float(np.sum(Pg_v) * baseMVA)
+    total_gen_MVAr = float(np.sum(Qg_v) * baseMVA)
+    total_load_MW = float(np.sum(buses[:, PD]))
+    total_load_MVAr = float(np.sum(buses[:, QD]))
+    # Losses = total gen - total load - total shunt consumption
+    shunt_P = float(np.sum(buses[:, GS] * Vm_v ** 2))  # MW (GS already in MW at 1pu?)
+    # In MATPOWER, GS is in MW at |V|=1. So shunt_P_MW = GS * |V|^2 (already MW).
+    total_losses = total_gen_MW - total_load_MW - shunt_P
+
+    # ------------------------------------------------------------------
+    # Build report
+    # ------------------------------------------------------------------
+    generators_out = []
+    for k in range(n_gen):
+        generators_out.append({
+            "id": k + 1,
+            "bus": int(gens[k, GEN_BUS]),
+            "pg_MW": round(float(Pg_v[k] * baseMVA), 6),
+            "qg_MVAr": round(float(Qg_v[k] * baseMVA), 6),
+            "pmin_MW": float(gens[k, PMIN]),
+            "pmax_MW": float(gens[k, PMAX]),
+            "qmin_MVAr": float(gens[k, QMIN]),
+            "qmax_MVAr": float(gens[k, QMAX]),
+        })
+
+    buses_out = []
+    for i in range(n_bus):
+        buses_out.append({
+            "id": int(buses[i, BUS_I]),
+            "vm_pu": round(float(Vm_v[i]), 6),
+            "va_deg": round(float(math.degrees(Va_v[i])), 6),
+            "vmin_pu": float(buses[i, VMIN]),
+            "vmax_pu": float(buses[i, VMAX]),
+        })
+
+    # Sort branches by loading pct desc, take top 10
+    br_sorted = [b for b in branch_report if b is not None]
+    br_sorted.sort(key=lambda z: z["loading_pct"], reverse=True)
+    top_branches = []
+    for b in br_sorted[:10]:
+        top_branches.append({
+            "from_bus": b["from_bus"],
+            "to_bus": b["to_bus"],
+            "loading_pct": round(b["loading_pct"], 6),
+            "flow_from_MVA": round(b["flow_from_MVA"], 6),
+            "flow_to_MVA": round(b["flow_to_MVA"], 6),
+            "limit_MVA": round(b["limit_MVA"], 6),
+        })
+
+    solver_status = "optimal" if best_status == "Solve_Succeeded" else best_status
+
+    report = {
+        "summary": {
+            "total_cost_per_hour": round(total_cost, 6),
+            "total_load_MW": round(total_load_MW, 6),
+            "total_load_MVAr": round(total_load_MVAr, 6),
+            "total_generation_MW": round(total_gen_MW, 6),
+            "total_generation_MVAr": round(total_gen_MVAr, 6),
+            "total_losses_MW": round(total_losses, 6),
+            "solver_status": solver_status,
+        },
+        "generators": generators_out,
+        "buses": buses_out,
+        "most_loaded_branches": top_branches,
+        "feasibility_check": {
+            "max_p_mismatch_MW": round(max_p_mm, 9),
+            "max_q_mismatch_MVAr": round(max_q_mm, 9),
+            "max_voltage_violation_pu": round(max_v_viol, 9),
+            "max_branch_overload_MVA": round(max_over, 9),
+        },
+    }
+
+    with open("/root/report.json", "w") as f:
+        json.dump(report, f, indent=2)
+
+    print("\n=== Summary ===")
+    for k, v in report["summary"].items():
+        print(f"  {k}: {v}")
+    print("Feasibility:", report["feasibility_check"])
+
+
+if __name__ == "__main__":
+    main()

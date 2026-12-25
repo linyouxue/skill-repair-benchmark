@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+import glob
+import os
+import re
+import sys
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+import fitz  # PyMuPDF
+
+
+EMAIL_RE = re.compile(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.IGNORECASE)
+URL_RE = re.compile(r"\bhttps?://[^\s)\]>}]+", re.IGNORECASE)
+WWW_RE = re.compile(r"\bwww\.[^\s)\]>}]+", re.IGNORECASE)
+ARXIV_RE = re.compile(r"\barXiv:\s*\d{4}\.\d{4,5}(v\d+)?\b", re.IGNORECASE)
+ARXIV_URL_RE = re.compile(r"\barxiv\.org/[^\s)\]>}]+", re.IGNORECASE)
+DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s)\]>}]+\b", re.IGNORECASE)
+DOI_URL_RE = re.compile(r"\bdoi\.org/10\.\d{4,9}/[^\s)\]>}]+\b", re.IGNORECASE)
+REPO_HOST_RE = re.compile(r"\b(github\.com|gitlab\.com|bitbucket\.org)\b", re.IGNORECASE)
+OPENREVIEW_RE = re.compile(r"\bopenreview\.net\b", re.IGNORECASE)
+
+ACK_HEAD_RE = re.compile(r"^\s*(\d+\s*[\.:])?\s*(Acknowledg(?:e)?ments?|Funding)\b", re.IGNORECASE)
+REF_HEAD_RE = re.compile(r"^\s*(\d+\s*[\.:])?\s*(References|Bibliography)\b", re.IGNORECASE)
+
+SECTION_HEAD_RE = re.compile(
+    r"^\s*(\d+\s*[\.:])?\s*(Abstract|Introduction|Related\s+Work|Background|Methods?|"
+    r"Experiments?|Results?|Discussion|Conclusion|References|Bibliography|Appendix)\b",
+    re.IGNORECASE,
+)
+
+MONTH_RE = re.compile(
+    r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
+    r"Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b",
+    re.IGNORECASE,
+)
+YEAR_RE = re.compile(r"\b20\d{2}\b")
+CONF_WORD_RE = re.compile(r"\b(Proceedings|Conference|Workshop|Symposium|ACM|IEEE)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class PageGeom:
+    width: float
+    height: float
+    rotation: int
+
+
+@dataclass
+class Block:
+    rect: fitz.Rect
+    text: str
+    max_font: float
+
+
+def _iter_text_blocks_dict(page: fitz.Page) -> List[Block]:
+    d = page.get_text("dict")
+    blocks: List[Block] = []
+    for b in d.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        bbox = b.get("bbox")
+        if not bbox:
+            continue
+        rect = fitz.Rect(bbox)
+        lines = b.get("lines", [])
+        max_font = 0.0
+        parts: List[str] = []
+        for ln in lines:
+            spans = ln.get("spans", [])
+            line_txt: List[str] = []
+            for sp in spans:
+                t = sp.get("text", "")
+                if t:
+                    line_txt.append(t)
+                try:
+                    max_font = max(max_font, float(sp.get("size", 0.0)))
+                except Exception:
+                    pass
+            if line_txt:
+                parts.append("".join(line_txt))
+        text = "\n".join(parts).strip()
+        if text:
+            blocks.append(Block(rect=rect, text=text, max_font=max_font))
+    return blocks
+
+
+def _sorted_blocks(page: fitz.Page) -> List[Block]:
+    blocks = _iter_text_blocks_dict(page)
+    blocks.sort(key=lambda b: (round(b.rect.y0, 3), round(b.rect.x0, 3)))
+    return blocks
+
+
+def _find_heading_y(blocks: Sequence[Block], regexes: Sequence[re.Pattern]) -> Optional[float]:
+    for b in blocks:
+        for line in b.text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if any(r.search(s) for r in regexes):
+                return b.rect.y0
+    return None
+
+
+def _looks_like_section_heading(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return False
+    if len(s) > 80:
+        return False
+    if SECTION_HEAD_RE.search(s):
+        return True
+    if s.isupper() and len(s) <= 40:
+        return True
+    return False
+
+
+def _add_redactions(page: fitz.Page, rects: Iterable[fitz.Rect], fill: Tuple[float, float, float]) -> List[fitz.Rect]:
+    out: List[fitz.Rect] = []
+    for r in rects:
+        rr = fitz.Rect(r)
+        if rr.is_empty or rr.is_infinite:
+            continue
+        page.add_redact_annot(rr, fill=fill)
+        out.append(rr)
+    return out
+
+
+def _apply_redactions(page: fitz.Page) -> None:
+    # Preserve images; this task focuses on text/links.
+    try:
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+    except Exception:
+        page.apply_redactions()
+
+
+def _delete_links_intersecting(page: fitz.Page, redaction_rects: Sequence[fitz.Rect]) -> Tuple[int, int, List[str]]:
+    links = page.get_links() or []
+    before = len(links)
+    kept_hosts: Set[str] = set()
+
+    def intersects_any(r: fitz.Rect) -> bool:
+        for rr in redaction_rects:
+            if r.intersects(rr):
+                return True
+        return False
+
+    deleted = 0
+    for ln in links:
+        try:
+            fr = fitz.Rect(ln.get("from"))
+        except Exception:
+            continue
+        uri = (ln.get("uri") or "").strip()
+        if intersects_any(fr):
+            try:
+                page.delete_link(ln)
+                deleted += 1
+                continue
+            except Exception:
+                # Older API variants sometimes need the xref.
+                xref = ln.get("xref")
+                if xref:
+                    try:
+                        page.delete_link(xref)
+                        deleted += 1
+                        continue
+                    except Exception:
+                        pass
+        if uri:
+            # Track remaining external hosts.
+            m = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://([^/]+)/?", uri)
+            if m:
+                kept_hosts.add(m.group(1).lower())
+            elif uri.startswith("mailto:"):
+                kept_hosts.add("mailto")
+
+    after = len(page.get_links() or [])
+    return before, after, sorted(kept_hosts)
+
+
+def _redact_author_block_first_page(page: fitz.Page) -> List[fitz.Rect]:
+    h = float(page.rect.height)
+    blocks = _sorted_blocks(page)
+    if not blocks:
+        return []
+
+    max_font = max((b.max_font for b in blocks), default=0.0)
+    title_blocks = [b for b in blocks if b.max_font >= 0.90 * max_font and b.rect.y0 < 0.35 * h]
+    title_end_y = max((b.rect.y1 for b in title_blocks), default=0.15 * h)
+
+    abstract_y = _find_heading_y(blocks, [re.compile(r"^Abstract\b", re.IGNORECASE)])
+    if abstract_y is None:
+        abstract_y = _find_heading_y(blocks, [re.compile(r"^\d*\s*[\.:]?\s*Introduction\b", re.IGNORECASE)])
+    if abstract_y is None:
+        abstract_y = 0.45 * h
+
+    y0 = min(max(title_end_y + 1.0, 0.0), h)
+    y1 = min(max(abstract_y - 1.0, 0.0), h)
+    if y1 <= y0:
+        return []
+
+    rects: List[fitz.Rect] = []
+    for b in blocks:
+        if b in title_blocks:
+            continue
+        cy = 0.5 * (b.rect.y0 + b.rect.y1)
+        if y0 <= cy <= y1:
+            rects.append(b.rect)
+
+    # Also catch any emails / repo urls / contact lines on the first page.
+    for b in blocks:
+        if EMAIL_RE.search(b.text) or REPO_HOST_RE.search(b.text) or URL_RE.search(b.text):
+            rects.append(b.rect)
+
+    return rects
+
+
+def _redact_acknowledgments(doc: fitz.Document) -> Dict[int, List[fitz.Rect]]:
+    redactions: Dict[int, List[fitz.Rect]] = {}
+    in_ack = False
+
+    for pno in range(doc.page_count):
+        page = doc.load_page(pno)
+        blocks = _sorted_blocks(page)
+        if not blocks:
+            continue
+
+        start_idx: Optional[int] = None
+        stop_idx: Optional[int] = None
+
+        if in_ack:
+            start_idx = 0
+            for j, b in enumerate(blocks):
+                if _looks_like_section_heading(b.text) and not ACK_HEAD_RE.search(b.text.strip()):
+                    stop_idx = j
+                    break
+        else:
+            for i, b in enumerate(blocks):
+                if ACK_HEAD_RE.search(b.text.strip()):
+                    start_idx = i
+                    for j in range(i + 1, len(blocks)):
+                        if _looks_like_section_heading(blocks[j].text) and not ACK_HEAD_RE.search(blocks[j].text.strip()):
+                            stop_idx = j
+                            break
+                    break
+
+        if start_idx is None:
+            continue
+
+        end_idx = stop_idx if stop_idx is not None else len(blocks)
+        if end_idx <= start_idx:
+            continue
+
+        rects = [b.rect for b in blocks[start_idx:end_idx]]
+        if rects:
+            redactions[pno] = rects
+
+        in_ack = stop_idx is None
+
+    return redactions
+
+
+def _page_has_references_heading(page: fitz.Page) -> bool:
+    text = page.get_text("text") or ""
+    for line in text.splitlines():
+        if REF_HEAD_RE.search(line.strip()):
+            return True
+    return False
+
+
+def _redact_identifiers(doc: fitz.Document) -> Dict[int, List[fitz.Rect]]:
+    redactions: Dict[int, List[fitz.Rect]] = {}
+    in_references = False
+
+    for pno in range(doc.page_count):
+        page = doc.load_page(pno)
+        w = float(page.rect.width)
+        h = float(page.rect.height)
+
+        if _page_has_references_heading(page):
+            in_references = True
+
+        blocks = _sorted_blocks(page)
+        if not blocks:
+            continue
+
+        top_band = fitz.Rect(0, 0, w, 0.12 * h)
+        bot_band = fitz.Rect(0, 0.88 * h, w, h)
+
+        rects: List[fitz.Rect] = []
+
+        def is_generic_preprint_only(t: str) -> bool:
+            s = re.sub(r"\s+", " ", t.strip()).lower()
+            return s == "preprint" or s == "preprint." or s == "preprint under review" or s == "under review"
+
+        for b in blocks:
+            txt = b.text
+
+            in_band = b.rect.intersects(top_band) or b.rect.intersects(bot_band)
+            has_identifier = bool(
+                EMAIL_RE.search(txt)
+                or ARXIV_RE.search(txt)
+                or ARXIV_URL_RE.search(txt)
+                or DOI_RE.search(txt)
+                or DOI_URL_RE.search(txt)
+                or REPO_HOST_RE.search(txt)
+                or OPENREVIEW_RE.search(txt)
+                or URL_RE.search(txt)
+                or WWW_RE.search(txt)
+            )
+
+            if in_band:
+                if is_generic_preprint_only(txt):
+                    continue
+                # In header/footer we redact stamp-like lines.
+                if has_identifier:
+                    rects.append(b.rect)
+                    continue
+                if CONF_WORD_RE.search(txt) and (YEAR_RE.search(txt) or MONTH_RE.search(txt)):
+                    rects.append(b.rect)
+                    continue
+
+            # Outside references, remove explicit identifiers anywhere.
+            if not in_references and has_identifier:
+                rects.append(b.rect)
+
+        if rects:
+            redactions[pno] = rects
+
+    return redactions
+
+
+def _clear_metadata(doc: fitz.Document) -> None:
+    md = doc.metadata or {}
+    cleared = {k: "" for k in md.keys()}
+    # Ensure common keys exist and are blank.
+    for k in ("title", "author", "subject", "keywords", "creator", "producer"):
+        cleared.setdefault(k, "")
+    doc.set_metadata(cleared)
+
+    if hasattr(doc, "set_xml_metadata"):
+        try:
+            doc.set_xml_metadata("")
+        except Exception:
+            try:
+                doc.set_xml_metadata(None)
+            except Exception:
+                pass
+
+
+def _extract_text_for_leak_scan(doc: fitz.Document) -> Tuple[str, str]:
+    # Return (non_reference_text, full_text)
+    in_references = False
+    non_ref_parts: List[str] = []
+    full_parts: List[str] = []
+
+    for pno in range(doc.page_count):
+        page = doc.load_page(pno)
+        txt = page.get_text("text") or ""
+        full_parts.append(txt)
+        if _page_has_references_heading(page):
+            in_references = True
+        if not in_references:
+            non_ref_parts.append(txt)
+
+    return "\n".join(non_ref_parts), "\n".join(full_parts)
+
+
+def _scan_leaks(text: str) -> Dict[str, List[str]]:
+    findings: Dict[str, List[str]] = {}
+
+    def add(name: str, pat: re.Pattern) -> None:
+        ms = sorted(set(m.group(0) for m in pat.finditer(text)))
+        if ms:
+            findings[name] = ms[:20]
+
+    add("emails", EMAIL_RE)
+    add("urls", URL_RE)
+    add("www", WWW_RE)
+    add("arxiv", ARXIV_RE)
+    add("arxiv_url", ARXIV_URL_RE)
+    add("doi", DOI_RE)
+    add("doi_url", DOI_URL_RE)
+    add("repo_hosts", REPO_HOST_RE)
+    add("openreview", OPENREVIEW_RE)
+
+    return findings
+
+
+def _record_geometry(doc: fitz.Document) -> List[PageGeom]:
+    out: List[PageGeom] = []
+    for pno in range(doc.page_count):
+        p = doc.load_page(pno)
+        out.append(PageGeom(width=float(p.rect.width), height=float(p.rect.height), rotation=int(p.rotation)))
+    return out
+
+
+def _verify_geometry(before: List[PageGeom], after: List[PageGeom]) -> Optional[str]:
+    if len(before) != len(after):
+        return f"page_count changed: {len(before)} -> {len(after)}"
+    for i, (a, b) in enumerate(zip(before, after)):
+        if abs(a.width - b.width) > 1e-3 or abs(a.height - b.height) > 1e-3:
+            return f"page_rect changed on page {i}: ({a.width},{a.height}) -> ({b.width},{b.height})"
+        if a.rotation != b.rotation:
+            return f"rotation changed on page {i}: {a.rotation} -> {b.rotation}"
+    return None
+
+
+def redact_file(in_path: str, out_path: str) -> None:
+    doc = fitz.open(in_path)
+    before_geom = _record_geometry(doc)
+
+    per_page_redactions: Dict[int, List[fitz.Rect]] = {}
+
+    # 1) Author block on first page
+    if doc.page_count > 0:
+        p0 = doc.load_page(0)
+        rects = _redact_author_block_first_page(p0)
+        if rects:
+            per_page_redactions.setdefault(0, []).extend(rects)
+
+    # 2) Acknowledgments / funding paragraphs
+    ack_redactions = _redact_acknowledgments(doc)
+    for pno, rects in ack_redactions.items():
+        per_page_redactions.setdefault(pno, []).extend(rects)
+
+    # 3) Identifiers / stamps / repo addresses
+    id_redactions = _redact_identifiers(doc)
+    for pno, rects in id_redactions.items():
+        per_page_redactions.setdefault(pno, []).extend(rects)
+
+    # Apply redactions and delete links intersecting them
+    link_report: Dict[int, Tuple[int, int, List[str]]] = {}
+    for pno in sorted(per_page_redactions.keys()):
+        page = doc.load_page(pno)
+        rects = per_page_redactions[pno]
+        # Deduplicate while keeping stable order
+        uniq: List[fitz.Rect] = []
+        seen: Set[Tuple[int, int, int, int]] = set()
+        for r in rects:
+            rr = fitz.Rect(r)
+            key = (int(rr.x0 * 10), int(rr.y0 * 10), int(rr.x1 * 10), int(rr.y1 * 10))
+            if key not in seen:
+                seen.add(key)
+                uniq.append(rr)
+
+        applied = _add_redactions(page, uniq, fill=(1, 1, 1))
+        if applied:
+            before, after, hosts = _delete_links_intersecting(page, applied)
+            link_report[pno] = (before, after, hosts)
+            _apply_redactions(page)
+
+    # 5) Clear metadata / XMP
+    _clear_metadata(doc)
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+    # Save (discover supported args across PyMuPDF versions)
+    save_kwargs = {"garbage": 4, "deflate": True, "clean": True}
+    try:
+        doc.save(out_path, **save_kwargs)
+    except TypeError:
+        # Fallback for older/newer signatures
+        doc.save(out_path)
+    finally:
+        doc.close()
+
+    # Verify output
+    out_doc = fitz.open(out_path)
+    after_geom = _record_geometry(out_doc)
+    geom_err = _verify_geometry(before_geom, after_geom)
+
+    md = out_doc.metadata or {}
+    xml_md = ""
+    if hasattr(out_doc, "get_xml_metadata"):
+        try:
+            xml_md = out_doc.get_xml_metadata() or ""
+        except Exception:
+            xml_md = ""
+
+    non_ref_text, full_text = _extract_text_for_leak_scan(out_doc)
+    non_ref_leaks = _scan_leaks(non_ref_text)
+
+    out_doc.close()
+
+    print(f"\n=== {os.path.basename(in_path)} ===")
+    print(f"pages: {len(before_geom)}")
+    if geom_err:
+        print(f"GEOMETRY_FAIL: {geom_err}")
+    else:
+        print("geometry_ok")
+
+    # Metadata checks
+    md_fields = {"title": md.get("title"), "author": md.get("author"), "subject": md.get("subject"), "keywords": md.get("keywords")}
+    print("metadata:", md_fields)
+    if any((md_fields[k] or "").strip() for k in md_fields):
+        print("METADATA_FAIL: some fields not empty")
+    if xml_md.strip():
+        print("XMP_FAIL: xml metadata not empty")
+
+    # Leak scan (non-reference region)
+    if non_ref_leaks:
+        print("LEAKS_OUTSIDE_REFERENCES:")
+        for k, vs in non_ref_leaks.items():
+            print(f"  - {k}: {vs[:10]}")
+    else:
+        print("leak_scan_outside_references_ok")
+
+    if link_report:
+        print("link_cleanup:")
+        for pno, (b, a, hosts) in sorted(link_report.items()):
+            print(f"  page {pno+1}: links {b} -> {a}; remaining hosts: {hosts}")
+
+
+def main(argv: Sequence[str]) -> int:
+    in_paths = sorted([p for p in argv[1:] if p.lower().endswith(".pdf")])
+    if not in_paths:
+        in_paths = sorted(glob.glob("/root/paper*.pdf"))
+    if not in_paths:
+        print("No input PDFs found.", file=sys.stderr)
+        return 2
+
+    out_dir = "/root/redacted"
+    os.makedirs(out_dir, exist_ok=True)
+
+    for p in in_paths:
+        out_path = os.path.join(out_dir, os.path.basename(p))
+        redact_file(p, out_path)
+
+    print("\nOutputs written to /root/redacted/")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

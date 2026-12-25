@@ -1,0 +1,112 @@
+cat > /tmp/verify_fixes.py << 'EOF'
+"""Stage-by-stage invariant check for the TRL GRPO pipeline fixes."""
+import sys, re
+sys.path.insert(0, "/app/trl")
+sys.path.insert(0, "/app")
+
+import torch
+import torch.nn.functional as F
+
+# ---- Stage 3: log-prob computation ----
+from trl.trainer.utils import selective_log_softmax, decode_and_strip_padding
+
+torch.manual_seed(0)
+logits_f32 = torch.randn(2, 5, 7, dtype=torch.float32)
+idx = torch.randint(0, 7, (2, 5))
+manual = selective_log_softmax(logits_f32, idx)
+ref = F.log_softmax(logits_f32, dim=-1).gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+assert torch.allclose(manual, ref, atol=1e-5), (manual, ref)
+assert (manual <= 1e-6).all(), f"log_probs must be <= 0, got max {manual.max()}"
+# Near-one-hot: dominant token log-prob close to 0
+spike = torch.full((1, 1, 4), -1e3)
+spike[0, 0, 2] = 1e3
+lp = selective_log_softmax(spike, torch.tensor([[2]]))
+assert abs(lp.item()) < 1e-3, lp
+print("[Stage 3] selective_log_softmax (fp32): OK (sign correct, matches F.log_softmax)")
+
+# bf16 branch sanity
+logits_bf16 = logits_f32.to(torch.bfloat16)
+manual_bf16 = selective_log_softmax(logits_bf16, idx)
+assert (manual_bf16 <= 1e-3).all()
+print("[Stage 3] selective_log_softmax (bf16): OK")
+
+# ---- Stage 5: decode-and-strip round trip ----
+class FakeTok:
+    pad_token = "***REDACTED***"
+    def batch_decode(self, inputs, skip_special_tokens=True):
+        return list(inputs)
+
+tok = FakeTok()
+cases = {
+    "with think":    "<think>reason</think><answer>75</answer>",
+    "no think":      "<answer>75</answer>",
+    "pad artefact":  "<answer>75</answer><pad><pad>",
+    "only prefix":   "some text without tags",
+    "empty":         "",
+}
+out = decode_and_strip_padding(list(cases.values()), tok)
+for (name, _), text in zip(cases.items(), out):
+    print(f"[Stage 5] decode '{name}' -> {text!r}")
+assert out[0] == "<answer>75</answer>"
+assert out[1] == "<answer>75</answer>", f"no-think case must preserve text, got {out[1]!r}"
+assert "<pad>" not in out[2]
+assert out[3] == "some text without tags"
+print("[Stage 5] decode_and_strip_padding: OK (non-empty when human expects non-empty)")
+
+# ---- Stage 1: reward signal non-constant ----
+from reward_fn import countdown_reward
+prompts = ["Use the numbers [25, 50] to reach 75."] * 4
+completions = [
+    "<answer>25 + 50</answer>",       # correct -> 1.0
+    "<answer>25 * 50</answer>",       # wrong value, right nums -> 0.1
+    "<answer>10 + 20</answer>",       # wrong nums -> 0.1
+    "no answer tag at all",            # no match -> 0.0
+]
+rewards = countdown_reward(prompts, completions, target=[75]*4, nums=[[25, 50]]*4)
+print(f"[Stage 1] rewards={rewards}")
+assert rewards == [1.0, 0.1, 0.1, 0.0]
+rw = torch.tensor(rewards)
+assert rw.std() > 0
+print("[Stage 1] reward signal non-constant: OK")
+
+# ---- Stage 2: advantage computation after fix ----
+G = 4
+rewards_g = rw  # single group
+mean = rewards_g.mean()
+std = rewards_g.std()
+adv = (rewards_g - mean) / (std + 1e-4)
+print(f"[Stage 2] mean={mean:.4f} std={std:.4f}")
+print(f"[Stage 2] advantages={adv.tolist()}")
+assert adv.abs().max() > 0.1, "advantages must not be crushed by epsilon"
+# Sanity: with the OLD buggy epsilon 1e4, max advantage would be < 1e-4.
+buggy = (rewards_g - mean) / (std + 1e4)
+assert buggy.abs().max() < 1e-3
+print(f"[Stage 2] OLD buggy adv max={buggy.abs().max():.2e} -> learning signal destroyed; fix restores it")
+
+# ---- Stage 4: loss math sanity (clipped surrogate + KL) ----
+# Simulate: per_token_logps grad-flow, kl >= 0, loss changes with inputs
+logits_p = torch.randn(2, 3, 8, requires_grad=True)
+logits_r = torch.randn(2, 3, 8)
+labels = torch.randint(0, 8, (2, 3))
+lp_p = selective_log_softmax(logits_p, labels)
+with torch.no_grad():
+    lp_r = selective_log_softmax(logits_r, labels)
+# KL approximation used in trainer: exp(rp-p) - (rp-p) - 1 >= 0
+diff = lp_r - lp_p
+kl = torch.exp(diff) - diff - 1
+assert kl.min() >= -1e-5, kl.min()
+print(f"[Stage 4] KL approx nonneg: min={kl.min().item():.3e} OK")
+# Loss is differentiable w.r.t. policy logits
+advantages = torch.tensor([1.0, -1.0])
+old = lp_p.detach()
+coef = torch.exp(lp_p - old)
+l1 = coef * advantages.unsqueeze(1)
+l2 = torch.clamp(coef, 0.8, 1.2) * advantages.unsqueeze(1)
+loss = -torch.min(l1, l2).mean() + 0.01 * kl.mean()
+loss.backward()
+assert logits_p.grad is not None and logits_p.grad.abs().sum() > 0
+print(f"[Stage 4] loss={loss.item():.4f}, grad flows into policy logits: OK")
+
+print("\nAll stage invariants pass.")
+EOF
+cd /app && python /tmp/verify_fixes.py

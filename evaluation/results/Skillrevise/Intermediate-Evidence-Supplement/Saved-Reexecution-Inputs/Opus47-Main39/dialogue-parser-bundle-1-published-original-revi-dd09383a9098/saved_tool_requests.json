@@ -1,0 +1,48 @@
+{
+  "run": "dialogue-parser-bundle-1-published-original-revi-dd09383a9098",
+  "requests": [
+    {
+      "line": 1,
+      "call_id": "toolu_bdrk_01VUDFdMYskPmMYE1gyd2k2g",
+      "tool": "terminal",
+      "arguments": {
+        "command": "ls /app/ && echo \"---\" && cat /app/script.txt",
+        "summary": "List /app and view script.txt",
+        "security_risk": "LOW"
+      }
+    },
+    {
+      "line": 3,
+      "call_id": "toolu_bdrk_01TTi3jkkdD9k1mQuDh1pucN",
+      "tool": "file_editor",
+      "arguments": {
+        "command": "create",
+        "path": "/app/solution.py",
+        "file_text": "import json\nimport re\nfrom collections import deque\n\nSECTION_RE = re.compile(r'^\\[([^\\]]+)\\]\\s*$')\nLINE_RE = re.compile(r'^(?P<speaker>[^:]+):\\s*(?P<text>.*?)\\s*->\\s*(?P<target>\\S+)\\s*$')\nCHOICE_RE = re.compile(r'^\\d+\\.\\s*(?P<text>.*?)\\s*->\\s*(?P<target>\\S+)\\s*$')\n\n\ndef parse_script(text: str):\n    lines = text.splitlines()\n\n    # Group lines into sections keyed by header id, preserving declaration order.\n    sections = []  # list of (id, [content_lines])\n    current_id = None\n    current_body = []\n    for raw in lines:\n        line = raw.rstrip()\n        if not line.strip():\n            continue\n        m = SECTION_RE.match(line.strip())\n        if m:\n            if current_id is not None:\n                sections.append((current_id, current_body))\n            current_id = m.group(1).strip()\n            current_body = []\n        else:\n            if current_id is not None:\n                current_body.append(line.strip())\n    if current_id is not None:\n        sections.append((current_id, current_body))\n\n    nodes = []\n    edges = []\n    declared_ids = set()\n\n    for sec_id, body in sections:\n        declared_ids.add(sec_id)\n        if not body:\n            nodes.append({\"id\": sec_id, \"text\": \"\", \"speaker\": \"\", \"type\": \"line\"})\n            continue\n\n        is_choice = all(re.match(r'^\\d+\\.', b) for b in body)\n\n        if is_choice:\n            nodes.append({\"id\": sec_id, \"text\": \"\", \"speaker\": \"\", \"type\": \"choice\"})\n            for opt in body:\n                cm = CHOICE_RE.match(opt)\n                if not cm:\n                    raise ValueError(f\"Malformed choice line in [{sec_id}]: {opt!r}\")\n                edges.append({\n                    \"from\": sec_id,\n                    \"to\": cm.group(\"target\").strip(),\n                    \"text\": cm.group(\"text\").strip(),\n                })\n        else:\n            if len(body) != 1:\n                raise ValueError(f\"Expected single line in [{sec_id}], got {body!r}\")\n            lm = LINE_RE.match(body[0])\n            if not lm:\n                raise ValueError(f\"Malformed line in [{sec_id}]: {body[0]!r}\")\n            nodes.append({\n                \"id\": sec_id,\n                \"text\": lm.group(\"text\").strip(),\n                \"speaker\": lm.group(\"speaker\").strip(),\n                \"type\": \"line\",\n            })\n            edges.append({\n                \"from\": sec_id,\n                \"to\": lm.group(\"target\").strip(),\n                \"text\": \"\",\n            })\n\n    # Materialize referenced-but-undefined targets as implicit line nodes.\n    referenced = {e[\"to\"] for e in edges}\n    for ref in referenced:\n        if ref not in declared_ids:\n            nodes.append({\"id\": ref, \"text\": \"\", \"speaker\": \"\", \"type\": \"line\"})\n            declared_ids.add(ref)\n\n    return {\"nodes\": nodes, \"edges\": edges}\n\n\ndef _dot_escape(s: str) -> str:\n    return s.replace('\\\\', '\\\\\\\\').replace('\"', '\\\\\"')\n\n\ndef to_dot(graph: dict) -> str:\n    out = [\"digraph Dialogue {\"]\n    for n in graph[\"nodes\"]:\n        label = f'{n[\"id\"]}'\n        if n[\"speaker\"]:\n            label += f'\\\\n{n[\"speaker\"]}: {n[\"text\"]}'\n        elif n[\"text\"]:\n            label += f'\\\\n{n[\"text\"]}'\n        shape = \"box\" if n[\"type\"] == \"line\" else \"diamond\"\n        out.append(f'  \"{_dot_escape(n[\"id\"])}\" [label=\"{_dot_escape(label)}\", shape={shape}];')\n    for e in graph[\"edges\"]:\n        out.append(\n            f'  \"{_dot_escape(e[\"from\"])}\" -> \"{_dot_escape(e[\"to\"])}\" '\n            f'[label=\"{_dot_escape(e[\"text\"])}\"];'\n        )\n    out.append(\"}\")\n    return \"\\n\".join(out) + \"\\n\"\n\n\ndef validate(graph: dict, first_id: str):\n    assert \"nodes\" in graph and \"edges\" in graph\n    ids = {n[\"id\"] for n in graph[\"nodes\"]}\n    for n in graph[\"nodes\"]:\n        assert set(n.keys()) >= {\"id\", \"text\", \"speaker\", \"type\"}\n        assert n[\"type\"] in (\"line\", \"choice\")\n    for e in graph[\"edges\"]:\n        assert set(e.keys()) >= {\"from\", \"to\", \"text\"}\n        assert e[\"from\"] in ids, f\"edge from unknown node {e['from']}\"\n        assert e[\"to\"] in ids, f\"edge to unknown node {e['to']}\"\n\n    # BFS reachability from first node.\n    adj = {}\n    for e in graph[\"edges\"]:\n        adj.setdefault(e[\"from\"], []).append(e[\"to\"])\n    seen = {first_id}\n    q = deque([first_id])\n    while q:\n        cur = q.popleft()\n        for nxt in adj.get(cur, []):\n            if nxt not in seen:\n                seen.add(nxt)\n                q.append(nxt)\n    unreachable = ids - seen\n    assert not unreachable, f\"unreachable nodes: {unreachable}\"\n\n\ndef main():\n    with open(\"/app/script.txt\", \"r\", encoding=\"utf-8\") as f:\n        text = f.read()\n    graph = parse_script(text)\n\n    first_id = graph[\"nodes\"][0][\"id\"]\n\n    with open(\"/app/dialogue.json\", \"w\", encoding=\"utf-8\") as f:\n        json.dump(graph, f, indent=2, ensure_ascii=False)\n\n    with open(\"/app/dialogue.dot\", \"w\", encoding=\"utf-8\") as f:\n        f.write(to_dot(graph))\n\n    with open(\"/app/dialogue.json\", \"r\", encoding=\"utf-8\") as f:\n        reloaded = json.load(f)\n    validate(reloaded, first_id)\n\n    with open(\"/app/dialogue.dot\", \"r\", encoding=\"utf-8\") as f:\n        dot = f.read()\n    assert dot.startswith(\"digraph\"), \"DOT file must start with 'digraph'\"\n\n    print(f\"OK: {len(reloaded['nodes'])} nodes, {len(reloaded['edges'])} edges\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
+        "security_risk": "LOW",
+        "summary": "Create solution.py dialogue parser"
+      }
+    },
+    {
+      "line": 4,
+      "call_id": "toolu_bdrk_01MFLbPyT4QJbpsVtupFM4m9",
+      "tool": "terminal",
+      "arguments": {
+        "command": "cd /app && python solution.py",
+        "security_risk": "LOW",
+        "summary": "Run solution.py to generate outputs"
+      }
+    },
+    {
+      "line": 5,
+      "call_id": "toolu_bdrk_01ArsGXjqmnoFSYX6BnUvhMN",
+      "tool": "terminal",
+      "arguments": {
+        "command": "cd /app && python -c \"\nimport json\ng = json.load(open('dialogue.json'))\nprint('first node:', g['nodes'][0])\nprint('End node:', [n for n in g['nodes'] if n['id']=='End'])\nprint('NameChoice-style sample (TavernChoice):')\nprint([n for n in g['nodes'] if n['id']=='TavernChoice'])\nprint('edges from TavernChoice:')\nfor e in g['edges']:\n    if e['from']=='TavernChoice': print(' ', e)\nprint('types count:', {t: sum(1 for n in g['nodes'] if n['type']==t) for t in ('line','choice')})\nprint('tagged edge preserved:')\nfor e in g['edges']:\n    if e['from']=='TavernChoice' and '[Observe]' in e['text']: print(' ', e)\n\" && head -5 dialogue.dot && echo --- && tail -3 dialogue.dot",
+        "security_risk": "LOW",
+        "summary": "Spot-check parsed output"
+      }
+    }
+  ],
+  "scope": "Inert saved requests; not executed, not proof of final filesystem."
+}

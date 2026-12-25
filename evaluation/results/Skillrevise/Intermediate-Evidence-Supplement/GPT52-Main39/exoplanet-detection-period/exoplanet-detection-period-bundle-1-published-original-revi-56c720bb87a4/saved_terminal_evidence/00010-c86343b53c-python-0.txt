@@ -1,0 +1,141 @@
+import numpy as np
+import astropy.units as u
+import lightkurve as lk
+from pathlib import Path
+from transitleastsquares import transitleastsquares, transit_mask
+from astropy.timeseries import BoxLeastSquares
+
+# Load
+arr = np.genfromtxt('/root/data/tess_lc.txt', comments='#')
+t, flux, q, flux_err = arr.T
+mask = (q == 0) & np.isfinite(t) & np.isfinite(flux) & np.isfinite(flux_err) & (flux_err > 0)
+t, flux, flux_err = t[mask], flux[mask], flux_err[mask]
+
+# sort by time
+idx = np.argsort(t)
+t, flux, flux_err = t[idx], flux[idx], flux_err[idx]
+
+baseline = t.max() - t.min()
+dt = np.median(np.diff(t))
+
+lc = lk.LightCurve(time=t, flux=flux, flux_err=flux_err)
+
+# outlier removal: preserve dips
+lc = lc.remove_outliers(sigma_upper=7, sigma_lower=20)
+
+period_min = max(0.3, 5 * dt)
+period_max = baseline * 0.66
+
+# choose detrending window that removes 1.4d rotation but preserves transits
+window_days = 0.70
+wl = int(round(window_days / dt))
+wl = max(wl, 101)
+if wl % 2 == 0:
+    wl += 1
+
+print(f"n={len(lc.time)} baseline={baseline:.3f}d cadence={dt*24*60:.3f}min")
+print(f"flatten window={window_days:.2f}d -> window_length={wl} (~{wl*dt:.3f}d)")
+print(f"TLS search range: {period_min:.3f}-{period_max:.3f} d")
+
+# First flatten and broad TLS
+lc_flat1 = lc.flatten(window_length=wl, polyorder=2, break_tolerance=5, niters=1, sigma=10)
+
+m1 = transitleastsquares(lc_flat1.time.value, lc_flat1.flux.value, lc_flat1.flux_err.value)
+out1 = m1.power(period_min=period_min, period_max=period_max, show_progress_bar=False, verbose=False)
+print(f"TLS1 best: P={out1.period:.9f} SDE={out1.SDE:.2f} SNR={out1.snr:.2f}")
+
+# Transit mask and re-flatten (exclude transits from trend fit)
+mask_tr = transit_mask(lc.time.value, out1.period, out1.duration, out1.T0)
+lc_flat2 = lc.flatten(window_length=wl, polyorder=2, break_tolerance=5, niters=1, sigma=10, mask=mask_tr)
+
+m2 = transitleastsquares(lc_flat2.time.value, lc_flat2.flux.value, lc_flat2.flux_err.value)
+out2 = m2.power(period_min=period_min, period_max=period_max, show_progress_bar=False, verbose=False)
+print(f"TLS2 best: P={out2.period:.9f} SDE={out2.SDE:.2f} SNR={out2.snr:.2f}")
+
+P = float(out2.period)
+
+# Refine around P with denser grid
+m_ref = transitleastsquares(lc_flat2.time.value, lc_flat2.flux.value, lc_flat2.flux_err.value)
+out_ref = m_ref.power(period_min=P*0.98, period_max=P*1.02, show_progress_bar=False, verbose=False, oversampling_factor=5)
+P_ref = float(out_ref.period)
+print(f"TLS refined: P={P_ref:.9f} SDE={out_ref.SDE:.2f} SNR={out_ref.snr:.2f}")
+
+# Alias/harmonic check: P/2, P, 2P
+cands = [P_ref/2, P_ref, P_ref*2]
+cands = [c for c in cands if c >= period_min and c <= min(baseline*0.9, 30.0)]
+
+# Helpers
+
+def tls_local(time, flux, flux_err, Pc):
+    m = transitleastsquares(time, flux, flux_err)
+    o = m.power(period_min=Pc*0.97, period_max=Pc*1.03, show_progress_bar=False, verbose=False, oversampling_factor=5)
+    return float(o.period), float(o.SDE), float(o.snr), float(o.duration), float(o.T0)
+
+
+def _unpack_depth_tuple(x):
+    # astropy<=5 returns (depth, depth_err)
+    if isinstance(x, tuple) and len(x) == 2:
+        return float(x[0]), float(x[1])
+    return float(x), np.nan
+
+
+def bls_local(time, flux, flux_err, Pc):
+    bls = BoxLeastSquares(time * u.day, flux, dy=flux_err)
+
+    min_dur = max(5 * dt, 0.02)
+    max_dur = min(0.30, Pc / 5)
+    if max_dur <= min_dur:
+        max_dur = min_dur * 1.5
+    durations = np.linspace(min_dur, max_dur, 15) * u.day
+
+    periods = np.linspace(Pc * 0.98, Pc * 1.02, 2000) * u.day
+    pg = bls.power(periods, durations)
+    k = int(np.argmax(pg.power))
+
+    stats = bls.compute_stats(pg.period[k], pg.duration[k], pg.transit_time[k])
+
+    depth, depth_err = _unpack_depth_tuple(stats['depth'])
+    odd, odd_err = _unpack_depth_tuple(stats['depth_odd'])
+    even, even_err = _unpack_depth_tuple(stats['depth_even'])
+
+    snr = depth / depth_err if np.isfinite(depth_err) and depth_err > 0 else np.nan
+    odd_even_sigma = abs(odd - even) / np.hypot(odd_err, even_err) if (odd_err>0 and even_err>0) else np.nan
+    ntr = len(stats.get('transit_times', []))
+
+    return {
+        'bls_period': float(pg.period[k].to_value(u.day)),
+        'bls_power': float(pg.power[k]),
+        'depth': depth,
+        'depth_err': depth_err,
+        'snr': float(snr) if np.isfinite(snr) else np.nan,
+        'odd_even_sigma': float(odd_even_sigma) if np.isfinite(odd_even_sigma) else np.nan,
+        'n_transits': int(ntr),
+    }
+
+rows = []
+for Pc in cands:
+    tP, sde, tsnr, dur, t0 = tls_local(lc_flat2.time.value, lc_flat2.flux.value, lc_flat2.flux_err.value, Pc)
+    b = bls_local(lc_flat2.time.value, lc_flat2.flux.value, lc_flat2.flux_err.value, Pc)
+    rows.append({'Pc': Pc, 'tls_period': tP, 'tls_sde': sde, 'tls_snr': tsnr, **b})
+
+print('\nAlias comparison:')
+for r in rows:
+    print(
+        f"Pc={r['Pc']:.6f} tlsP={r['tls_period']:.9f} SDE={r['tls_sde']:.2f} "
+        f"BLSsnr={r['snr']:.2f} odd-even(sigma)={r['odd_even_sigma']:.2f} ntr={r['n_transits']}"
+    )
+
+# Choose: prioritize odd-even consistency (<=3 sigma), then highest TLS SDE
+
+def key(r):
+    bad = (np.isfinite(r['odd_even_sigma']) and r['odd_even_sigma'] > 3)
+    return (0 if not bad else -1, r['tls_sde'], r['snr'])
+
+best = max(rows, key=key)
+chosen = float(best['tls_period'])
+
+out_path = Path('/root/period.txt')
+out_path.write_text(f"{chosen:.5f}\n")
+
+val = float(out_path.read_text().strip())
+print(f"\nChosen period={chosen:.9f} -> wrote {val:.5f} to {out_path}")

@@ -1,0 +1,60 @@
+"""Detect transiting exoplanet period in TESS light curve."""
+import numpy as np
+import lightkurve as lk
+from transitleastsquares import transitleastsquares
+from astropy.timeseries import BoxLeastSquares
+import astropy.units as u
+
+data = np.loadtxt('/root/data/tess_lc.txt')
+time = data[:, 0]
+flux = data[:, 1]
+flag = data[:, 2]
+flux_err = data[:, 3]
+
+# 1) Quality filter (flag==0 is good per header)
+good = (flag == 0) & np.isfinite(time) & np.isfinite(flux) & np.isfinite(flux_err) & (flux_err > 0)
+time, flux, flux_err = time[good], flux[good], flux_err[good]
+print(f"After quality: {len(time)} points, baseline {time.max()-time.min():.3f} d")
+
+# Build lightkurve LightCurve
+lc = lk.LightCurve(time=time, flux=flux, flux_err=flux_err)
+
+# 2) First outlier pass (gentle, before detrending)
+lc1, _ = lc.remove_outliers(sigma=5, return_mask=True)
+print(f"After sigma=5 outlier removal: {len(lc1.time)}")
+
+# 3) Flatten to remove stellar activity.
+# Cadence
+dt = np.median(np.diff(lc1.time.value))
+print(f"Median cadence: {dt*24*60:.2f} min")
+# Choose a window: must be odd; want >= 3 x typical transit duration (~0.1-0.3 d)
+# and much shorter than activity timescale (several days).
+# window=401 cadences at ~2min => ~13 h window. Good compromise.
+window = 401
+lc_flat = lc1.flatten(window_length=window, polyorder=2)
+print(f"After flatten (window={window}): std = {np.std(lc_flat.flux.value):.5f}")
+
+# 4) Second outlier pass after flattening (removes residual outliers)
+lc_flat, _ = lc_flat.remove_outliers(sigma=5, return_mask=True)
+print(f"After flatten+outlier: {len(lc_flat.time)} points")
+
+t_arr = np.ascontiguousarray(lc_flat.time.value, dtype=np.float64)
+f_arr = np.ascontiguousarray(lc_flat.flux.value, dtype=np.float64)
+e_arr = np.ascontiguousarray(lc_flat.flux_err.value, dtype=np.float64)
+
+# 5) Broad TLS search
+baseline = t_arr.max() - t_arr.min()
+period_min = 0.5
+period_max = baseline / 2.0  # need at least 2 transits
+print(f"TLS broad search: periods [{period_min}, {period_max:.3f}] d")
+
+tls = transitleastsquares(t_arr, f_arr, e_arr)
+res = tls.power(period_min=period_min, period_max=period_max, show_progress_bar=False)
+print(f"TLS best: period={res.period:.6f}  SDE={res.SDE:.2f}  SNR={res.snr:.2f}  T0={res.T0:.5f}  depth={res.depth:.5f}  duration={res.duration:.4f}")
+
+# Save broad result for next-stage checkpoints
+np.savez('/root/_tls_broad.npz',
+         period=res.period, SDE=res.SDE, snr=res.snr, T0=res.T0,
+         depth=res.depth, duration=res.duration,
+         periods=res.periods, power=res.power)
+print("Saved broad TLS result.")

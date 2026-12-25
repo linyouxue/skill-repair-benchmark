@@ -1,0 +1,147 @@
+python - <<'PY'
+import numpy as np
+import astropy.units as u
+import lightkurve as lk
+from pathlib import Path
+from transitleastsquares import transitleastsquares, transit_mask
+from astropy.timeseries import BoxLeastSquares
+
+# Load + quality filter
+arr = np.genfromtxt('/root/data/tess_lc.txt', comments='#')
+t, flux, q, flux_err = arr.T
+mask = (q==0) & np.isfinite(t) & np.isfinite(flux) & np.isfinite(flux_err) & (flux_err>0)
+t, flux, flux_err = t[mask], flux[mask], flux_err[mask]
+idx = np.argsort(t)
+t, flux, flux_err = t[idx], flux[idx], flux_err[idx]
+
+baseline = t.max() - t.min()
+dt = np.median(np.diff(t))
+
+lc = lk.LightCurve(time=t, flux=flux, flux_err=flux_err)
+# Remove only strong high outliers; preserve transit dips
+lc = lc.remove_outliers(sigma_upper=7, sigma_lower=20)
+
+# Detrend stellar variability (rotation ~1.4d) with SavGol window < rotation period
+window_days = 0.70
+wl = int(round(window_days / dt))
+wl = max(wl, 101)
+if wl % 2 == 0:
+    wl += 1
+
+lc_flat1 = lc.flatten(window_length=wl, polyorder=2, break_tolerance=5, niters=1, sigma=10)
+
+# Initial TLS to get a candidate ephemeris for transit-masked detrending
+period_min = max(0.3, 5*dt)
+period_max = baseline * 0.66
+m = transitleastsquares(lc_flat1.time.value, lc_flat1.flux.value, lc_flat1.flux_err.value)
+out = m.power(period_min=period_min, period_max=period_max, show_progress_bar=False, verbose=False)
+P_tls = float(out.period)
+
+mask_tr = transit_mask(lc.time.value, out.period, out.duration, out.T0)
+lc_flat = lc.flatten(window_length=wl, polyorder=2, break_tolerance=5, niters=1, sigma=10, mask=mask_tr)
+
+time = lc_flat.time.value
+y = lc_flat.flux.value
+dy = lc_flat.flux_err.value
+
+
+def fit_bls_around(Pc):
+    bls = BoxLeastSquares(time * u.day, y, dy=dy)
+    min_dur = max(5*dt, 0.02)
+    max_dur = min(0.30, Pc/5)
+    if max_dur <= min_dur:
+        max_dur = min_dur * 1.5
+    durations = np.linspace(min_dur, max_dur, 15) * u.day
+
+    periods = np.linspace(Pc * 0.98, Pc * 1.02, 5000) * u.day
+    pg = bls.power(periods, durations)
+    k = int(np.argmax(pg.power))
+
+    P = float(pg.period[k].to_value(u.day))
+    D = float(pg.duration[k].to_value(u.day))
+    T0 = float(pg.transit_time[k].to_value(u.day))
+
+    stats = bls.compute_stats(pg.period[k], pg.duration[k], pg.transit_time[k])
+
+    def unpack(x):
+        # astropy returns (val, err)
+        return (float(x[0]), float(x[1])) if isinstance(x, tuple) else (float(x), np.nan)
+
+    depth, depth_err = unpack(stats['depth'])
+    odd, odd_err = unpack(stats['depth_odd'])
+    even, even_err = unpack(stats['depth_even'])
+
+    odd_even_sigma = abs(odd-even)/np.hypot(odd_err, even_err) if (odd_err>0 and even_err>0) else np.nan
+
+    return {
+        'P': P,
+        'D': D,
+        'T0': T0,
+        'power': float(pg.power[k]),
+        'depth': depth,
+        'depth_err': depth_err,
+        'snr': depth/depth_err if depth_err>0 else np.nan,
+        'odd_even_sigma': odd_even_sigma,
+        'n_transits': len(stats.get('transit_times', [])),
+    }
+
+
+def per_transit_depths(P, D, T0):
+    n0 = int(np.floor((time.min() - T0) / P)) - 1
+    n1 = int(np.ceil((time.max() - T0) / P)) + 1
+    tcs, depths = [], []
+    for n in range(n0, n1 + 1):
+        tc = T0 + n * P
+        in_tr = np.abs(time - tc) < 0.5 * D
+        if in_tr.sum() < 5:
+            continue
+        out = (np.abs(time - tc) < 2 * D) & (~in_tr)
+        if out.sum() < 20:
+            continue
+        depths.append(np.median(y[out]) - np.median(y[in_tr]))
+        tcs.append(tc)
+    if not depths:
+        return np.array([]), np.array([])
+    s = np.argsort(tcs)
+    return np.array(tcs)[s], np.array(depths)[s]
+
+# Compare P and 2P explicitly
+candidates = [P_tls, 2*P_tls]
+rows = []
+for Pc in candidates:
+    r = fit_bls_around(Pc)
+    tcs, deps = per_transit_depths(r['P'], r['D'], r['T0'])
+    r['depths'] = deps
+    r['depths_ppt'] = deps * 1e3
+    r['depth_median_ppt'] = float(np.median(deps)*1e3) if len(deps) else np.nan
+    r['depth_minmax_ppt'] = (float(deps.min()*1e3), float(deps.max()*1e3)) if len(deps) else (np.nan, np.nan)
+    rows.append(r)
+
+print(f"TLS candidate (often half-period): {P_tls:.9f} d")
+for i, r in enumerate(rows):
+    mm = r['depth_minmax_ppt']
+    print(
+        f"cand{i+1}: Pc~{candidates[i]:.6f} -> BLS P={r['P']:.9f} SNR={r['snr']:.2f} "
+        f"odd-even(sigma)={r['odd_even_sigma']:.2f} ntr={r['n_transits']} "
+        f"depth_median={r['depth_median_ppt']:.3f}ppt depth_min/max=({mm[0]:.3f},{mm[1]:.3f})"
+    )
+
+# Decision rule: prefer period with consistent per-transit depths and low odd-even mismatch
+# If P shows strong odd-even mismatch, select 2P.
+P_row, twoP_row = rows
+choose_twoP = False
+if np.isfinite(P_row['odd_even_sigma']) and P_row['odd_even_sigma'] > 3:
+    choose_twoP = True
+# Also check if depths at P have large spread (alternating deep/shallow)
+if len(P_row['depths']) >= 3 and (P_row['depths'].max() / max(P_row['depths'].min(), 1e-12)) > 1.3:
+    choose_twoP = True
+
+chosen_row = twoP_row if choose_twoP else P_row
+chosen_period = float(chosen_row['P'])
+
+out_path = Path('/root/period.txt')
+out_path.write_text(f"{chosen_period:.5f}\n")
+
+print(f"\nChosen period = {chosen_period:.9f} d")
+print('Wrote', out_path.read_text().strip(), 'to', out_path)
+PY

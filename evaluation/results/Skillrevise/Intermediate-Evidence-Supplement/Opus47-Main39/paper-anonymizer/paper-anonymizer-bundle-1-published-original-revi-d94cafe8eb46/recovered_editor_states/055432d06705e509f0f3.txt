@@ -1,0 +1,303 @@
+"""Anonymize academic PDFs for blind review."""
+import fitz
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
+ARXIV_ID_RE = re.compile(r"arXiv:\s*\d{4}\.\d{4,6}(?:v\d+)?", re.IGNORECASE)
+# bare id like 2509.26542v1 appearing on cover footer
+BARE_ARXIV_RE = re.compile(r"\barXiv:\d{4}\.\d{4,6}(?:v\d+)?\s*\[[^\]]+\]\s*\d{1,2}\s+\w+\s+\d{4}")
+ARXIV_URL_RE = re.compile(r"https?://arxiv\.org/\S+", re.IGNORECASE)
+DOI_RE = re.compile(r"\b10\.\d{4,9}/\S+", re.IGNORECASE)
+REPO_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:github|gitlab|bitbucket|huggingface)\.(?:com|co|org)/\S+",
+    re.IGNORECASE,
+)
+
+
+def normalize(s: str) -> str:
+    """Normalize unicode punctuation and whitespace for robust matching."""
+    s = unicodedata.normalize("NFKC", s)
+    # unify curly quotes/dashes
+    s = (s.replace("\u201c", '"').replace("\u201d", '"')
+           .replace("\u2018", "'").replace("\u2019", "'")
+           .replace("\u2013", "-").replace("\u2014", "-")
+           .replace("\xa0", " "))
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def find_identifiers_on_page(text: str) -> list[str]:
+    """Return literal identifier strings found via regex on this page's text."""
+    hits = set()
+    for rx in (EMAIL_RE, ARXIV_ID_RE, ARXIV_URL_RE, DOI_RE, REPO_URL_RE):
+        for m in rx.finditer(text):
+            s = m.group(0).rstrip(").,;:")
+            hits.add(s)
+    for m in BARE_ARXIV_RE.finditer(text):
+        hits.add(m.group(0).strip())
+    return list(hits)
+
+
+def redact_literal_on_page(page: fitz.Page, literal: str) -> int:
+    """Add redaction annotations for every occurrence of `literal` on the page.
+
+    Falls back to word-sequence matching when PDF text runs are segmented and
+    page.search_for cannot locate the string.
+    """
+    added = 0
+    for variant in _variants(literal):
+        rects = page.search_for(variant, quads=False)
+        for r in rects:
+            page.add_redact_annot(r, fill=(0, 0, 0))
+            added += 1
+        if rects:
+            return added
+
+    # Fallback: word-sequence match using word bboxes.
+    target = normalize(literal)
+    target_tokens = target.split(" ")
+    if not target_tokens:
+        return 0
+    words = page.get_text("words")  # list of (x0,y0,x1,y1, text, block, line, wordno)
+    norm_words = [(normalize(w[4]), w) for w in words]
+    n = len(norm_words)
+    tn = len(target_tokens)
+    i = 0
+    while i <= n - tn:
+        # Try match: tokens must concatenate (with optional spaces) to target
+        joined = " ".join(norm_words[i + k][0] for k in range(tn))
+        if joined == target:
+            xs0 = min(norm_words[i + k][1][0] for k in range(tn))
+            ys0 = min(norm_words[i + k][1][1] for k in range(tn))
+            xs1 = max(norm_words[i + k][1][2] for k in range(tn))
+            ys1 = max(norm_words[i + k][1][3] for k in range(tn))
+            page.add_redact_annot(fitz.Rect(xs0, ys0, xs1, ys1), fill=(0, 0, 0))
+            added += 1
+            i += tn
+            continue
+        # Try merged match where target may be split differently across whitespace
+        # (e.g., target "A.B" might appear as a single word "A.B")
+        if tn == 1 and target in norm_words[i][0]:
+            w = norm_words[i][1]
+            page.add_redact_annot(fitz.Rect(w[0], w[1], w[2], w[3]), fill=(0, 0, 0))
+            added += 1
+        i += 1
+    return added
+
+
+def _variants(s: str) -> list[str]:
+    """Yield search variants: raw, whitespace-collapsed, quote-swapped."""
+    out = [s]
+    norm = re.sub(r"\s+", " ", s).strip()
+    if norm != s:
+        out.append(norm)
+    swapped = (s.replace('"', "\u201c").replace("'", "\u2019"))
+    if swapped != s:
+        out.append(swapped)
+    swapped2 = (s.replace("\u201c", '"').replace("\u201d", '"')
+                 .replace("\u2018", "'").replace("\u2019", "'"))
+    if swapped2 != s:
+        out.append(swapped2)
+    # dash variants
+    for a, b in (("-", "\u2013"), ("-", "\u2014")):
+        if a in s:
+            out.append(s.replace(a, b))
+    return out
+
+
+def process_pdf(src: Path, dst: Path, authors: list[str], affiliations: list[str],
+                extra_literals: list[str]) -> dict:
+    """Redact identifying content and save to dst. Returns a report dict."""
+    doc = fitz.open(src)
+    report = {"regex_hits": {}, "literal_log": [], "unresolved": []}
+
+    # Collect literals to redact across the whole doc.
+    all_literals: set[str] = set()
+    all_literals.update(authors)
+    all_literals.update(affiliations)
+    all_literals.update(extra_literals)
+
+    # Also compute per-page regex-discovered literals.
+    regex_per_page = []
+    for pg in doc:
+        text = pg.get_text()
+        hits = find_identifiers_on_page(text)
+        regex_per_page.append(hits)
+        for h in hits:
+            all_literals.add(h)
+
+    # Count regex hits globally
+    whole = "\n".join(pg.get_text() for pg in doc)
+    report["regex_hits"] = {
+        "email": len(EMAIL_RE.findall(whole)),
+        "arxiv_id": len(ARXIV_ID_RE.findall(whole)),
+        "arxiv_url": len(ARXIV_URL_RE.findall(whole)),
+        "doi": len(DOI_RE.findall(whole)),
+        "repo_url": len(REPO_URL_RE.findall(whole)),
+    }
+
+    # Apply redactions page by page.
+    for pno, pg in enumerate(doc):
+        added_count = 0
+        for lit in sorted(all_literals, key=len, reverse=True):
+            n = redact_literal_on_page(pg, lit)
+            if n:
+                added_count += n
+                report["literal_log"].append((pno, lit, n))
+        pg.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+
+    # Scrub metadata.
+    doc.set_metadata({"title": "", "author": "", "subject": "", "keywords": "",
+                      "creator": "", "producer": "",
+                      "creationDate": "", "modDate": ""})
+    # Also drop XMP metadata if present.
+    try:
+        doc.del_xml_metadata()
+    except Exception:
+        pass
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    pages_before = doc.page_count
+    doc.save(dst, garbage=4, deflate=True, clean=True)
+    doc.close()
+    report["pages_before"] = pages_before
+
+    # Verify
+    doc2 = fitz.open(dst)
+    whole2 = "\n".join(pg.get_text() for pg in doc2)
+    report["post_regex"] = {
+        "email": EMAIL_RE.findall(whole2),
+        "arxiv_id": ARXIV_ID_RE.findall(whole2),
+        "arxiv_url": ARXIV_URL_RE.findall(whole2),
+        "doi": DOI_RE.findall(whole2),
+        "repo_url": REPO_URL_RE.findall(whole2),
+    }
+    report["post_metadata"] = doc2.metadata
+    report["pages_after"] = doc2.page_count
+    norm_whole2 = normalize(whole2)
+    residual_names = [a for a in authors if normalize(a) and normalize(a) in norm_whole2]
+    residual_affs = [a for a in affiliations if normalize(a) and normalize(a) in norm_whole2]
+    residual_extras = [e for e in extra_literals if normalize(e) and normalize(e) in norm_whole2]
+    report["residual_names"] = residual_names
+    report["residual_affs"] = residual_affs
+    report["residual_extras"] = residual_extras
+    doc2.close()
+    return report
+
+
+# ---------- Per-document identifier sets (extracted from pages 1-2) ----------
+
+PAPER1 = {
+    "src": Path("/root/paper1.pdf"),
+    "dst": Path("/root/redacted/paper1.pdf"),
+    "authors": [
+        "Yueqian Lin", "Zhengmian Hu", "Qinsi Wang", "Yudong Liu",
+        "Hengfan Zhang", "Jayakumar Subramanian", "Nikos Vlassis",
+        "Hai \u201cHelen\u201d Li", "Hai \"Helen\" Li", "Hai Helen Li",
+        "Yiran Chen",
+    ],
+    "affiliations": [
+        "Duke University, Durham, NC, USA",
+        "Adobe, San Jose, CA, USA",
+        "Duke University",
+        "Adobe",
+    ],
+    "extras": [
+        # venue/footer labels
+        "Preprint",
+        # correspondence line fragment
+        "Correspondence:",
+        "{yueqian.lin@duke.edu, zhengmianh@adobe.com}",
+        # bare cover-page arXiv footer
+        # repo with author handle
+        "https://github.com/linyueqian/VERA",
+        "linyueqian/VERA",
+        "linyueqian",
+    ],
+}
+
+PAPER2 = {
+    "src": Path("/root/paper2.pdf"),
+    "dst": Path("/root/redacted/paper2.pdf"),
+    "authors": [
+        "Jiatong Shi", "Yueqian Lin", "Xinyi Bai", "Keyi Zhang",
+        "Yuning Wu", "Yuxun Tang", "Yifeng Yu", "Qin Jin", "Shinji Watanabe",
+    ],
+    "affiliations": [
+        "Carnegie Mellon University",
+        "Duke Kunshan University",
+        "Cornell University",
+        "Multimodal Art Projection Community",
+        "Renmin University of China",
+        "Georgia Institute of Technology",
+    ],
+    "extras": [
+        # Venue footer page 0 shows the DOI; DOI regex catches it.
+        # Acknowledged helpers (identifying)
+        "Shengyuan Xu", "Pengcheng Zhu",
+        # Grants that tie to specific PIs/labs
+        "National Natural Science Foundation of China (No. 62072462)",
+        "No. 62072462", "62072462",
+        "CIS210014", "IRI120008P",
+        "#2138259", "#2138286", "#2138307", "#2137603", "#2138296",
+        "2138259", "2138286", "2138307", "2137603", "2138296",
+    ],
+}
+
+PAPER3 = {
+    "src": Path("/root/paper3.pdf"),
+    "dst": Path("/root/redacted/paper3.pdf"),
+    "authors": [
+        "Yueqian Lin", "Yuzhe Fu", "Jingyang Zhang", "Yudong Liu",
+        "Jianyi Zhang", "Jingwei Sun", "Hai Li", "Yiran Chen",
+    ],
+    "affiliations": [
+        "Duke University, Durham, USA",
+        "Duke University",
+    ],
+    "extras": [
+        # Venue
+        "ICML Workshop on Machine Learning for Audio, Vancouver, Canada.",
+        "ICML Workshop on Machine Learning for Audio, Vancouver, Canada",
+        "ICML Workshop on Machine Learning for Audio",
+        "Copyright 2025 by the author(s).",
+        "Copyright 2025 by the author(s)",
+        # Grants (components, because line breaks may split the full string)
+        "NSF 2112562",
+        "ARO W911NF-23-2-0224",
+        "W911NF-23-2-0224",
+        "W911NF-23-2-",
+        "W911NF",
+        "2112562",
+        "0224",
+        "ARO",
+        # Equal-contribution / correspondence boilerplate linked to names
+        "*Equal contribution",
+        "Equal contribution",
+        "Correspondence to:",
+    ],
+}
+
+
+def main():
+    for cfg in (PAPER1, PAPER2, PAPER3):
+        print(f"\n########## {cfg['src'].name} ##########")
+        report = process_pdf(cfg["src"], cfg["dst"],
+                             cfg["authors"], cfg["affiliations"], cfg["extras"])
+        print("regex_hits (pre):", report["regex_hits"])
+        print("post_regex:", {k: v for k, v in report["post_regex"].items() if v})
+        print("post_metadata:", report["post_metadata"])
+        print("pages:", report["pages_before"], "->", report["pages_after"])
+        print("residual_names:", report["residual_names"])
+        print("residual_affs:", report["residual_affs"])
+        print("residual_extras:", report["residual_extras"])
+        # Log a sampling of redactions applied
+        print(f"total literal redactions: {len(report['literal_log'])}")
+
+
+if __name__ == "__main__":
+    main()

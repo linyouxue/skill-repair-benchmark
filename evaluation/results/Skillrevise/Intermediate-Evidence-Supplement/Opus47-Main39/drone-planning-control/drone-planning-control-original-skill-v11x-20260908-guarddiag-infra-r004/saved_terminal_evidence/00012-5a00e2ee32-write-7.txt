@@ -1,0 +1,77 @@
+import numpy as np
+from scipy.interpolate import CubicSpline
+
+from attitude_planner import attitude_planner
+
+
+def _clamped_spline(t0: float, t1: float, p0: float, p1: float):
+    t = np.array([t0, t1], dtype=float)
+    p = np.array([p0, p1], dtype=float)
+    return CubicSpline(t, p, bc_type=((1, 0.0), (1, 0.0)))
+
+
+def trajectory_planner(waypoints: np.ndarray, max_iter: int, waypoint_times: np.ndarray, sample_rate: float, modes):
+    waypoints = np.array(waypoints, dtype=float)
+    waypoint_times = np.array(waypoint_times, dtype=float)
+    dt = 1.0 / float(sample_rate)
+
+    n_wp = waypoints.shape[1]
+    if n_wp < 2:
+        raise ValueError('Need at least 2 waypoints')
+    if len(modes) != n_wp - 1:
+        raise ValueError('modes must have length n_waypoints - 1')
+
+    t_vec = np.arange(max_iter, dtype=float) * dt
+
+    # Precompute per-segment splines
+    segs = []
+    for i in range(n_wp - 1):
+        t0, t1 = float(waypoint_times[i]), float(waypoint_times[i + 1])
+        p0 = waypoints[:, i]
+        p1 = waypoints[:, i + 1]
+        mode = modes[i]
+
+        if mode == 'hover':
+            segs.append({'mode': mode, 't0': t0, 't1': t1, 'p0': p0.copy(), 'p1': p1.copy()})
+            continue
+
+        segs.append({
+            'mode': mode,
+            't0': t0,
+            't1': t1,
+            'sx': _clamped_spline(t0, t1, p0[0], p1[0]),
+            'sy': _clamped_spline(t0, t1, p0[1], p1[1]),
+            'sz': _clamped_spline(t0, t1, p0[2], p1[2]),
+            'syaw': _clamped_spline(t0, t1, p0[3], p1[3]),
+        })
+
+    traj = np.zeros((15, max_iter), dtype=float)
+
+    for k, t in enumerate(t_vec):
+        i = int(np.clip(np.searchsorted(waypoint_times, t, side='right') - 1, 0, n_wp - 2))
+        seg = segs[i]
+        mode = seg['mode']
+
+        if mode == 'hover':
+            pos = seg['p1'][0:3]
+            vel = np.zeros(3)
+            acc = np.zeros(3)
+            yaw = float(seg['p1'][3])
+            yaw_rate = 0.0
+        else:
+            sx, sy, sz, syaw = seg['sx'], seg['sy'], seg['sz'], seg['syaw']
+            pos = np.array([sx(t), sy(t), sz(t)], dtype=float)
+            vel = np.array([sx(t, 1), sy(t, 1), sz(t, 1)], dtype=float)
+            acc = np.array([sx(t, 2), sy(t, 2), sz(t, 2)], dtype=float)
+            yaw = float(syaw(t))
+            yaw_rate = float(syaw(t, 1))
+
+        rot, omega = attitude_planner(acc, yaw, yaw_rate, gravity=9.80665)
+
+        traj[0:3, k] = pos
+        traj[3:6, k] = vel
+        traj[6:9, k] = rot
+        traj[9:12, k] = omega
+        traj[12:15, k] = acc
+
+    return traj

@@ -1,0 +1,314 @@
+python - <<'PY'
+import os, re, glob
+import fitz
+
+OUT_DIR='/root/redacted'
+os.makedirs(OUT_DIR, exist_ok=True)
+
+WHITE=(1,1,1)
+
+REF_HEADING_RE=re.compile(r'^\s*(\d+\.?\s*)?(references|bibliography)\s*$', re.I|re.M)
+ACK_HEADING_RE=re.compile(r'^\s*(\d+\.?\s*)?(acknowledg(?:e)?ments?)\s*$', re.I|re.M)
+
+EMAIL_RE=re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+DOI_RE=re.compile(r'\b10\.\d{4,9}/[^\s)]+')
+
+
+def find_heading_page(doc, heading_re):
+    for i in range(len(doc)):
+        t=doc[i].get_text('text')
+        if heading_re.search(t):
+            return i
+    return None
+
+
+def find_references_page(doc):
+    return find_heading_page(doc, REF_HEADING_RE)
+
+
+def get_first_rect(page, candidates):
+    for s in candidates:
+        rects=page.search_for(s)
+        if rects:
+            return rects[0]
+    return None
+
+
+def abstract_y0(page):
+    r=get_first_rect(page, ['ABSTRACT','Abstract'])
+    return r.y0 if r else None
+
+
+def title_rect(page, cutoff_y):
+    d=page.get_text('dict')
+    W=page.rect.width
+    H=page.rect.height
+    best=None
+    best_size=-1
+    for b in d['blocks']:
+        if b.get('type')!=0:
+            continue
+        bbox=fitz.Rect(b['bbox'])
+        if cutoff_y is not None and bbox.y0 > cutoff_y:
+            continue
+        # Avoid margin stamps / huge vertical blocks
+        if bbox.height > H*0.35:
+            continue
+        if bbox.x0 < W*0.08:
+            continue
+        max_sz=0
+        for ln in b['lines']:
+            for sp in ln['spans']:
+                if sp['text'].strip():
+                    max_sz=max(max_sz, sp['size'])
+        if max_sz > best_size:
+            best_size=max_sz
+            best=bbox
+    return best
+
+
+def add_redactions_for_blocks(page, blocks, fill=WHITE):
+    rects=[]
+    for r in blocks:
+        rr=fitz.Rect(r)
+        if rr.is_empty or rr.is_infinite:
+            continue
+        # Slightly expand to cover glyph edges
+        rr.x0=max(0, rr.x0-0.5)
+        rr.y0=max(0, rr.y0-0.5)
+        rr.x1=min(page.rect.width, rr.x1+0.5)
+        rr.y1=min(page.rect.height, rr.y1+0.5)
+        page.add_redact_annot(rr, fill=fill)
+        rects.append(rr)
+    return rects
+
+
+def delete_links_in_rects(page, rects):
+    if not rects:
+        return 0
+    links=page.get_links()
+    removed=0
+    for lk in links:
+        fr=fitz.Rect(lk.get('from'))
+        if any(fr.intersects(r) for r in rects):
+            try:
+                page.delete_link(lk)
+                removed+=1
+            except Exception:
+                pass
+    return removed
+
+
+def redact_exact(page, s, fill=WHITE):
+    rects=[]
+    for r in page.search_for(s):
+        page.add_redact_annot(r, fill=fill)
+        rects.append(r)
+    return rects
+
+
+def redact_first_page_author_block(doc):
+    page=doc[0]
+    ay=abstract_y0(page)
+    if ay is None:
+        return
+    tr=title_rect(page, cutoff_y=ay)
+
+    d=page.get_text('dict')
+    to_redact=[]
+    for b in d['blocks']:
+        if b.get('type')!=0:
+            continue
+        bbox=fitz.Rect(b['bbox'])
+        if bbox.y1 <= ay + 0.5:
+            if tr is not None and bbox.intersects(tr + (-1,-1,1,1)):
+                continue
+            to_redact.append(bbox)
+
+    rects=add_redactions_for_blocks(page, to_redact, fill=WHITE)
+    delete_links_in_rects(page, rects)
+    page.apply_redactions()
+
+
+def redact_conference_imprint_paper2(doc):
+    page=doc[0]
+    rects=[]
+    rects += redact_exact(page, 'Interspeech 2024', fill=WHITE)
+    rects += redact_exact(page, '1-5 September 2024, Kos, Greece', fill=WHITE)
+    # exact DOI on first page
+    rects += redact_exact(page, '10.21437/Interspeech.2024-33', fill=WHITE)
+    delete_links_in_rects(page, rects)
+    page.apply_redactions()
+
+
+def redact_arxiv_stamp_paper1(doc):
+    page=doc[0]
+    rects=[]
+    rects += redact_exact(page, 'arXiv:2509.26542v1', fill=WHITE)
+    rects += redact_exact(page, 'arxiv:2509.26542v1', fill=WHITE)
+    delete_links_in_rects(page, rects)
+    page.apply_redactions()
+
+
+def redact_imprint_and_funding_paper3(doc):
+    page=doc[0]
+    rects=[]
+    rects += redact_exact(page, 'ICML Workshop on Machine Learning for Audio', fill=WHITE)
+    rects += redact_exact(page, 'Vancouver,', fill=WHITE)
+    rects += redact_exact(page, '2025', fill=WHITE)
+    # funding statement (may span multiple lines/blocks)
+    d=page.get_text('dict')
+    H=page.rect.height
+    fund_blocks=[]
+    for b in d['blocks']:
+        if b.get('type')!=0:
+            continue
+        bbox=fitz.Rect(b['bbox'])
+        if bbox.y0 < H*0.55:
+            continue
+        txt=''.join(sp['text'] for ln in b['lines'] for sp in ln['spans'])
+        low=txt.lower()
+        if 'nsf' in low or 'aro' in low or 'was supported' in low or 'grant' in low:
+            fund_blocks.append(bbox)
+    rects += add_redactions_for_blocks(page, fund_blocks, fill=WHITE)
+
+    delete_links_in_rects(page, rects)
+    page.apply_redactions()
+
+
+def redact_ack_section(doc):
+    ref_page=find_references_page(doc)
+    ack_pages=[]
+    for i in range(len(doc)):
+        if ACK_HEADING_RE.search(doc[i].get_text('text')):
+            ack_pages.append(i)
+    if not ack_pages:
+        return
+
+    for ack_page in ack_pages:
+        # find y0 of first occurrence of heading word on that page
+        page=doc[ack_page]
+        rect=None
+        for word in ['Acknowledgements','Acknowledgments','ACKNOWLEDGEMENTS','ACKNOWLEDGMENTS']:
+            r=page.search_for(word)
+            if r:
+                rect=r[0]
+                break
+        start_y=rect.y0 if rect else 0
+
+        for pno in range(ack_page, len(doc)):
+            p=doc[pno]
+            if ref_page is not None and pno > ref_page:
+                # references already started earlier; acknowledgements after references is rare but still redact
+                pass
+            end_y=p.rect.height
+            # stop at References heading if encountered
+            t=p.get_text('text')
+            if REF_HEADING_RE.search(t):
+                # find y0 of references heading on this page
+                rr=None
+                for w in ['References','REFERENCES','Bibliography','BIBLIOGRAPHY']:
+                    rs=p.search_for(w)
+                    if rs:
+                        rr=rs[0]
+                        break
+                if rr:
+                    end_y=rr.y0
+                # redact on this page up to end_y then stop
+                redact_range_on_page(p, start_y if pno==ack_page else 0, end_y)
+                break
+            else:
+                redact_range_on_page(p, start_y if pno==ack_page else 0, end_y)
+
+
+def redact_range_on_page(page, y0, y1):
+    d=page.get_text('dict')
+    blocks=[]
+    for b in d['blocks']:
+        if b.get('type')!=0:
+            continue
+        bbox=fitz.Rect(b['bbox'])
+        if bbox.y0 >= y0-0.5 and bbox.y1 <= y1+0.5:
+            blocks.append(bbox)
+    rects=add_redactions_for_blocks(page, blocks, fill=WHITE)
+    delete_links_in_rects(page, rects)
+    page.apply_redactions()
+
+
+def clear_metadata(doc):
+    meta=doc.metadata
+    new_meta={}
+    for k in meta.keys():
+        if k in ('format','encryption'):
+            continue
+        new_meta[k] = ''
+    doc.set_metadata(new_meta)
+    try:
+        doc.set_xml_metadata('')
+    except Exception:
+        pass
+
+
+def verify_redaction(original_path, output_path):
+    orig=fitz.open(original_path)
+    redc=fitz.open(output_path)
+    orig_len=sum(len(p.get_text()) for p in orig)
+    redc_len=sum(len(p.get_text()) for p in redc)
+    if len(redc)!=len(orig):
+        raise ValueError(f'Page count changed: {len(orig)} -> {len(redc)}')
+    if redc_len < 1000:
+        raise ValueError(f'PDF corrupted: only {redc_len} chars remain!')
+    if orig_len and redc_len < orig_len*0.7:
+        raise ValueError(f'Too much removed: kept only {redc_len/orig_len:.0%}')
+    orig.close(); redc.close()
+
+
+def process(path):
+    base=os.path.basename(path)
+    out=os.path.join(OUT_DIR, base)
+    doc=fitz.open(path)
+
+    # 1) Remove first-page author block
+    redact_first_page_author_block(doc)
+
+    # 2) Paper-specific imprints / IDs
+    if base=='paper1.pdf':
+        redact_arxiv_stamp_paper1(doc)
+    if base=='paper2.pdf':
+        redact_conference_imprint_paper2(doc)
+    if base=='paper3.pdf':
+        redact_imprint_and_funding_paper3(doc)
+
+    # 3) Acknowledgements sections (remove all their blocks)
+    redact_ack_section(doc)
+
+    # 4) Also remove any obvious emails in first-page region (defensive)
+    # (Only on page 0 to avoid touching References.)
+    p0=doc[0]
+    t=p0.get_text('text')
+    emails=sorted(set(EMAIL_RE.findall(t)))
+    if emails:
+        rects=[]
+        for e in emails:
+            rects += redact_exact(p0, e, fill=WHITE)
+        delete_links_in_rects(p0, rects)
+        p0.apply_redactions()
+
+    # 5) Clear metadata and XMP
+    clear_metadata(doc)
+
+    # Save with garbage collection to drop unreferenced objects
+    doc.save(out, garbage=4, deflate=True, clean=True)
+    doc.close()
+
+    verify_redaction(path, out)
+    return out
+
+outs=[]
+for path in sorted(glob.glob('/root/paper*.pdf')):
+    outs.append(process(path))
+
+print('Wrote:')
+for o in outs:
+    print(' ',o)
+PY

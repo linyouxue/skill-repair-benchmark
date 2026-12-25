@@ -1,0 +1,188 @@
+import * as THREE from 'three';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const SRC = '/root/data/object.js';
+const OUT = '/root/output/object.obj';
+
+const mod = await import(pathToFileURL(SRC).href);
+if (typeof mod.createScene !== 'function') {
+  throw new Error('createScene export not found in ' + SRC);
+}
+
+const root = mod.createScene();
+if (!root || !root.isObject3D) {
+  throw new Error('createScene did not return an Object3D');
+}
+
+// Wrap and apply the single -90deg X rotation for Blender Z-up.
+const wrap = new THREE.Group();
+wrap.add(root);
+wrap.rotation.x = -Math.PI / 2;
+wrap.updateMatrixWorld(true);
+
+// Collect renderable entries, expanding InstancedMesh.
+const entries = [];
+
+wrap.traverse((node) => {
+  if (node.isInstancedMesh) {
+    const baseMat = node.matrixWorld;
+    const inst = new THREE.Matrix4();
+    for (let i = 0; i < node.count; i++) {
+      node.getMatrixAt(i, inst);
+      const world = new THREE.Matrix4().multiplyMatrices(baseMat, inst);
+      entries.push({
+        name: (node.name || 'instanced') + '_' + i,
+        geometry: node.geometry,
+        worldMatrix: world,
+      });
+    }
+  } else if (node.isMesh) {
+    entries.push({
+      name: node.name || 'mesh',
+      geometry: node.geometry,
+      worldMatrix: node.matrixWorld.clone(),
+    });
+  }
+});
+
+// Build OBJ manually to guarantee instance coverage.
+let out = '# Exported from ' + SRC + '\n';
+let vOffset = 0;
+let vnOffset = 0;
+let expectedVerts = 0;
+
+const bakedForVerify = [];
+
+for (const e of entries) {
+  let g = e.geometry.clone();
+  g.applyMatrix4(e.worldMatrix);
+  if (g.index) g = g.toNonIndexed();
+  if (!g.attributes.normal) g.computeVertexNormals();
+
+  const pos = g.attributes.position;
+  const nrm = g.attributes.normal;
+  const vCount = pos.count;
+  expectedVerts += vCount;
+
+  out += 'o ' + e.name + '\n';
+
+  for (let i = 0; i < vCount; i++) {
+    out += `v ${pos.getX(i)} ${pos.getY(i)} ${pos.getZ(i)}\n`;
+  }
+  for (let i = 0; i < nrm.count; i++) {
+    out += `vn ${nrm.getX(i)} ${nrm.getY(i)} ${nrm.getZ(i)}\n`;
+  }
+  // Non-indexed => every 3 consecutive verts form a triangle.
+  for (let i = 0; i < vCount; i += 3) {
+    const a = vOffset + i + 1;
+    const b = vOffset + i + 2;
+    const c = vOffset + i + 3;
+    const na = vnOffset + i + 1;
+    const nb = vnOffset + i + 2;
+    const nc = vnOffset + i + 3;
+    out += `f ${a}//${na} ${b}//${nb} ${c}//${nc}\n`;
+  }
+
+  bakedForVerify.push({ name: e.name, geom: g, worldMatrix: e.worldMatrix });
+  vOffset += vCount;
+  vnOffset += nrm.count;
+}
+
+fs.mkdirSync(path.dirname(OUT), { recursive: true });
+fs.writeFileSync(OUT, out);
+
+// -------- Verification --------
+const txt = fs.readFileSync(OUT, 'utf8');
+const stat = fs.statSync(OUT);
+if (stat.size === 0) throw new Error('Output file is empty');
+
+const groupCount = (txt.match(/^o /gm) || []).length;
+const vCountTotal = (txt.match(/^v /gm) || []).length;
+const fCountTotal = (txt.match(/^f /gm) || []).length;
+
+console.log(`Entries: ${entries.length}, Groups in OBJ: ${groupCount}`);
+console.log(`Expected vertices: ${expectedVerts}, Vertices in OBJ: ${vCountTotal}`);
+console.log(`Faces: ${fCountTotal}`);
+
+if (groupCount < entries.length) throw new Error('Group count mismatch');
+if (vCountTotal !== expectedVerts) throw new Error('Vertex count mismatch');
+if (fCountTotal === 0) throw new Error('No faces written');
+
+// Sample-vertex axis mapping check: pick one source vertex from the ORIGINAL
+// scene (pre-wrap), transform through node.matrixWorld then through the
+// -90deg X rotation; confirm it matches what we baked.
+// Note: we recompute matrixWorld on root *in its wrapped state* (wrap is the
+// parent and already had updateMatrixWorld called), so node.matrixWorld
+// below reflects the rotated world. We instead compute a reference by
+// rebuilding a fresh unrotated scene.
+const refRoot = (await import(pathToFileURL(SRC).href + '?v=2')).createScene();
+refRoot.updateMatrixWorld(true);
+const RX = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
+
+function findMeshByName(obj, nm) {
+  let hit = null;
+  obj.traverse((n) => { if (!hit && n.isMesh && n.name === nm) hit = n; });
+  return hit;
+}
+
+// Sample 1: globe_map_surface (a plain mesh)
+const globe = findMeshByName(refRoot, 'globe_map_surface');
+if (!globe) throw new Error('globe_map_surface not found for verification');
+{
+  const p = globe.geometry.attributes.position;
+  const v = new THREE.Vector3(p.getX(0), p.getY(0), p.getZ(0));
+  v.applyMatrix4(globe.matrixWorld);
+  const expected = v.clone().applyMatrix4(RX);
+
+  const entry = bakedForVerify.find((b) => b.name === 'globe_map_surface');
+  const bp = entry.geom.attributes.position;
+  const got = new THREE.Vector3(bp.getX(0), bp.getY(0), bp.getZ(0));
+  const d = got.clone().sub(expected).length();
+  console.log(`globe_map_surface v0 expected=${expected.toArray()} got=${got.toArray()} diff=${d}`);
+  if (d > 1e-4) throw new Error('globe_map_surface vertex mismatch');
+}
+
+// Sample 2: expanded instance axis_pins_instances_0
+const instEntry = bakedForVerify.find((b) => b.name === 'axis_pins_instances_0');
+if (!instEntry) throw new Error('axis pin instance 0 not baked');
+{
+  let axisInst = null;
+  refRoot.traverse((n) => { if (n.isInstancedMesh && n.name === 'axis_pins_instances') axisInst = n; });
+  if (!axisInst) throw new Error('axis_pins_instances not found');
+
+  const instMat = new THREE.Matrix4();
+  axisInst.getMatrixAt(0, instMat);
+  const combined = new THREE.Matrix4().multiplyMatrices(axisInst.matrixWorld, instMat);
+
+  const srcP = axisInst.geometry.attributes.position;
+  const v = new THREE.Vector3(srcP.getX(0), srcP.getY(0), srcP.getZ(0));
+  v.applyMatrix4(combined);
+  const expected = v.clone().applyMatrix4(RX);
+
+  const bp = instEntry.geom.attributes.position;
+  const got = new THREE.Vector3(bp.getX(0), bp.getY(0), bp.getZ(0));
+  const d = got.clone().sub(expected).length();
+  console.log(`axis_pin_0 v0 expected=${expected.toArray()} got=${got.toArray()} diff=${d}`);
+  if (d > 1e-4) throw new Error('axis pin instance 0 vertex mismatch');
+}
+
+// Sample 3: nameplate (inside nested scaled/rotated groups)
+const nameplate = findMeshByName(refRoot, 'nameplate');
+if (nameplate) {
+  const p = nameplate.geometry.attributes.position;
+  const v = new THREE.Vector3(p.getX(0), p.getY(0), p.getZ(0));
+  v.applyMatrix4(nameplate.matrixWorld);
+  const expected = v.clone().applyMatrix4(RX);
+
+  const entry = bakedForVerify.find((b) => b.name === 'nameplate');
+  const bp = entry.geom.attributes.position;
+  const got = new THREE.Vector3(bp.getX(0), bp.getY(0), bp.getZ(0));
+  const d = got.clone().sub(expected).length();
+  console.log(`nameplate v0 expected=${expected.toArray()} got=${got.toArray()} diff=${d}`);
+  if (d > 1e-4) throw new Error('nameplate vertex mismatch');
+}
+
+console.log(`OBJ verification OK: groups=${groupCount}, vertices=${vCountTotal}, faces=${fCountTotal}`);
+console.log('Wrote: ' + OUT);

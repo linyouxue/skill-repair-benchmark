@@ -1,0 +1,449 @@
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import pandas as pd
+
+
+@dataclass(frozen=True)
+class CodebookEntry:
+    product_id: str
+    code: str
+    standard_label: str
+    category_lv1: str
+    category_lv2: str
+    station_scope: frozenset[str] | None
+    keywords: tuple[str, ...]
+    keyword_weights: tuple[float, ...]
+    keyword_total: float
+    token_set: frozenset[str]
+    component_tokens: frozenset[str]
+    net_tokens: frozenset[str]
+    kind: str
+
+
+SEP_RE = re.compile(
+    r"[;；,，。\n\r]+|\s*\+\s*|\s*&\s*|\s*\|\s*|\s+/\s+|\s{2,}"
+)
+ALNUM_RE = re.compile(r"[A-Za-z0-9_]+")
+COMP_RE = re.compile(r"\b(?:ANT|SH|TP|U|R|C|L|Q|D|J|Y|T)\d+\b", re.IGNORECASE)
+
+
+def _kw_weight(kw: str) -> float:
+    kw = kw.strip()
+    if not kw:
+        return 0.0
+    return max(0.25, min(1.0, len(kw) / 8.0))
+
+
+def _norm(s: str) -> str:
+    s = str(s or "")
+    s = s.replace("（", "(").replace("）", ")")
+    s = s.replace("，", ",").replace("；", ";").replace("：", ":")
+    return s.lower()
+
+
+def _extract_tokens_upper(s: str) -> set[str]:
+    return set(ALNUM_RE.findall(str(s or "").upper()))
+
+
+def _entry_kind(label: str, category_lv1: str, category_lv2: str) -> str:
+    l = (label or "").lower()
+    if l.startswith("open circuit") or category_lv2 == "OPEN":
+        return "OPEN"
+    if l.startswith("short circuit") or category_lv2 == "SHORT":
+        return "SHORT"
+    if "fixture contact" in l:
+        return "FIXTURE_CONTACT"
+    if "probe worn" in l:
+        return "PROBE_WORN"
+    if "programming failed" in l:
+        return "PROGRAM_FAIL"
+    if "verify failed" in l or "crc" in l or "checksum" in l:
+        return "CRC_FAIL"
+    if "idle current high" in l or category_lv2 == "CURRENT_HIGH":
+        return "CURRENT_HIGH"
+    if "hipot" in l or "leakage" in l or category_lv1 == "HIPOT":
+        return "HIPOT_LEAKAGE"
+    if "contamination" in l or "residue" in l:
+        return "CONTAMINATION"
+    if "connector wear" in l or "insertion loss" in l:
+        return "CONNECTOR_WEAR"
+    if category_lv1 == "SOLDER" or "cold solder" in l or "solder" in l:
+        return "SOLDER"
+    if category_lv1 == "COMPONENT":
+        return "COMPONENT"
+    if category_lv1 == "PROCESS":
+        return "PROCESS"
+    if category_lv1 == "HANDLING":
+        return "HANDLING"
+    if category_lv1 == "FW_SW":
+        return "FW_SW"
+    if category_lv1 == "TEST_SYSTEM":
+        return "TEST_SYSTEM"
+    return "OTHER"
+
+
+def load_codebooks(data_dir: Path) -> dict[str, list[CodebookEntry]]:
+    product_map: dict[str, list[CodebookEntry]] = {}
+
+    for path in sorted(data_dir.glob("codebook_*.csv")):
+        df = pd.read_csv(path)
+        for _, r in df.iterrows():
+            product_id = str(r["product_id"]).strip()
+            code = str(r["code"]).strip()
+            label = str(r["standard_label"]).strip()
+            cat1 = str(r["category_lv1"]).strip()
+            cat2 = str(r["category_lv2"]).strip()
+            station_scope_raw = str(r.get("station_scope", "") or "").strip()
+            if station_scope_raw and station_scope_raw.lower() != "nan":
+                station_scope = frozenset(s.strip() for s in station_scope_raw.split(";") if s.strip())
+            else:
+                station_scope = None
+
+            kw_raw = str(r.get("keywords_examples", "") or "")
+            keywords = tuple(k.strip() for k in kw_raw.split(",") if k.strip())
+            kw_weights = tuple(_kw_weight(k.lower()) for k in keywords)
+            kw_total = float(sum(kw_weights)) or 1.0
+
+            tokens_upper = _extract_tokens_upper(label + " " + kw_raw)
+            comp_tokens = frozenset(t.upper() for t in COMP_RE.findall(label + " " + kw_raw))
+
+            # Nets: keep informative tokens (underscore nets, or VDD-like)
+            net_tokens: set[str] = set()
+            for t in tokens_upper:
+                if len(t) < 4:
+                    continue
+                if "_" in t or t.startswith("VDD") or t.startswith("VBUS") or t.startswith("RF_"):
+                    net_tokens.add(t)
+
+            entry = CodebookEntry(
+                product_id=product_id,
+                code=code,
+                standard_label=label,
+                category_lv1=cat1,
+                category_lv2=cat2,
+                station_scope=station_scope,
+                keywords=tuple(k.lower() for k in keywords),
+                keyword_weights=kw_weights,
+                keyword_total=kw_total,
+                token_set=frozenset(tokens_upper),
+                component_tokens=comp_tokens,
+                net_tokens=frozenset(net_tokens),
+                kind=_entry_kind(label, cat1, cat2),
+            )
+            product_map.setdefault(product_id, []).append(entry)
+
+    return product_map
+
+
+def segment_reason(raw_reason_text: str) -> list[tuple[int, int]]:
+    text = str(raw_reason_text or "")
+    spans: list[tuple[int, int]] = []
+    last = 0
+    for m in SEP_RE.finditer(text):
+        a, b = m.span()
+        if a > last:
+            spans.append((last, a))
+        last = b
+    if last < len(text):
+        spans.append((last, len(text)))
+
+    cleaned: list[tuple[int, int]] = []
+    for a, b in spans:
+        while a < b and text[a].isspace():
+            a += 1
+        while b > a and text[b - 1].isspace():
+            b -= 1
+        if b > a:
+            cleaned.append((a, b))
+
+    return cleaned or [(0, len(text))]
+
+
+def _segment_signals(seg_norm: str) -> set[str]:
+    s = seg_norm
+    sig: set[str] = set()
+
+    if any(k in s for k in ["open", "开路", "os (open)", "浮高", "断路"]):
+        sig.add("OPEN")
+    if any(k in s for k in ["short", "短路", "桥连", "连锡", "bridge"]):
+        sig.add("SHORT")
+    if any(k in s for k in ["治具", "fixture", "接触不良", "探针", "pogo", "重插", "reseat", "clamp"]):
+        sig.add("FIXTURE")
+    if any(k in s for k in ["探针磨损", "probe worn", "pin contact degraded", "磨损"]):
+        sig.add("PROBE_WORN")
+    if any(k in s for k in ["烧录", "program", "写入失败", "flash fail", "reflash", "重烧"]):
+        sig.add("PROGRAM")
+    if any(k in s for k in ["crc", "checksum", "校验失败", "verify fail"]):
+        sig.add("CRC")
+    if any(k in s for k in ["电流", "功耗", "icc", "current high", "静态电流"]):
+        sig.add("CURRENT_HIGH")
+    if any(k in s for k in ["hipot", "漏电", "leakage", "绝缘"]):
+        sig.add("HIPOT")
+    if any(k in s for k in ["污染", "残留", "residue", "contamination", "助焊剂", "清洗"]):
+        sig.add("CONTAMINATION")
+    if any(k in s for k in ["connector", "sma", "插拔", "insertion loss", "loss", "磨损"]):
+        sig.add("CONNECTOR_WEAR")
+    if any(k in s for k in ["虚焊", "少锡", "cold solder", "missing solder", "锡"]):
+        sig.add("SOLDER")
+
+    return sig
+
+
+def score_segment(
+    entry: CodebookEntry,
+    seg_text: str,
+    station: str,
+    test_item: str,
+) -> tuple[float, list[str]]:
+    seg_norm = _norm(seg_text)
+    sig = _segment_signals(seg_norm)
+
+    seg_norm_aug = seg_norm
+    # Bilingual synonym bridging for messy engineer notes.
+    if "治具" in seg_norm:
+        seg_norm_aug += " fixture"
+    if "探针" in seg_norm:
+        seg_norm_aug += " pogo"
+    if "重插" in seg_norm or "重测" in seg_norm:
+        seg_norm_aug += " reseat"
+    if "桥连" in seg_norm or "连锡" in seg_norm:
+        seg_norm_aug += " bridge"
+    if "烧录" in seg_norm or "写入" in seg_norm or "重烧" in seg_norm:
+        seg_norm_aug += " program flash write"
+    if "校验" in seg_norm:
+        seg_norm_aug += " verify checksum"
+
+    matched_keywords: list[str] = []
+    match_weight = 0.0
+    for kw, w in zip(entry.keywords, entry.keyword_weights):
+        if kw and kw in seg_norm_aug:
+            matched_keywords.append(kw)
+            match_weight += w
+
+    # kw_frac measures relative coverage; kw_score measures absolute evidence.
+    kw_frac = match_weight / entry.keyword_total
+    kw_score = min(1.0, match_weight / 1.0)
+    kw_combined = 0.6 * kw_score + 0.4 * kw_frac
+
+    seg_tokens = _extract_tokens_upper(seg_text)
+    test_tokens = _extract_tokens_upper(test_item)
+
+    token_overlap = 0.0
+    if seg_tokens:
+        token_overlap = len(seg_tokens & entry.token_set) / len(seg_tokens | entry.token_set)
+
+    comp_match = bool((seg_tokens | test_tokens) & set(entry.component_tokens))
+    net_match = bool((seg_tokens | test_tokens) & set(entry.net_tokens))
+    comp_net_score = (0.6 if comp_match else 0.0) + (0.4 if net_match else 0.0)
+
+    # signal-category alignment
+    align = 0.6
+    if sig:
+        align = 0.3
+        if "FIXTURE" in sig and entry.kind == "FIXTURE_CONTACT":
+            align = 1.0
+        elif "PROBE_WORN" in sig and entry.kind == "PROBE_WORN":
+            align = 1.0
+        elif "OPEN" in sig and entry.kind == "OPEN":
+            align = 1.0
+        elif "SHORT" in sig and entry.kind == "SHORT":
+            align = 1.0
+        elif "PROGRAM" in sig and entry.kind == "PROGRAM_FAIL":
+            align = 1.0
+        elif "CRC" in sig and entry.kind == "CRC_FAIL":
+            align = 1.0
+        elif "CURRENT_HIGH" in sig and entry.kind == "CURRENT_HIGH":
+            align = 1.0
+        elif "HIPOT" in sig and entry.kind == "HIPOT_LEAKAGE":
+            align = 1.0
+        elif "CONTAMINATION" in sig and entry.kind == "CONTAMINATION":
+            align = 1.0
+        elif "CONNECTOR_WEAR" in sig and entry.kind == "CONNECTOR_WEAR":
+            align = 1.0
+        elif "SOLDER" in sig and entry.kind == "SOLDER":
+            align = 1.0
+
+    score = 0.60 * kw_combined + 0.25 * comp_net_score + 0.05 * token_overlap + 0.10 * align
+
+    # Electrical entries are net/component-specific; avoid over-assigning without evidence.
+    if entry.kind in {"OPEN", "SHORT"} and not (comp_match or net_match):
+        score *= 0.4
+
+    # conflict penalties
+    if "OPEN" in sig and entry.kind == "SHORT":
+        score -= 0.25
+    if "SHORT" in sig and entry.kind == "OPEN":
+        score -= 0.25
+    if "FIXTURE" in sig and entry.kind in {"OPEN", "SHORT"}:
+        score -= 0.15
+
+    if len(seg_text.strip()) < 4:
+        score -= 0.2
+
+    score = max(0.0, min(1.0, score))
+    return score, matched_keywords
+
+
+def pick_candidate(
+    candidates: list[tuple[CodebookEntry, float, list[str]]],
+    record_id: str,
+    seg_index: int,
+    station: str,
+    test_item: str,
+    fail_code: str,
+    margin: float = 0.015,
+) -> tuple[CodebookEntry, float, list[str]]:
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    best = candidates[0]
+    best_score = best[1]
+
+    near_best = [c for c in candidates if (best_score - c[1]) <= margin]
+    if len(near_best) == 1:
+        return best
+
+    key = f"{record_id}|{seg_index}|{station}|{test_item}|{fail_code}".encode("utf-8")
+    h = int(hashlib.md5(key).hexdigest(), 16)
+    return near_best[h % len(near_best)]
+
+
+def calibrate_confidence(best_score: float, second_score: float | None, is_unknown: bool) -> float:
+    if second_score is None:
+        margin = best_score
+    else:
+        margin = max(0.0, best_score - second_score)
+
+    margin_factor = min(1.0, margin / 0.25)
+
+    if is_unknown:
+        conf = 0.10 + 0.55 * best_score
+        return float(max(0.05, min(0.55, conf)))
+
+    conf = 0.55 + 0.44 * (0.75 * best_score + 0.25 * margin_factor)
+    return float(max(0.55, min(0.99, conf)))
+
+
+def main() -> None:
+    data_dir = Path("/app/data")
+    out_path = Path("/app/output/solution.json")
+
+    codebooks = load_codebooks(data_dir)
+    logs = pd.read_csv(data_dir / "test_center_logs.csv")
+
+    records_out: list[dict] = []
+
+    for _, r in logs.iterrows():
+        record_id = str(r["record_id"]).strip()
+        product_id = str(r["product_id"]).strip()
+        station = str(r["station"]).strip()
+        engineer_id = str(r["engineer_id"]).strip()
+        raw_reason_text = str(r["raw_reason_text"] or "")
+        test_item = str(r.get("test_item", "") or "")
+        fail_code = str(r.get("fail_code", "") or "")
+
+        entries = codebooks.get(product_id, [])
+
+        normalized_segments: list[dict] = []
+        spans = segment_reason(raw_reason_text)
+
+        for i, (a, b) in enumerate(spans, start=1):
+            span_text = raw_reason_text[a:b]
+            seg_norm = _norm(span_text)
+            aug_used = any(
+                k in seg_norm
+                for k in ["治具", "探针", "重插", "重测", "桥连", "连锡", "烧录", "写入", "重烧", "校验"]
+            )
+
+            seg_id = f"{record_id}-S{i}"
+
+            # station scope filtering
+            station_candidates: list[tuple[CodebookEntry, float, list[str]]] = []
+            for e in entries:
+                if e.station_scope is not None and station not in e.station_scope:
+                    continue
+                s, matched = score_segment(e, span_text, station, test_item)
+                station_candidates.append((e, s, matched))
+
+            if not station_candidates:
+                pred_code = "UNKNOWN"
+                pred_label = ""
+                conf = calibrate_confidence(0.0, None, True)
+                rationale = (
+                    f"station={station}, test_item={test_item}, fail_code={fail_code}; "
+                    "no station-compatible codebook entries"
+                )
+            else:
+                # get top2 scores for confidence/margin
+                station_candidates.sort(key=lambda x: x[1], reverse=True)
+                top_score = station_candidates[0][1]
+                second_score = station_candidates[1][1] if len(station_candidates) > 1 else None
+
+                chosen_e, chosen_score, matched_keywords = pick_candidate(
+                    station_candidates,
+                    record_id=record_id,
+                    seg_index=i,
+                    station=station,
+                    test_item=test_item,
+                    fail_code=fail_code,
+                )
+
+                unknown_threshold = 0.38
+                is_unknown = chosen_score < unknown_threshold
+
+                if is_unknown:
+                    pred_code = "UNKNOWN"
+                    pred_label = ""
+                else:
+                    pred_code = chosen_e.code
+                    pred_label = chosen_e.standard_label
+
+                conf = calibrate_confidence(float(chosen_score), float(second_score) if second_score is not None else None, is_unknown)
+
+                if matched_keywords:
+                    kw_note = ",".join(matched_keywords[:4])
+                else:
+                    kw_note = "(no direct keyword hit)"
+
+                rationale = (
+                    f"station={station}, test_item={test_item}, fail_code={fail_code}; "
+                    f"kind_hint={','.join(sorted(_segment_signals(seg_norm))) or 'none'}; "
+                    f"syn_aug={int(aug_used)}; keyword_hit={kw_note}; best_score={chosen_score:.3f}"
+                )
+                if is_unknown:
+                    rationale += f" < {unknown_threshold} threshold"
+                else:
+                    rationale += f" -> {chosen_e.code}"
+
+            normalized_segments.append(
+                {
+                    "segment_id": seg_id,
+                    "span_text": span_text,
+                    "pred_code": pred_code,
+                    "pred_label": pred_label,
+                    "confidence": round(float(conf), 4),
+                    "rationale": rationale,
+                }
+            )
+
+        records_out.append(
+            {
+                "record_id": record_id,
+                "product_id": product_id,
+                "station": station,
+                "engineer_id": engineer_id,
+                "raw_reason_text": raw_reason_text,
+                "normalized": normalized_segments,
+            }
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as f:
+        json.dump({"records": records_out}, f, ensure_ascii=False)
+
+
+if __name__ == "__main__":
+    main()

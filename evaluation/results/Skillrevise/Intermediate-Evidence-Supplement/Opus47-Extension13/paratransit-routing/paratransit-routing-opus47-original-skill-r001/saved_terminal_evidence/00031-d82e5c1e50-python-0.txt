@@ -1,0 +1,85 @@
+import json, csv, numpy as np
+
+with open('/root/instance_config.json') as f:
+    cfg = json.load(f)
+with open('/root/requests.json') as f:
+    passengers = json.load(f)
+with open('/root/t_matrix.csv') as f:
+    matrix = np.array([[int(c) for c in row] for row in csv.reader(f)])
+with open('/root/report.json') as f:
+    report = json.load(f)
+
+n = cfg['nb_trips']
+cap = cfg['vehicle_capacity']
+tww = cfg['time_window_width']
+HORIZON = 1320
+
+trips = []
+groups = {}
+for p in passengers:
+    grp = []
+    for t in p['trips']:
+        i = len(trips)
+        trips.append(t)
+        grp.append(i)
+    groups[p['passenger_id']] = grp
+
+def check_route(route):
+    seq = route['node_sequence']
+    st = route['start_time']
+    errors = []
+    if seq[0] != 0: errors.append('start not 0')
+    if seq[-1] != 2*n+1: errors.append('end not 2n+1')
+    if st not in range(300, 841, 60): errors.append(f'bad start {st}')
+    t = st; load = 0; prev = 0; prev_svc = 0
+    pickups = set(); dropoffs = set()
+    for k, node in enumerate(seq):
+        if k == 0: continue
+        travel = int(matrix[prev, node])
+        if travel < 0: errors.append(f'neg arc {prev}->{node}')
+        arrival = t + prev_svc + travel
+        if node == 2*n+1:
+            if arrival > HORIZON: errors.append(f'end late {arrival}')
+            if arrival - st > 480: errors.append(f'span {arrival-st}')
+            if load != 0: errors.append(f'end load {load}')
+            continue
+        if 1 <= node <= n:
+            ti = node - 1; tr = trips[ti]
+            ea = tr['expected_arrival_time']
+            direct = int(matrix[node, n+node])
+            if direct < 0: direct = 0
+            lo, hi = ea - tww - direct, ea - direct
+            if arrival > hi: errors.append(f'pickup late {node} {arrival}>{hi}')
+            if arrival < lo: arrival = lo
+            pickups.add(ti); load += tr['passenger_count']; svc = tr['pickup_service_time']
+        else:
+            ti = node - n - 1; tr = trips[ti]
+            ea = tr['expected_arrival_time']
+            lo, hi = ea - tww, ea
+            if arrival > hi: errors.append(f'dropoff late {node} {arrival}>{hi}')
+            if arrival < lo: arrival = lo
+            if ti not in pickups: errors.append(f'dropoff before pickup {ti}')
+            dropoffs.add(ti); load -= tr['passenger_count']; svc = tr['dropoff_service_time']
+        if load < 0 or load > cap: errors.append(f'cap {load}')
+        t = arrival; prev_svc = svc; prev = node
+    return errors, pickups & dropoffs
+
+all_served = set()
+all_errs = []
+for r in report['routes']:
+    e, s = check_route(r)
+    all_served |= s
+    if e: all_errs.append((r['vehicle_id'], e))
+
+partial = []
+for pid, grp in groups.items():
+    inn = [t for t in grp if t in all_served]
+    if 0 < len(inn) < len(grp):
+        partial.append((pid, len(inn), len(grp)))
+
+print(f'routes: {len(report["routes"])}')
+print(f'served trips: {len(all_served)}')
+print(f'partial groups: {len(partial)}')
+print(f'per-route errors: {len(all_errs)}')
+if all_errs: print(all_errs[:5])
+if partial: print(partial[:5])

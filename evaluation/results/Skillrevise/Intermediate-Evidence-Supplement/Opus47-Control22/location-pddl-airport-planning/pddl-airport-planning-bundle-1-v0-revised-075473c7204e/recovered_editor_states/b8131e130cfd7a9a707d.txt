@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Solve PDDL airport tasks listed in problem.json using pyperplan."""
+import json
+import os
+import re
+import subprocess
+import sys
+
+
+COMMENT_RE = re.compile(r";.*")
+
+
+def strip_comments(text: str) -> str:
+    return "\n".join(COMMENT_RE.sub("", line) for line in text.splitlines())
+
+
+def parse_action_schema(domain_text: str):
+    """Return dict: action_name_lower -> (original_name, arity)."""
+    text = strip_comments(domain_text)
+    schema = {}
+    for match in re.finditer(r"\(:action\s+([A-Za-z0-9_\-]+)\s+:parameters\s*\(([^)]*)\)", text):
+        name = match.group(1)
+        params = match.group(2).strip()
+        if not params:
+            arity = 0
+        else:
+            tokens = params.split()
+            arity = sum(1 for t in tokens if t.startswith("?"))
+        schema[name.lower()] = (name, arity)
+    return schema
+
+
+def parse_object_set(domain_text: str, problem_text: str):
+    """Return dict: lowercase name -> original name for all declared objects/constants."""
+    objs = {}
+    for text, section in [(domain_text, ":constants"), (problem_text, ":objects")]:
+        clean = strip_comments(text)
+        m = re.search(rf"\({section}\s*(.*?)\)", clean, re.DOTALL)
+        if not m:
+            continue
+        body = m.group(1)
+        # body may contain items separated by '-' type declarations; we only need names
+        # Replace type separators with spaces: tokens starting at '-' then one token are types
+        tokens = body.split()
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-":
+                i += 2  # skip "-" and the type
+                continue
+            objs[tok.lower()] = tok
+            i += 1
+    return objs
+
+
+def run_pyperplan(domain_path: str, problem_path: str) -> str:
+    soln_path = problem_path + ".soln"
+    if os.path.exists(soln_path):
+        os.remove(soln_path)
+    cmd = ["pyperplan", "-s", "astar", "-H", "hff", domain_path, problem_path]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if not os.path.exists(soln_path):
+        raise RuntimeError(
+            f"pyperplan produced no solution for {problem_path}\n"
+            f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        )
+    return soln_path
+
+
+def normalize_line(raw: str, schema, objects):
+    """Convert '(action_name arg1 arg2 ...)' -> 'OrigName(OrigArg1, OrigArg2, ...)'."""
+    line = raw.strip()
+    if not line:
+        return None
+    if not (line.startswith("(") and line.endswith(")")):
+        raise ValueError(f"Unexpected line format: {raw!r}")
+    inner = line[1:-1].strip()
+    tokens = inner.split()
+    if not tokens:
+        raise ValueError(f"Empty action: {raw!r}")
+    name_lower = tokens[0].lower()
+    if name_lower not in schema:
+        raise ValueError(f"Unknown action {tokens[0]!r} not in domain schema")
+    orig_name, arity = schema[name_lower]
+    args = tokens[1:]
+    if len(args) != arity:
+        raise ValueError(
+            f"Arity mismatch for {orig_name}: expected {arity}, got {len(args)} ({raw!r})"
+        )
+    resolved_args = []
+    for a in args:
+        key = a.lower()
+        if key not in objects:
+            raise ValueError(f"Unknown object {a!r} in line {raw!r}")
+        resolved_args.append(objects[key])
+    return f"{orig_name}({', '.join(resolved_args)})"
+
+
+def solve_task(task):
+    base = os.path.dirname(os.path.abspath("problem.json"))
+    domain_path = os.path.join(base, task["domain"])
+    problem_path = os.path.join(base, task["problem"])
+    plan_output = os.path.join(base, task["plan_output"])
+
+    with open(domain_path) as f:
+        domain_text = f.read()
+    with open(problem_path) as f:
+        problem_text = f.read()
+
+    schema = parse_action_schema(domain_text)
+    objects = parse_object_set(domain_text, problem_text)
+
+    soln_path = run_pyperplan(domain_path, problem_path)
+    with open(soln_path) as f:
+        soln_lines = f.readlines()
+
+    normalized = []
+    for raw in soln_lines:
+        if not raw.strip():
+            continue
+        normalized.append(normalize_line(raw, schema, objects))
+
+    os.makedirs(os.path.dirname(plan_output) or ".", exist_ok=True)
+    with open(plan_output, "w") as f:
+        f.write("\n".join(normalized))
+        if normalized:
+            f.write("\n")
+
+    # Reload-and-assert
+    line_re = re.compile(r"^[A-Za-z0-9_\-]+\(([^()]*)\)$")
+    with open(plan_output) as f:
+        for ln in f:
+            s = ln.strip()
+            if not s:
+                continue
+            m = line_re.match(s)
+            if not m:
+                raise AssertionError(f"Malformed line in {plan_output}: {s!r}")
+            name = s.split("(", 1)[0]
+            if name.lower() not in schema:
+                raise AssertionError(f"Unknown action in output: {name}")
+            inside = m.group(1).strip()
+            parts = [p.strip() for p in inside.split(",")] if inside else []
+            if len(parts) != schema[name.lower()][1]:
+                raise AssertionError(f"Arity mismatch on write-back: {s!r}")
+            for p in parts:
+                if p.lower() not in objects:
+                    raise AssertionError(f"Unknown arg {p!r} on write-back: {s!r}")
+    print(f"[OK] {task['id']}: wrote {len(normalized)} actions to {plan_output}")
+
+
+def main():
+    with open("problem.json") as f:
+        tasks = json.load(f)
+    failures = []
+    for task in tasks:
+        try:
+            solve_task(task)
+        except Exception as e:
+            failures.append((task["id"], str(e)))
+            print(f"[FAIL] {task['id']}: {e}", file=sys.stderr)
+    if failures:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

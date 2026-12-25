@@ -1,0 +1,172 @@
+import wave, math, json
+import numpy as np
+
+video_duration=600.004626  # from ffprobe earlier
+wav_path='/root/audio.wav'
+
+# --- Opening detection via 1s modulation (CV of 20ms energies) ---
+open_search_max_s=180
+cv_thr=0.45
+cv_consecutive=3
+frame_s=0.02
+
+with wave.open(wav_path,'rb') as w:
+    sr=w.getframerate()
+    raw=w.readframes(w.getnframes())
+
+x=np.frombuffer(raw,dtype=np.int16).astype(np.float32)/32768.0
+
+sec_n=sr
+frame_n=max(1,int(sr*frame_s))
+
+cv=[]
+sec_count=min(int(len(x)/sec_n), int(video_duration))
+sec_count=min(sec_count, open_search_max_s)
+for t in range(sec_count):
+    seg=x[t*sec_n:(t+1)*sec_n]
+    if len(seg)<sec_n:
+        break
+    usable=(len(seg)//frame_n)*frame_n
+    if usable < frame_n:
+        cv.append(0.0)
+        continue
+    frames=seg[:usable].reshape(-1, frame_n)
+    fe=np.sqrt(np.mean(frames*frames, axis=1))
+    m=float(fe.mean()); s=float(fe.std())
+    cv.append(s/(m+1e-9))
+
+opening_end=0.0
+cons=0
+for t,v in enumerate(cv):
+    if v>=cv_thr:
+        cons += 1
+    else:
+        cons = 0
+    if cons>=cv_consecutive:
+        opening_end=float(t-(cv_consecutive-1))
+        break
+
+# Safety clamps
+if opening_end < 3.0:
+    opening_end = 0.0
+opening_end = float(min(opening_end, open_search_max_s, video_duration))
+
+# --- Pause detection via 0.5s RMS energies ---
+win_s=0.5
+min_pause_s=2.0
+lookback_s=30.0
+threshold_ratio=0.50
+
+win_n=int(sr*win_s)
+if win_n<=0:
+    raise SystemExit('bad window')
+
+# compute per-window RMS energy
+ener=[]
+for i in range(0, len(x), win_n):
+    c=x[i:i+win_n]
+    if len(c)==0:
+        break
+    ener.append(float(math.sqrt(float(np.mean(c*c)))))
+ener=np.array(ener, dtype=np.float32)
+
+p15=float(np.percentile(ener, 15))
+abs_gate=p15
+lookback_w=max(10, int(lookback_s/win_s))
+start_w=int(opening_end/win_s)
+
+is_pause=np.zeros(len(ener), dtype=bool)
+for i in range(max(1,start_w), len(ener)):
+    hist=ener[max(start_w, i-lookback_w):i]
+    if len(hist)<5:
+        continue
+    base=float(np.median(hist))
+    if float(ener[i]) < base*threshold_ratio and float(ener[i]) < abs_gate:
+        is_pause[i]=True
+
+segments=[]
+# opening segment
+if opening_end>0:
+    segments.append({'start':0.0,'end':opening_end,'duration':opening_end})
+
+# group pauses
+i=start_w
+while i < len(ener):
+    if not is_pause[i]:
+        i+=1
+        continue
+    j=i
+    while j < len(ener) and is_pause[j]:
+        j+=1
+    st=i*win_s
+    en=j*win_s
+    # clamp
+    st=max(st, opening_end)
+    en=min(en, video_duration)
+    if en-st >= min_pause_s:
+        segments.append({'start':float(st), 'end':float(en), 'duration':float(en-st)})
+    i=j
+
+# sort & merge overlaps/adjacent
+segments=sorted(segments, key=lambda s: s['start'])
+merged=[]
+for s in segments:
+    if not merged:
+        merged.append(s)
+        continue
+    prev=merged[-1]
+    if s['start'] <= prev['end'] + 0.05:
+        prev['end']=max(prev['end'], s['end'])
+        prev['duration']=prev['end']-prev['start']
+    else:
+        merged.append(s)
+segments=merged
+
+# final sanitize
+clean=[]
+last_end=-1.0
+for s in segments:
+    st=float(max(0.0, min(s['start'], video_duration)))
+    en=float(max(0.0, min(s['end'], video_duration)))
+    if en <= st + 1e-6:
+        continue
+    if st < last_end - 1e-6:
+        st=last_end
+    if en <= st + 1e-6:
+        continue
+    clean.append({'start':st,'end':en,'duration':en-st})
+    last_end=en
+segments=clean
+
+out={
+  'segments':segments,
+  'total_segments':len(segments),
+  'total_duration_seconds':float(sum(s['duration'] for s in segments)),
+  'parameters':{
+    'opening_detection':{
+      'method':'cv_20ms_within_1s',
+      'cv_threshold':cv_thr,
+      'consecutive_seconds':cv_consecutive,
+      'frame_seconds':frame_s,
+      'search_max_seconds':open_search_max_s
+    },
+    'pause_detection':{
+      'window_seconds':win_s,
+      'min_pause_seconds':min_pause_s,
+      'lookback_seconds':lookback_s,
+      'threshold_ratio':threshold_ratio,
+      'abs_gate_p15':p15
+    },
+    'opening_end_seconds':opening_end,
+    'video_duration_seconds':video_duration
+  }
+}
+
+with open('/root/segments_removed.json','w') as f:
+    json.dump(out,f,indent=2)
+
+print('opening_end_seconds', opening_end)
+print('pause_abs_gate_p15', round(p15,6))
+print('total_segments', out['total_segments'])
+print('removed_seconds', round(out['total_duration_seconds'],3))
+print('first_segments', segments[:5])
