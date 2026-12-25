@@ -1,5 +1,7 @@
 # 通知要求的本机过程补档：GPT控制19条件、Opus旧14题
 
+> 上传完整性已复核：[全部文件下载校验与CI状态说明](UPLOAD_COMPLETION.md)。截图中的红叉不是漏传提示。
+
 本包按《通知_张潇予.md》补交**已存在的原始材料**。不是新实验、不重跑、不重新评分。原发布目录、正式分数、Original Skill和冻结源码保持不变。主分支基线固定为`834519e16faac300822f66435384ffdcb3cffff0`。
 
 ## 本次补了什么
@@ -29,10 +31,10 @@
 ## 历史分支与未补齐内容
 
 1. 原目录中断、重试、未采用/无效尝试照实留存，**仅作为隔离的历史补充证据，不计为新增有效结果，不作为已验收的训练数据**。113轮检查只指原final_summary与公开canonical audit指定的修复轮，不能用来替未采用分支认证。
-2. **Druid S1–S5、Syzkaller S1–S3**：用户报告另一台VM已找到，并已匹配正式终态摘要；因此“全局只有S0/旧S2”的描述已过时。本机连接的VM没有对应`/home/skillgrad/experiments/...`目录，本PR未导出这些新发现原件，不声称已经补传。[GPT主整题上次补档PR147](https://github.com/linyouxue/skill-repair-benchmark/pull/147)独立保留。
+2. **Druid S1–S5、Syzkaller S1–S3已上传完成**：精确原件已补入[PR147的两题补充目录](https://github.com/linyouxue/skill-repair-benchmark/tree/1329e85a5acc1911a0fad73f546fff28b5125fbc/evaluation/results/SkillGrad/main31_process_evidence_20261222/recovered_two_task_chains)。本PR只关联、不重复上传；之前“另一VM待导出”的说明已过时。
 3. **Seismic S1–S2**：用户同样报告另一VM已找到；本机原Opus目录只有部分基线材料。本包不将其算作第15条完整链，更不拿其它模型/任务代替。
 4. **独立最终交付物**只索引实际保留文件，不从轨迹重造。没有附件不自动证明当时未产出，也不因缺件修改成绩。每题完整交付需求仍需按[终态附件索引](terminal_artifacts.json)逐项确认。
-5. 本机小票6份大型多模态原始LLM日志未在此包重复封存，准确路径/大小在[EXCLUSIONS.json](EXCLUSIONS.json)。正式采纳运行的完整LLM已有Release入口；本包补了当前GitHub链接，未声称新上传所有小票原始尝试。
+5. 本机小票6份大型多模态原始LLM日志未在此包重复封存，因为这6个run均已有Release归档。现已逐run关联归档URL、大小及公开SHA256，见[JPG_EXISTING_RELEASE_MAP.json](JPG_EXISTING_RELEASE_MAP.json)；原排除登记保留在[EXCLUSIONS.json](EXCLUSIONS.json)。不是六份日志未上传到任何位置，也不新增实验次数。
 6. Google Auto迁移交接包属于准备材料，含平台依赖、镜像及组织者评测资产，本次没有把它冒充已完成的八槽结果上传；不启动其运行脚本、不补实验或补评分。
 
 完整对应见[GAPS.json](GAPS.json)、[notice_upload_status.json](notice_upload_status.json)。本次不扩大Opus新增14题已获接受部分的追查范围。
