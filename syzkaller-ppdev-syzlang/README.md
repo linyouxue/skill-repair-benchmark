@@ -23,6 +23,10 @@
 
 五轮原生 MMG2Skill Analyzer/Refiner 修复训练正确数为 102、38、0、101、0 / 105，冻结最早第 1 轮提交。冻结版四组各三次联跑共 **12/12 次有效**；三个泛化组等权平均 **50.04%**，Baseline 为 **72.61%**，平均增益 **-22.57 个百分点**；三组并计 **557/1089（51.15%）**，Baseline 为 795/1089（73.00%）；提高的组为 `group_03`（1/3）。详见 [MMG2Skill 冻结版](result/mmg2skill-gpt5.2/README.md)、[五轮修复证据](result/mmg2skill-gpt5.2/evidence/repair/README.md) 与 [泛化测试](evaluation/results/methods/mmg2skill-gpt5.2/README.md)。
 
+## Manual R5 开发复测
+
+用户指定冻结 R5，四组各三次联合运行，共 **12/12 次有效**。三个开发组等权均值 **99.12%**，Baseline 72.61%，差 **+26.51 个百分点**。三个开发组并计 **1079/1089（99.08%）**。开发组曾参与 Skill 调整和选版，结果按开发复测报告。 [Manual R5 记录](evaluation/results/methods/manual/README.md)
+
 ## 数据与评分
 
 [诊断索引](diagnosis/index.json)列出三种设备各自的题面、轨迹正文摘录和交付清单。[划分清单](evaluation/splits.json)固定训练组、三条修复记录及测试顺序。[导出说明](evaluation/README.md)给出整组修复材料和整组题单的入口。[来源说明](source/README.md)记录 Linux 资料和上游参考值。`task.md`、`environment/` 和根目录 `verifier/` 保存 SkillsBench 并口来源题及其环境说明。
