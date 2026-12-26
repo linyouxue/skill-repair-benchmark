@@ -92,3 +92,8 @@ python restore.py /path/to/new-one-task --lane opus15 --condition paper-anonymiz
 | opus15 | `reserves-at-risk-calc` | S5 / 0.0 | 5 |
 | opus15 | `shock-analysis-supply` | S5 / 0.0 | 5 |
 | opus15 | `video-silence-remover` | S5 / 0.0 | 5 |
+
+
+## 原VM Seismic补档（本次新增）
+
+此前Seismic仅基线是原主机范围的历史记录；现已从skillgrad-new核验并导出Opus S1/S2完整留存链及3个Patch0隔离目录，见[补充说明](seismic_opus_s1_s2/README.md)。Opus原15题过程覆盖由14题62轮扩为15题64轮，GPT控制51轮及其余内容不改。仍缺独立输出/原始patch的情况见补充GAPS。
