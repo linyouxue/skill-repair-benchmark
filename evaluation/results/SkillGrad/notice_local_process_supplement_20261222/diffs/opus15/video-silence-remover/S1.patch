@@ -1,0 +1,240 @@
+--- before/pause-detector/SKILL.md
++++ after/pause-detector/SKILL.md
+@@ -65,15 +65,25 @@
+ 
+ ## Example
+ 
++`--start-time` must come from a **verified** opening boundary, not a raw
++silence-detector output. Over-trimmed openings propagate here as a
++starting cursor set too deep into real content, so pauses in the first
++few minutes are silently missed.
++
+ ```bash
+-# Detect pauses after opening (start at 221s)
++# Only after silence-detector output has passed the plausibility checks
++# in silence-detector/references/verify-opening-boundary.md:
++START=$(python3 -c "import json; print(json.load(open('silence.json'))['segments'][0]['end'])")
++
+ python3 /root/.claude/skills/pause-detector/scripts/detect_pauses.py \
+     --energies energies.json \
+-    --start-time 221 \
++    --start-time "$START" \
+     --output pauses.json
++```
+ 
+-# Result: Found 11 pauses totaling 28 seconds
+-```
++If the silence-detector output has not been verified, pass
++`--start-time 0` and let downstream combination handle the overlap
++rather than committing to an unverified cut here.
+ 
+ ## Parameters Tuning
+ 
+@@ -86,5 +96,6 @@
+ ## Notes
+ 
+ - Requires energy data from energy-calculator skill
+-- Use --start-time to skip detected opening
++- Use `--start-time` to skip detected opening **only after** the opening
++  boundary has passed silence-detector's verification procedure
+ - Local threshold adapts to varying speaker volume
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -59,17 +59,40 @@
+ - Python 3.11+
+ - numpy
+ 
+-## Example
++## Verify Opening Boundary Before Downstream Use
+ 
+-```bash
+-# Detect initial silence from energy data
+-python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
+-    --energies energies.json \
+-    --threshold-multiplier 1.5 \
+-    --output silence.json
++The detector returns a well-formed JSON even when the baseline window was
++contaminated by real content, which silently inflates the "opening"
++duration. Never pipe `opening_duration` straight into pause-detector or
++video-processor without a plausibility check.
+ 
+-# Result: Initial silence detected and saved to silence.json
++Minimum checks after every run:
++
++```python
++import json
++op = json.load(open("silence.json"))["segments"]
++en = json.load(open("energies.json"))
++total = en["total_seconds"]
++mean_energy = en["stats"]["mean"]
++opening = op[0]["duration"] if op else 0
++
++# (1) Opening should be a small fraction of total duration.
++assert opening / total <= 0.20, f"opening {opening}s is >20% of {total}s"
++# (2) Threshold should sit well above overall mean, else baseline was noisy.
++# (threshold ≈ mean(first initial_window seconds) * multiplier)
+ ```
++
++Decision rule: if either check fails, do **not** accept the boundary.
++Re-run with stricter parameters (lower `--threshold-multiplier`, e.g.
++1.1–1.2; shorter `--initial-window`) or cap the opening to a plausible
++maximum derived from the task description.
++
++Read `references/verify-opening-boundary.md` when the detector returns an
++opening longer than ~15–20% of total duration, when the task description
++gives qualitative hints about opening length (e.g. "static title card",
++"~30 s intro"), or when downstream output must stay within an expected
++removed-duration range. Skip when the task is a short clip (< 60 s) where
++plausibility checks are not meaningful.
+ 
+ ## Parameters Tuning
+ 
+@@ -85,3 +108,17 @@
+ - Works best when initial period has distinctly lower energy
+ - Returns empty segments list if no clear transition found
+ - Output format compatible with segment-combiner
++
++## Common Pitfalls
++
++- **Trusting the first-run boundary.** The detector's energy-threshold
++  heuristic over-extends when the baseline window overlaps real content;
++  the output JSON looks valid but is semantically wrong. Always run the
++  verification above before passing the boundary downstream.
++- **Ignoring task-description hints.** Phrases like "static frames with
++  noise", "title card", "short intro" imply a hard cap on plausible
++  opening length — use them before trusting detector output.
++- **Threshold too close to overall mean.** When
++  `threshold < ~2 × overall_mean_energy`, quiet real content falls below
++  threshold and gets absorbed into the "opening" — re-run with a lower
++  multiplier applied to a shorter, truly-silent initial window.
+--- before/silence-detector/references/verify-opening-boundary.md
++++ after/silence-detector/references/verify-opening-boundary.md
+@@ -0,0 +1,128 @@
++# Verify Opening Boundary
++
++Use this procedure after every `detect_silence.py` invocation whose output
++feeds a downstream cut (pause-detector `--start-time`, segment-combiner,
++or video-processor). The detector returns well-formed JSON even when it
++has over-trimmed, so a programmatic plausibility gate is required.
++
++## Trigger
++
++Run this procedure when any of:
++
++- Detected opening duration is > ~15–20% of total video duration.
++- The task description gives qualitative hints about the opening ("static
++  title card", "~30 s intro", "short pre-roll").
++- Downstream output must stay within an expected removed-duration range.
++
++Skip when the task is a short clip (< 60 s) or when the detector returns
++an empty `segments` list (no opening to trim).
++
++## Full verification algorithm
++
++```python
++import json
++
++silence = json.load(open("silence.json"))
++energies = json.load(open("energies.json"))
++
++total_seconds = energies["total_seconds"]
++energy_values = energies["energies"]
++overall_mean = energies["stats"]["mean"]
++
++segments = silence["segments"]
++opening_end = segments[0]["end"] if segments else 0
++opening_dur = segments[0]["duration"] if segments else 0
++
++initial_window = silence["parameters"]["initial_window"]
++multiplier = silence["parameters"]["threshold_multiplier"]
++baseline = sum(energy_values[:initial_window]) / initial_window
++threshold = baseline * multiplier
++
++# --- Check 1: opening fraction of total ---
++MAX_OPENING_FRACTION = 0.20   # task-specific cap may be stricter
++frac = opening_dur / total_seconds if total_seconds else 0
++check1_ok = frac <= MAX_OPENING_FRACTION
++
++# --- Check 2: threshold must sit clearly above overall mean ---
++# If threshold is only slightly above mean, quiet real content gets eaten.
++check2_ok = threshold >= 2.0 * overall_mean
++
++# --- Check 3: spot-check energies around the boundary ---
++# "Before" samples (just before opening_end) should be near baseline.
++# "After" samples should clearly exceed threshold.
++def window_mean(start, end):
++    s, e = max(0, start), min(len(energy_values), end)
++    return sum(energy_values[s:e]) / max(1, e - s)
++
++before = window_mean(opening_end - 5, opening_end)
++after  = window_mean(opening_end, opening_end + 5)
++check3_ok = (before <= 1.5 * baseline) and (after >= threshold)
++
++print(f"opening={opening_dur}s ({frac:.1%} of {total_seconds}s)")
++print(f"baseline={baseline:.1f}  threshold={threshold:.1f}  mean={overall_mean:.1f}")
++print(f"before={before:.1f}  after={after:.1f}")
++print(f"check1={check1_ok} check2={check2_ok} check3={check3_ok}")
++```
++
++## Runtime branches
++
++Choose exactly one branch based on which checks passed.
++
++**Branch A — all three checks pass → accept.**
++Commit `opening_end` as the boundary for pause-detector `--start-time`
++and downstream cut.
++
++**Branch B — check1 fails (opening too long) OR check2 fails
++(threshold too close to overall mean) → retry with stricter parameters.**
++The baseline window likely overlapped real content. Re-run with:
++
++```bash
++python3 /root/.claude/skills/silence-detector/scripts/detect_silence.py \
++    --energies energies.json \
++    --threshold-multiplier 1.15 \
++    --initial-window 20 \
++    --output silence.json
++```
++
++Lowering `--initial-window` shrinks the baseline toward truly-silent
++early seconds; lowering `--threshold-multiplier` toward 1.1–1.2 prevents
++the threshold from drifting above quiet real content. Re-run the full
++algorithm above after the retry.
++
++**Branch C — retry still fails OR task gives a hard qualitative hint
++("~30 s intro") → cap and move on.**
++Set `opening_end` to the smaller of (a) the task-specified cap (e.g.
++`30`, `60`, `90`) and (b) `0.20 * total_seconds`. Rewrite `silence.json`
++in place so downstream stages see the capped boundary:
++
++```python
++cap = min(90, int(0.20 * total_seconds))   # or task-specified value
++silence["segments"] = [{"start": 0, "end": cap, "duration": cap}]
++silence["total_duration_seconds"] = cap
++json.dump(silence, open("silence.json", "w"))
++```
++
++**Branch D — check3 fails only (fraction and threshold look fine but the
++boundary is in the middle of a quiet stretch) → nudge boundary.**
++Walk forward from `opening_end` one second at a time until a 5-second
++window exceeds `threshold`; use that index as the corrected boundary.
++Update `silence.json` as in Branch C.
++
++## Verification step (post-correction)
++
++After applying any branch other than A, re-run the three checks on the
++updated `silence.json`. All three must pass before proceeding.
++
++```python
++# Re-load corrected silence.json and recompute check1, check2, check3.
++# If any check still fails after one retry + one cap, STOP and surface
++# the mismatch — do not run pause-detector or video-processor yet.
++```
++
++**Corrective action on persistent failure:** if the three checks still
++do not all pass after one retry (Branch B) and one cap (Branch C),
++treat the opening as undetectable from energy alone. Fall back to the
++task-specified cap verbatim (or `0` if no cap is given) and record the
++unresolved mismatch in the report so a human can confirm. Do not
++silently pipe an unverified boundary into pause-detector or
++video-processor.

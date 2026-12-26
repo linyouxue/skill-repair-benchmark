@@ -1,0 +1,577 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -15,6 +15,44 @@
+ - Study and EXACTLY match existing format, style, and conventions when modifying files
+ - Never impose standardized formatting on files with established patterns
+ - Existing template conventions ALWAYS override these guidelines
++
++## Plan Per Row Before Writing
++
++For any multi-row calculation (STEPs with multiple formula rows, multi-row
++templates, multi-column cross-sheet pulls), **plan one row at a time**.
++Each formula row carries its own interpretive choices (which upstream
++cell to consume, whether a lookup drives membership, which label a
++"replicate X" phrase matches); planning per batch collapses those
++choices and bypasses every per-row rule in this skill.
++
++1. Before each formula-row write, emit the per-row artifacts that row
++   requires (candidate-enumeration comment, dependency-map entry,
++   sequencing plan for lookup-driven membership, label-scan note for
++   "replicate X from Step N" phrasing).
++2. If a Python block contains more than one `sheet[...] = ...` for a
++   formula row, every such line must have its own per-row plan
++   comment immediately above it. A single pre-STEP comment covering
++   several rows does NOT satisfy this rule.
++3. If per-row artifacts are missing, split the block or abort and
++   re-plan — do not run recalc, do not save.
++
++```python
++# Generic shape — one plan comment per formula row:
++
++# Row R1 plan: <ambiguity, candidates, chosen, reason>  (see dependency-chain)
++sheet['<ref_R1>'] = '=<formula_R1>'
++
++# Row R2 plan: <membership rule, sequencing: write-all → lookup → delete>
++sheet['<ref_R2>'] = '=<formula_R2>'
++
++# Row R3 plan: <"replicate X from Step N" → label-scan result>
++sheet['<ref_R3>'] = f'={source_ref_matched_by_label_scan}'
++```
++
++Decision rule: if more than one formula row is being written and the
++trace shows only one block-level planning comment, the per-row rules
++were not enforced — rewrite with one plan comment per row before
++continuing.
+ 
+ ## Financial models
+ 
+@@ -49,9 +87,12 @@
+ 
+ **Trigger.** Fires when (a) the task phrasing contains any ambiguity-signal
+ word — *exposure*, *shock*, *annualized*, *near-term*, *monthly*,
+-*quarterly*, *N-period X*, *volatility applied to* — OR (b) the template
+-defines any labeled intermediate cell upstream of the cell you are about
+-to write. When fired, the three artifacts below are **required**.
++*quarterly*, *N-period X*, *volatility applied to*, *latest*, *most
++recent*, *replicate X from Step N* — OR (b) the template defines any
++labeled intermediate cell upstream of the cell you are about to write,
++OR (c) the current STEP writes more than one formula referencing
++upstream labeled cells. When fired, the three artifacts below are
++**required per formula row** (see "Plan Per Row Before Writing").
+ 
+ **Picker priority** when choosing which upstream cell a downstream formula
+ consumes — apply in order, stop at the first unique match:
+@@ -62,6 +103,9 @@
+    cell's LABEL must contain the matching qualifier. "near-term" /
+    "monthly" / "N-period" matches a raw period-sigma label; "annualized"
+    matches an annualized label. A label-text mismatch is a hard reject.
++   **Rebuilding the matched quantity by applying a scaling factor to a
++   mismatched cell (e.g. `σ_annualized * √(k/K)` to recover `σ_raw`) is
++   also a hard reject — reference the label-matched cell directly.**
+ 2. **Oracle match (secondary).** If a reference value exists (template
+    pre-fill, example cell, expected row), compute each candidate and
+    keep the one matching within tolerance.
+@@ -73,7 +117,7 @@
+    unmatched labeled cell is an allowed orphan (a standalone reported
+    statistic).
+ 
+-**Required artifacts:**
++**Required artifacts (per formula row):**
+ 
+ 1. **Candidate-enumeration comment** (before writing). List ≥ 2
+    candidates; `Reason` cites which picker rule chose the winner.
+@@ -108,19 +152,26 @@
+ downstream phrase just to avoid an orphan.
+ 
+ Read `references/dependency-chain.md` when the trigger above fires and
+-either (a) the upstream STEP defines two or more labeled cells in the
+-same semantic family, or (b) the task phrase contains a horizon
+-qualifier. That chapter contains the full picker-priority procedure,
+-the mandatory oracle-check branch, and a worked example with the
+-multiple-labeled-upstream case. Skip when the formula is a direct
+-one-step calculation with no labeled intermediates.
++any of these is true: (a) the upstream STEP defines two or more labeled
++cells in the same semantic family; (b) the task phrase contains a
++horizon qualifier; (c) the task phrase is "replicate X from Step N" and
++no Step-N row is literally labeled X; (d) the task phrase contains
++"latest" / "most recent" and the source file has an unknown last
++non-null row. That chapter contains the full picker-priority procedure,
++the mandatory oracle-check branch, the "replicate-X label-scan"
++sub-rule, the "latest = source last-non-null" sub-rule, and worked
++examples including the σ-rebuilding anti-pattern. Skip when the formula
++is a direct one-step calculation with no labeled intermediates and no
++ambiguity-signal phrases.
+ 
+ #### Enumerate Set Membership From Source Data
+ 
+ When a formula or output depends on *which* items belong to a set,
+ **derive the set programmatically from the authoritative source** — do
+ not eyeball a header, do not hard-code the member list, do not accept
+-a truncated dump as review.
++a truncated dump as review, and when the task names an in-sheet lookup
++as the drop/keep mechanism, do not pre-filter the candidate set in
++Python before writing.
+ 
+ 1. Dump the full relevant rows / column headers with truncation disabled
+    (pandas `display.max_columns=None`, `display.width=None`) or iterate
+@@ -132,7 +183,16 @@
+    committing. A hard-coded kept / dropped list variable
+    (e.g. `kept = ["X", "Y"]`) is forbidden unless it is the output of a
+    predicate expression computed in the current run.
+-4. For wildcard / partial-string lookups (`MATCH("*s*", ...)`,
++4. **When the task names an in-sheet lookup (XLOOKUP, INDEX+MATCH,
++   VLOOKUP) as the drop/keep mechanism**, honor the sequencing:
++   (a) write ALL candidate rows / columns into the sheet first;
++   (b) write the lookup formula for every candidate;
++   (c) run recalc; (d) THEN delete the rows / columns whose lookup
++   returned no data. The delete is a post-recalc cleanup inside the
++   workbook — never a pre-write Python prune. Pre-filtering erases the
++   lookup the task names as the authoritative decision mechanism and
++   shifts the column layout away from the expected answer.
++5. For wildcard / partial-string lookups (`MATCH("*s*", ...)`,
+    `.DESC`-row lookups), print the full result row for every candidate
+    — wildcard matches collide or miss silently.
+ 
+@@ -157,13 +217,17 @@
+ 
+ Decision rule: if the written code contains a literal list of member
+ names that was not assigned from a predicate in this run, OR the dump
+-output contains an ellipsis, the set is unverified — recompute from a
+-non-truncated dump before continuing.
++output contains an ellipsis, OR a lookup-driven drop was executed in
++Python before the lookup formula was written into the sheet, the set
++is unverified — recompute from a non-truncated dump + predicate, or
++restore all candidates and let the sheet's lookup run before deleting.
+ 
+ Read `references/set-membership.md` when (a) a wildcard / partial-string
+ lookup drives the drop/keep decision, (b) the candidate set is wide
+-enough that a dump may truncate, or (c) the code contains a literal
+-member list. Skip when the set is a small fixed enumeration explicitly
++enough that a dump may truncate, (c) the code contains a literal member
++list, or (d) the task describes a drop/keep rule driven by an in-sheet
++lookup and the sequencing (write-all → lookup → delete) must be
++preserved. Skip when the set is a small fixed enumeration explicitly
+ stated in the task text.
+ 
+ #### Formula Error Prevention
+@@ -363,8 +427,9 @@
+ - [ ] **Test 2-3 sample references**: Verify they pull correct values before building full model
+ - [ ] **Column mapping**: Confirm Excel columns match (e.g., column 64 = BL, not BK)
+ - [ ] **Row offset**: Remember Excel rows are 1-indexed (DataFrame row 5 = Excel row 6)
++- [ ] **Per-row plan comment present for every formula row**: Each `sheet[...] = ...` for a formula row has its own candidate-enumeration / dependency-map / sequencing-plan / label-scan comment immediately above it. A single pre-STEP block covering multiple rows does not satisfy this check.
+ - [ ] **Labeled intermediates picked by horizon-qualifier match**: Before writing, emit the candidate-enumeration comment and dependency map; the chosen cell's label must match any horizon qualifier (near-term / monthly / annualized / N-period) in the downstream task phrase. After writing, run the orphan scan — `consumed by` cells must appear in formulas; `ALLOWED ORPHAN` cells may not. See `references/dependency-chain.md`.
+-- [ ] **Set membership derived from source data**: Any set the output depends on (countries, columns, rows to include/drop) comes from a non-truncated dump + explicit predicate. Hard-coded member lists and ellipsized dumps are both unverified. See `references/set-membership.md`.
++- [ ] **Set membership derived from source data via the mechanism the task names**: Any set the output depends on (countries, columns, rows to include/drop) comes from a non-truncated dump + explicit predicate. When the task names an in-sheet lookup as the drop/keep mechanism, the lookup is written for every candidate inside the sheet BEFORE any delete happens. See `references/set-membership.md`.
+ 
+ ### Common Pitfalls
+ - [ ] **NaN handling**: Check for null values with `pd.notna()`
+@@ -373,8 +438,8 @@
+ - [ ] **Division by zero**: Check denominators before using `/` in formulas (#DIV/0!)
+ - [ ] **Wrong references**: Verify all cell references point to intended cells (#REF!)
+ - [ ] **Cross-sheet references**: Use correct format (Sheet1!A1) for linking sheets
+-- [ ] **Consumed the wrong labeled intermediate for the downstream phrase**: When the upstream STEP has two or more labeled cells in the same semantic family (e.g. raw σ AND annualized σ) and the downstream phrase contains a horizon qualifier, pick by label-text match — not by orphan-avoidance. The unmatched labeled cell is an allowed orphan.
+-- [ ] **Set members eyeballed, truncated, or hard-coded**: A literal list, a dump output with `...`, or a wildcard lookup result not printed row-by-row are all unverified — recompute from a full non-truncated dump + predicate.
++- [ ] **Phrase-to-source mismatch (picker-rule-1 bypass)**: The downstream task phrase was not matched to the correct upstream source by label text. Variants: (a) consumed a labeled intermediate whose horizon qualifier doesn't match (annualized σ picked when phrase says "near-term"); (b) referenced a mismatched cell and applied a scaling factor (`√(k/K)`, `×SQRT(12/N)`) to rebuild the quantity a sibling labeled cell already captures; (c) "replicate X from Step N" copied the positionally-adjacent row rather than scanning every Step-N label for a semantic match to X; (d) "latest" / "most recent" taken from a pre-filled template date label rather than the source file's actual last non-null row. All four share the mechanism: pick by label-text / semantic match, not by position or orphan-count. See `references/dependency-chain.md`.
++- [ ] **Membership decided outside the mechanism the task names**: A literal `kept = [...]` list, a dump output with `...`, a wildcard lookup result not printed row-by-row, OR a Python pre-filter that removed candidate rows/columns before the task's in-sheet lookup had a chance to run — all are unverified. For in-sheet-lookup-driven drops: write all candidates, let the sheet lookup, delete after recalc. See `references/set-membership.md`.
+ - [ ] **`#NAME?` resolved by hardcoding instead of using a legacy function name**: Try the LibreOffice-compatible equivalent (`NORMSINV` for `NORM.S.INV`, etc.) before any hardcode. See the equivalents list under "Common errors to fix".
+ 
+ ### Formula Testing Strategy
+--- before/xlsx/references/dependency-chain.md
++++ after/xlsx/references/dependency-chain.md
+@@ -2,15 +2,19 @@
+ 
+ **When to read this chapter.** Read when the task description contains any
+ ambiguity-signal phrase — "exposure", "shock", "annualized", "near-term",
+-"monthly", "quarterly", "N-period X", "volatility applied to" — OR when
+-the template defines any labeled intermediate cell (a named upstream cell
+-that downstream rows are likely to consume). Skip when the task is a
++"monthly", "quarterly", "N-period X", "volatility applied to", "latest",
++"most recent", "replicate X from Step N" — OR when the template defines
++any labeled intermediate cell (a named upstream cell that downstream rows
++are likely to consume), OR when the current STEP writes more than one
++formula referencing upstream labeled cells. Skip when the task is a
+ direct one-step calculation with no intermediate cells and no multi-reading
+ phrases.
+ 
+ The procedure below is **required**, not advisory. Each step produces a
+-visible artifact (a comment block or an assertion); if the artifact is
+-missing, the step was not performed.
++visible artifact (a comment block or an assertion) **per formula row** —
++one artifact above each row's write line. A single pre-STEP block covering
++several rows does not satisfy the per-row requirement; see the "Plan Per
++Row Before Writing" section of SKILL.md.
+ 
+ **Picker priority (read this first).** When choosing which upstream cell
+ a downstream formula consumes, apply these rules **in order**; stop at
+@@ -23,6 +27,11 @@
+    qualifier. "near-term" / "monthly" / "3-month" matches a raw
+    period-sigma label; "annualized" / "annual" matches an annualized
+    label. A mismatch here is a hard reject regardless of other cues.
++   **Rebuilding the matched quantity by applying a scaling factor to a
++   mismatched upstream cell is also a hard reject** — e.g. coding
++   `σ_annualized × SQRT(k/K)` or `σ_annualized / SQRT(K/k)` to recover
++   the raw period σ, when a cell literally labeled "k-period volatility"
++   exists upstream. Reference the label-matched cell directly.
+ 2. **Oracle match (secondary).** If any reference value is available
+    (template pre-fill, example cell, expected-result row), compute each
+    remaining candidate and keep the one(s) matching the oracle within
+@@ -41,9 +50,10 @@
+ ## Step 1 — Required artifact: candidate-enumeration comment
+ 
+ Before writing a formula whose phrasing admits more than one math reading,
+-emit the following comment block. Minimum two candidates. The `Reason`
+-line must cite a picker rule from the priority list above — never a bare
+-preference, never orphan-avoidance when multiple labeled candidates exist.
++emit the following comment block **immediately above that row's write
++line**. Minimum two candidates. The `Reason` line must cite a picker
++rule from the priority list above — never a bare preference, never
++orphan-avoidance when multiple labeled candidates exist.
+ 
+ ```python
+ # AMBIGUITY: "<verbatim task phrase>"
+@@ -54,6 +64,7 @@
+ #   C = <expression C>   # upstream label: "<label of C>"
+ # Chosen: <A|B|C>
+ # Reason: <rule 1 label-text match on "<qualifier>" | rule 2 oracle match | rule 3 tiebreaker>
++sheet['<ref>'] = '=<chosen formula>'
+ ```
+ 
+ ### Runtime branch
+@@ -62,6 +73,12 @@
+   matching qualifiers → apply rule 1; the chosen cell's label text must
+   contain the same qualifier (e.g. phrase "near-term" → cell labeled
+   "3-month" or "monthly", NOT "annualized").
++- Phrase contains a horizon qualifier but the only candidate "fitting"
++  it is a rebuild (`σ_mismatched × scaling_factor`) → **reject the
++  rebuild**. Re-scan upstream for the label-matched cell; if the raw
++  cell does exist in a prior STEP, reference it directly. If no raw
++  cell exists, the formula builds from raw inputs (returns, prices),
++  not from a scaled intermediate.
+ - Phrase contains a horizon qualifier but no upstream label matches →
+   the upstream labels may not be the right source; re-read the Answer
+   sheet labels and consider that the correct formula builds from raw
+@@ -77,8 +94,10 @@
+ orphan a labeled intermediate" or "to consume Cx" and more than one
+ labeled intermediate exists in the upstream STEP, the step failed —
+ rewrite the `Reason` to cite rule 1 (horizon-qualifier match) or run
+-Step 3 and cite rule 2 (oracle match). Only when exactly one labeled
+-candidate survives rules 1–2 may orphan-avoidance appear in `Reason`.
++Step 3 and cite rule 2 (oracle match). If the chosen formula applies a
++scaling factor to an upstream cell to recover a quantity another
++labeled cell already provides, re-run Step 1 with the label-matched
++cell as the chosen candidate before writing.
+ 
+ ---
+ 
+@@ -86,7 +105,8 @@
+ 
+ For every labeled intermediate cell in prior STEPs, emit one line mapping
+ it to its intended downstream consumer in the current STEP. This runs
+-**before** writing any formula in the current STEP.
++**per formula row, immediately above that row's write line** (or, when a
++row consumes multiple intermediates, as a block above that one row).
+ 
+ ```python
+ # Dependency map (prior STEPs → current STEP):
+@@ -112,6 +132,66 @@
+   allowed orphan — mark it `ALLOWED ORPHAN` in the dependency map.
+ - **Do not force consumption** of a labeled cell whose label does not
+   match any downstream phrase. Forcing it rewrites the wrong formula.
++- **Do not rebuild** the label-matched quantity from a mismatched cell
++  via a scaling factor. If the label-matched cell exists upstream,
++  reference it directly.
++
++### Runtime branch — "replicate X from Step N" phrasing
++
++When the task says "replicate X from Step N into row R" (or any
++copy-across phrasing where Step N is the stated source):
++
++- **Scan every label in Step N** for a semantic match to X. "volatility"
++  matches rows labeled "N-period volatility" / "annualized volatility";
++  "exposure" matches rows labeled "exposure" / "valuation shock";
++  "reserves" matches rows labeled "total reserves" / "reserves ($mm)".
++- **Do NOT default to positional adjacency.** If Step N has three rows
++  (e.g. reserves, exposure, Z) and none is literally labeled X, the
++  answer is the semantically closest row by label, not the row whose
++  position is closest to the destination row.
++- If no Step-N label semantically matches X, re-read the task — Step N
++  may be the wrong source, or X may be a derived quantity that must be
++  computed, not copied.
++
++```python
++# "replicate X from Step N into row R" — label-scan artifact:
++# X = "<task phrase for the quantity>"
++# Step N labels:
++#   row N1: "<label>"   → semantic match to X? <yes|no>  (why)
++#   row N2: "<label>"   → semantic match to X? <yes|no>  (why)
++#   row N3: "<label>"   → semantic match to X? <yes|no>  (why)
++# Chosen source row: <N_k>
++# Reason: label "<label of N_k>" semantically matches "<X>"
++sheet['<ref_R>'] = f"={source_sheet}!{N_k_ref}"
++```
++
++### Runtime branch — "latest" / "most recent" phrasing
++
++When the task says "latest data point", "most recent observation", or
++similar, do NOT accept a pre-filled template date / label as
++authoritative — the template may lag the source file.
++
++- **Inspect the source file's actual last non-null row** of the
++  relevant series. For a time-series data file, iterate from the
++  bottom up until a non-null value is found.
++- Compare that date / index to any pre-filled template row. If they
++  differ, the source file is the authority; extend the template or
++  update the reference to the source's last row.
++- Record both values in the plan comment (`template says: 2025M9;
++  source last non-null: 2026M8 → using source value`) so the choice
++  is reviewable.
++
++```python
++# "latest X" — source last-non-null artifact:
++import pandas as pd
++df = pd.read_excel(source_path, sheet_name='<sheet>')
++series = df['<col>'].dropna()
++latest_idx = series.index[-1]
++latest_label = df.loc[latest_idx, '<date_col>']
++template_label = sheet['<pre_filled_cell>'].value
++# Record: template={template_label}, source last={latest_label}
++assert latest_label == template_label or <template-extension-written>
++```
+ 
+ ### Runtime branch — single labeled intermediate per family
+ 
+@@ -168,7 +248,7 @@
+ candidates = {
+     "A_raw_period":  reserves * Z * sigma_N / 100,
+     "B_annualized":  reserves * Z * sigma_annualized / 100,
+-    "C_rebuilt":     reserves * Z * sigma_N * (k ** 0.5) / 100,
++    "C_rebuilt":     reserves * Z * sigma_annualized * (k / 12) ** 0.5 / 100,
+ }
+ oracle = <reference value from template / example / prior row>
+ tol = max(abs(oracle) * 0.01, 1e-6)
+@@ -208,25 +288,25 @@
+ # horizon. Only ONE downstream row references a sigma, so one of Cp / Ca
+ # WILL be an allowed orphan.
+ 
+-# Step 1 artifact:
++# Step 1 artifact (per-row, above the row R write line):
+ # AMBIGUITY: "<asset> near-term valuation swing"
+ # Horizon qualifier in phrase: "near-term"  → matches raw period, NOT annualized
+ # Candidates:
+-#   A = reserves * Z * Cp / 100       # upstream label: "<N>-period volatility"
+-#   B = reserves * Z * Ca / 100       # upstream label: "annualized <N>-period volatility"
+-#   C = reserves * Z * Cp * SQRT(N) / 100   # rebuilds annualized from raw — duplicates Ca
++#   A = reserves * Z * Cp / 100                    # label: "<N>-period volatility"
++#   B = reserves * Z * Ca / 100                    # label: "annualized ..."
++#   C = reserves * Z * Ca * SQRT(N / 12) / 100     # rebuilds Cp from Ca — REJECT
+ # Chosen: A
+ # Reason: rule 1 label-text match — phrase "near-term" matches Cp's label
+ #         "<N>-period volatility"; Ca's label "annualized ..." does NOT match
+-#         "near-term". Choosing B would reject rule 1 on label-text grounds.
+-
+-# Step 2 artifact:
++#         "near-term"; C is a rebuild of Cp from Ca and is a hard reject when
++#         Cp exists upstream.
++
++# Step 2 artifact (per-row, above the row R write line):
+ # Cp (<N>-period volatility)             → consumed by row R (near-term valuation swing)
+ # Ca (annualized <N>-period volatility)  → ALLOWED ORPHAN (standalone STEP 1
+ #                                           reported statistic; no downstream
+ #                                           phrase contains "annualized")
+ 
+-# Write:
+ sheet[f'<col>{R}'] = f'=<reserves_ref> * <Z_ref> * {Cp_ref} / 100'
+ 
+ # Step 2 verification — mapped-but-unconsumed check passes because row R
+@@ -236,7 +316,7 @@
+ ### Anti-pattern (what NOT to do)
+ 
+ ```python
+-# WRONG: orphan-avoidance used as primary picker when both Cp and Ca
++# WRONG #1: orphan-avoidance used as primary picker when both Cp and Ca
+ # are labeled. Both candidates orphan the other; orphan-count cannot
+ # disambiguate. The horizon qualifier "near-term" is the picker.
+ #
+@@ -245,4 +325,16 @@
+ #         ^^ INVALID — rule 1 rejects B (label "annualized" does not
+ #         match phrase "near-term"); rule 3 (orphan-avoidance) does
+ #         not apply because two labeled candidates exist in the family.
+-```
++
++# WRONG #2: rebuild σ_raw from σ_annualized via a scaling factor
++# (the iter_3 reserves-at-risk-calc failure mode).
++#
++# Chosen: C = reserves * Z * Ca * SQRT(N / 12) / 100
++# Reason: references the labeled intermediate Ca so it is not orphaned.
++#         ^^ INVALID — the scaling factor SQRT(N/12) mathematically
++#         undoes the annualization that produced Ca, re-deriving a
++#         quantity equal to Cp. Picker rule 1 requires referencing the
++#         label-matched cell (Cp) directly, not reconstructing it.
++#         Also: the stray /100 is a unit error — Cp is already in
++#         percent units matching reserves × Z.
++```
+--- before/xlsx/references/set-membership.md
++++ after/xlsx/references/set-membership.md
+@@ -6,13 +6,17 @@
+ candidate set is wide enough that a terminal dump could truncate; a
+ lookup (XLOOKUP, INDEX+MATCH, VLOOKUP) is used to filter the set,
+ especially with a wildcard (`*`) or partial-string match; the current
+-code contains a literal list of member names. Skip when the set is a
+-small fixed enumeration explicitly stated in the task text (e.g. "use
+-exactly these three: X, Y, Z").
+-
+-The procedure below is **required**, not advisory. The failure mode this
+-chapter prevents: committing to a membership decision from a truncated
+-dump or a hard-coded list that was not computed in the current run.
++code contains a literal list of member names; **the task describes a
++drop/keep rule driven by an in-sheet lookup** (e.g. "use XLOOKUP to
++find row X; if a candidate doesn't have X, delete it"). Skip when the
++set is a small fixed enumeration explicitly stated in the task text
++(e.g. "use exactly these three: X, Y, Z").
++
++The procedure below is **required**, not advisory. The failure modes
++this chapter prevents: (a) committing to a membership decision from a
++truncated dump or a hard-coded list that was not computed in the
++current run; (b) pre-filtering candidates in Python one step upstream
++of the lookup the task names as the authoritative decision mechanism.
+ 
+ ---
+ 
+@@ -137,7 +141,136 @@
+ 
+ ---
+ 
+-## Step 4 — State ordering before writing
++## Step 4 — In-sheet lookup drives the drop: write-all → lookup → delete
++
++When the task text names an in-sheet lookup as the drop/keep mechanism
++— phrasings like *"Use INDEX+MATCH or XLOOKUP to find X. If a candidate
++doesn't have X, delete it"* — the lookup is the authoritative decision
++mechanism. **It must execute inside the workbook for every candidate at
++least transiently.** Pre-filtering the candidate set in Python before
++writing erases this mechanism and shifts the output's column / row
++layout away from what the evaluator expects.
++
++The required sequence is four steps, in order:
++
++1. **Write ALL candidates** into the destination rows / columns of the
++   target STEP. No pre-filtering, no omission. The destination must
++   contain every candidate that passed the prior-STEP enumeration.
++2. **Write the lookup formula** (XLOOKUP / INDEX+MATCH / VLOOKUP) in
++   the designated row for every candidate column (or every candidate
++   row, if the layout is transposed).
++3. **Run recalc** so the lookup evaluates. Inspect the recalc'd values
++   with `load_workbook(..., data_only=True)` to see which candidates
++   returned `#N/A` / `None` / `0`.
++4. **Delete the no-match rows/columns** from within the workbook, in a
++   second write pass. The delete acts on the recalc'd lookup column,
++   not on a Python pre-decision.
++
++```python
++# ----- Correct sequence: write-all → lookup → recalc → delete -----
++from openpyxl import load_workbook
++import subprocess, json
++
++# Step 4.1 — write ALL candidates (from Step 2 enumeration)
++wb = load_workbook(target_path)
++sh = wb['<answer_sheet>']
++for col_idx, name in enumerate(all_candidates, start=<start_col>):
++    sh.cell(row=<name_row>, column=col_idx, value=name)
++    # … write every candidate's upstream values into their column …
++
++# Step 4.2 — write the lookup formula for every candidate column
++for col_idx in range(<start_col>, <start_col> + len(all_candidates)):
++    col_letter = sh.cell(row=1, column=col_idx).column_letter
++    sh[f'{col_letter}<lookup_row>'] = (
++        f'=IFERROR(INDEX(<src>!<range>, MATCH({col_letter}<name_row>, '
++        f'<src>!<key_range>, 0)), "")'
++    )
++wb.save(target_path)
++
++# Step 4.3 — run recalc so the lookup evaluates
++subprocess.run(['python', 'recalc.py', target_path], check=True)
++
++# Step 4.4 — inspect recalc'd lookup values, then delete no-match columns
++wb_vals = load_workbook(target_path, data_only=True)
++sh_vals = wb_vals['<answer_sheet>']
++no_match_cols = []
++for col_idx in range(<start_col>, <start_col> + len(all_candidates)):
++    v = sh_vals.cell(row=<lookup_row>, column=col_idx).value
++    if v in (None, "", 0):
++        no_match_cols.append(col_idx)
++print("deleting (no 2025 data):", no_match_cols)
++
++wb = load_workbook(target_path)   # re-open writable (not data_only)
++sh = wb['<answer_sheet>']
++for col_idx in sorted(no_match_cols, reverse=True):   # right-to-left
++    sh.delete_cols(col_idx)
++wb.save(target_path)
++subprocess.run(['python', 'recalc.py', target_path], check=True)
++```
++
++### Runtime branch
++
++- The task text contains "if X doesn't have Y, delete it" / "use
++  XLOOKUP to find Y, delete if missing" → the four-step sequence
++  above is required.
++- The task text just says "include only countries with Y data" with no
++  lookup mechanism named → Step 3 (Python-side predicate on lookup
++  emulation) is sufficient; the four-step in-sheet sequence is not
++  required.
++- Only one candidate exists → the sequence still applies; a trivial
++  layout is still a layout the evaluator may check.
++
++### Verification
++
++After the delete pass, re-read the destination range and confirm two
++things:
++
++```python
++wb_check = load_workbook(target_path, data_only=True)
++sh_check = wb_check['<answer_sheet>']
++# (a) every remaining candidate column has a non-empty lookup value
++for col_idx in range(<start_col>, sh_check.max_column + 1):
++    v = sh_check.cell(row=<lookup_row>, column=col_idx).value
++    assert v not in (None, "", 0), f"col {col_idx} should have been deleted"
++# (b) the count of remaining columns matches len(all_candidates) - len(no_match_cols)
++expected = len(all_candidates) - len(no_match_cols)
++actual = sum(1 for c in range(<start_col>, sh_check.max_column + 1)
++             if sh_check.cell(row=<name_row>, column=c).value)
++assert actual == expected, f"delete mismatch: {actual} vs {expected}"
++```
++
++If (a) fails, a `#N/A` or empty column survived the delete — re-run
++Step 4.4 against the recalc'd values. If (b) fails, either the delete
++loop ran out-of-order (deleting left-to-right shifts indices) or an
++extra column was deleted — re-run the delete loop right-to-left (as
++shown above).
++
++### Anti-pattern (what NOT to do)
++
++```python
++# WRONG — pre-filter candidates in Python before writing anything.
++# This erases the lookup the task names as the decision mechanism and
++# shifts the output's column layout.
++
++all_candidates = ["A", "B", "C", "D"]
++# Agent inspects source data and decides C, D have no 2025 Total Reserves:
++kept_candidates = ["A", "B"]           # <-- hard-coded pre-decision
++for col_idx, name in enumerate(kept_candidates, start=<start_col>):
++    sh.cell(row=<name_row>, column=col_idx, value=name)
++    # … lookup formula is now only written for A and B; C and D never
++    # enter the sheet; the evaluator's expected layout includes C and D
++    # columns (at least transiently) and the lookup result in their
++    # row, so the output no longer matches.
++```
++
++The anti-pattern's tell is: a `kept = [...]` or `step3_countries =
++[...]` literal appearing before any sheet write, with values that
++came from inspection rather than from a lookup formula result in the
++same run.
++
++---
++
++## Step 5 — State ordering before writing
+ 
+ Set membership is unordered; the spreadsheet is ordered. Before writing,
+ pick and state the ordering convention explicitly:

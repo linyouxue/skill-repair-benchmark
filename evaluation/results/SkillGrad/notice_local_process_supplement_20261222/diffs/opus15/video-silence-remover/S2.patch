@@ -1,0 +1,252 @@
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -61,38 +61,60 @@
+ 
+ ## Verify Opening Boundary Before Downstream Use
+ 
+-The detector returns a well-formed JSON even when the baseline window was
++The detector returns well-formed JSON even when the baseline window was
+ contaminated by real content, which silently inflates the "opening"
+ duration. Never pipe `opening_duration` straight into pause-detector or
+-video-processor without a plausibility check.
++video-processor without a plausibility check — and never replace a
++suspect value with a hand-picked timestamp.
+ 
+-Minimum checks after every run:
++**The 20% figure below is a *suspicion trigger*, not a hard cap on the
++final boundary.** When it (or any check) fires, the only sanctioned
++responses are the branches in `references/verify-opening-boundary.md`
++(Branch B retry → Branch C cap → Branch D nudge). Do not invent a
++replacement boundary from an energy inflection, a single visual
++glance, or round-number intuition.
++
++Minimum checks after every run (dispatch to L3 on failure, do not
++assert):
+ 
+ ```python
+ import json
+ op = json.load(open("silence.json"))["segments"]
+ en = json.load(open("energies.json"))
+ total = en["total_seconds"]
+-mean_energy = en["stats"]["mean"]
++overall_mean = en["stats"]["mean"]
+ opening = op[0]["duration"] if op else 0
+ 
+-# (1) Opening should be a small fraction of total duration.
+-assert opening / total <= 0.20, f"opening {opening}s is >20% of {total}s"
+-# (2) Threshold should sit well above overall mean, else baseline was noisy.
+-# (threshold ≈ mean(first initial_window seconds) * multiplier)
++ratio_ok  = (opening / total) <= 0.20 if total else True
++# threshold ≈ mean(first initial_window seconds) * multiplier; recompute
++# in L3 and compare to overall mean.
++if not ratio_ok:
++    # DO NOT assert, DO NOT hand-pick a replacement. Read
++    # references/verify-opening-boundary.md and run its branches.
++    pass
+ ```
+ 
+-Decision rule: if either check fails, do **not** accept the boundary.
+-Re-run with stricter parameters (lower `--threshold-multiplier`, e.g.
+-1.1–1.2; shorter `--initial-window`) or cap the opening to a plausible
+-maximum derived from the task description.
++Decision rule when any check fails:
+ 
+-Read `references/verify-opening-boundary.md` when the detector returns an
+-opening longer than ~15–20% of total duration, when the task description
+-gives qualitative hints about opening length (e.g. "static title card",
++1. **First**, run Branch B (retry `detect_silence.py` with stricter
++   `--threshold-multiplier` ~1.15 and shorter `--initial-window` ~20),
++   then re-run the three checks.
++2. **Only if the retry also fails**, run Branch C (cap `opening_end` to
++   `min(task_hint_or_90, int(0.20 * total_seconds))` and overwrite
++   `silence.json` in place).
++3. **If check3 is the only failure**, run Branch D (nudge boundary
++   forward one second at a time until a 5-second window exceeds
++   threshold).
++4. Re-run all three checks on the corrected file before any downstream
++   use.
++
++Read `references/verify-opening-boundary.md` when the detector returns
++an opening longer than ~15–20% of total duration, when threshold sits
++within ~2× of overall mean energy, when the task description gives
++qualitative hints about opening length (e.g. "static title card",
+ "~30 s intro"), or when downstream output must stay within an expected
+-removed-duration range. Skip when the task is a short clip (< 60 s) where
+-plausibility checks are not meaningful.
++removed-duration range. Skip when the task is a short clip (< 60 s) or
++when `segments` is empty.
+ 
+ ## Parameters Tuning
+ 
+@@ -111,14 +133,38 @@
+ 
+ ## Common Pitfalls
+ 
+-- **Trusting the first-run boundary.** The detector's energy-threshold
+-  heuristic over-extends when the baseline window overlaps real content;
+-  the output JSON looks valid but is semantically wrong. Always run the
+-  verification above before passing the boundary downstream.
+-- **Ignoring task-description hints.** Phrases like "static frames with
+-  noise", "title card", "short intro" imply a hard cap on plausible
+-  opening length — use them before trusting detector output.
++- **Mishandling a suspect opening — both directions fail.** The
++  energy-threshold heuristic produces semantically wrong openings
++  without any loud error. Two failure modes recur: (a) *trust-blindly*
++  — pipe the first-run value straight downstream; (b) *reject-and-invent*
++  — flag the value as implausible, then hand-pick a replacement from
++  the earliest sharp energy drop, a round number, or a single frame
++  glance. Both skip the branched remedy. Always run the plausibility
++  checks, and on failure execute Branches B → C → D from
++  `references/verify-opening-boundary.md` verbatim.
++- **Paraphrasing the 20% suspicion trigger into a hard cap.** The rule
++  is "if opening/total > 20%, treat as *suspect* and run the branches,"
++  not "the final boundary must be ≤ 20% of total." The branched
++  procedure may legitimately return a boundary >20% (e.g., long title
++  card confirmed by Branch B retry); conversely, Branch C's cap is
++  task-driven, not a universal ceiling.
++- **Earliest energy drop is almost never the content start.** Within a
++  pre-roll (music, title card, intro animation), several sharp energy
++  transitions occur — music fade, scene changes, logo cuts — well
++  before the lecturer begins. Picking the first inflection by eye
++  typically lands inside the opening, not at its end.
++- **Claiming visual verification without evidence.** If frame sampling
++  is used to confirm a boundary, actually sample at `opening_end`,
++  `0.5 × opening_end`, and `1.5 × opening_end`, record what was
++  observed, and include the observations in the report. Do not write
++  "sampled frames" into a summary when the trace shows only numeric
++  energy inspection.
+ - **Threshold too close to overall mean.** When
+-  `threshold < ~2 × overall_mean_energy`, quiet real content falls below
+-  threshold and gets absorbed into the "opening" — re-run with a lower
+-  multiplier applied to a shorter, truly-silent initial window.
++  `threshold < ~2 × overall_mean_energy`, quiet real content falls
++  below threshold and gets absorbed into the "opening" — this is the
++  mechanism Branch B's stricter params target. Re-run with a lower
++  multiplier on a shorter, truly-silent initial window.
++- **Ignoring task-description hints.** Phrases like "static frames
++  with noise", "title card", "short intro" supply the task_hint used
++  in Branch C's cap. Extract them during planning, not after a check
++  fails.
+--- before/silence-detector/references/verify-opening-boundary.md
++++ after/silence-detector/references/verify-opening-boundary.md
+@@ -5,13 +5,22 @@
+ or video-processor). The detector returns well-formed JSON even when it
+ has over-trimmed, so a programmatic plausibility gate is required.
+ 
++**The branches below are the only sanctioned responses to a failed
++check.** Do not substitute a hand-picked timestamp — from an energy
++inflection point, a round number, or a visual guess — for the output of
++these branches. The 20% figure in Check 1 is a *suspicion trigger* that
++dispatches to the branches, not a hard cap on the final boundary; the
++branches may legitimately produce an opening >20% (e.g., long title
++card confirmed by a stricter retry).
++
+ ## Trigger
+ 
+ Run this procedure when any of:
+ 
+ - Detected opening duration is > ~15–20% of total video duration.
+-- The task description gives qualitative hints about the opening ("static
+-  title card", "~30 s intro", "short pre-roll").
++- Threshold sits within ~2× of overall mean energy.
++- The task description gives qualitative hints about the opening
++  ("static title card", "~30 s intro", "short pre-roll").
+ - Downstream output must stay within an expected removed-duration range.
+ 
+ Skip when the task is a short clip (< 60 s) or when the detector returns
+@@ -38,8 +47,8 @@
+ baseline = sum(energy_values[:initial_window]) / initial_window
+ threshold = baseline * multiplier
+ 
+-# --- Check 1: opening fraction of total ---
+-MAX_OPENING_FRACTION = 0.20   # task-specific cap may be stricter
++# --- Check 1: opening fraction of total (suspicion trigger) ---
++MAX_OPENING_FRACTION = 0.20   # suspicion threshold, NOT a final cap
+ frac = opening_dur / total_seconds if total_seconds else 0
+ check1_ok = frac <= MAX_OPENING_FRACTION
+ 
+@@ -66,14 +75,17 @@
+ 
+ ## Runtime branches
+ 
+-Choose exactly one branch based on which checks passed.
++Choose exactly one branch based on which checks passed. **Branch B must
++be attempted before Branch C** — do not jump straight to a cap, and do
++not invent a replacement boundary outside these branches.
+ 
+ **Branch A — all three checks pass → accept.**
+ Commit `opening_end` as the boundary for pause-detector `--start-time`
+ and downstream cut.
+ 
+ **Branch B — check1 fails (opening too long) OR check2 fails
+-(threshold too close to overall mean) → retry with stricter parameters.**
++(threshold too close to overall mean) → retry with stricter parameters
++FIRST.**
+ The baseline window likely overlapped real content. Re-run with:
+ 
+ ```bash
+@@ -87,13 +99,17 @@
+ Lowering `--initial-window` shrinks the baseline toward truly-silent
+ early seconds; lowering `--threshold-multiplier` toward 1.1–1.2 prevents
+ the threshold from drifting above quiet real content. Re-run the full
+-algorithm above after the retry.
++algorithm above after the retry. If all three checks now pass, accept
++the retry's `opening_end` even if it is still above 20% — Check 1 is a
++suspicion trigger, and the retry has defused the suspicion.
+ 
+-**Branch C — retry still fails OR task gives a hard qualitative hint
+-("~30 s intro") → cap and move on.**
+-Set `opening_end` to the smaller of (a) the task-specified cap (e.g.
+-`30`, `60`, `90`) and (b) `0.20 * total_seconds`. Rewrite `silence.json`
+-in place so downstream stages see the capped boundary:
++**Branch C — Branch B's retry still fails OR task gives a hard
++qualitative hint ("~30 s intro") → cap and move on.**
++Only enter this branch after Branch B has been attempted (or when the
++task hint is explicit enough to short-circuit the retry). Set
++`opening_end` to the smaller of (a) the task-specified cap (e.g. `30`,
++`60`, `90`) and (b) `0.20 * total_seconds`. Rewrite `silence.json` in
++place so downstream stages see the capped boundary:
+ 
+ ```python
+ cap = min(90, int(0.20 * total_seconds))   # or task-specified value
+@@ -108,6 +124,26 @@
+ window exceeds `threshold`; use that index as the corrected boundary.
+ Update `silence.json` as in Branch C.
+ 
++## Forbidden shortcuts
++
++These shortcuts have produced task failures and are explicitly out of
++scope:
++
++- Picking the earliest sharp energy drop (e.g., 2270 → 311) as the
++  boundary. Within a pre-roll, several such drops occur (music fade,
++  scene cut, logo end) before real content starts; the first drop
++  almost always lands *inside* the opening.
++- Hand-picking a round number (60, 75, 90) that is not the output of
++  Branch C's `min(task_hint, 0.20 * total)` formula.
++- Treating Check 1's 20% as a hard cap on the final value and
++  truncating `opening_end` to `0.20 * total_seconds` without first
++  running Branch B.
++- Claiming visual-frame verification in the summary without an actual
++  frame-sampling step in the trace. If frame sampling is used, sample
++  at `opening_end`, `0.5 × opening_end`, and `1.5 × opening_end`,
++  record what each frame contains, and include the observations
++  verbatim in the report.
++
+ ## Verification step (post-correction)
+ 
+ After applying any branch other than A, re-run the three checks on the
+@@ -120,9 +156,10 @@
+ ```
+ 
+ **Corrective action on persistent failure:** if the three checks still
+-do not all pass after one retry (Branch B) and one cap (Branch C),
+-treat the opening as undetectable from energy alone. Fall back to the
++do not all pass after one Branch B retry and one Branch C cap, treat
++the opening as undetectable from energy alone. Fall back to the
+ task-specified cap verbatim (or `0` if no cap is given) and record the
+ unresolved mismatch in the report so a human can confirm. Do not
+ silently pipe an unverified boundary into pause-detector or
+-video-processor.
++video-processor, and do not substitute a hand-picked timestamp for the
++cap.

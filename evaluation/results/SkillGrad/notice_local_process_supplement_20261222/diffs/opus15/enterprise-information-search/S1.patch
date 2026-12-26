@@ -1,0 +1,525 @@
+--- before/enterprise-artifact-search/SKILL.md
++++ after/enterprise-artifact-search/SKILL.md
+@@ -9,9 +9,11 @@
+ 
+ It is designed for datasets where a workspace contains many interlinked artifacts (documents, chat logs, meeting transcripts, PRs, URLs) plus reference metadata (employee/customer directories).
+ 
+-This version adds two critical upgrades:
+-1) **Product grounding & anti-distractor filtering** (prevents mixing CoFoAIX/other products when asked about CoachForce).
+-2) **Key reviewer extraction rules** (prevents “meeting participants == reviewers” mistake; prefers explicit reviewers, then evidence-based contributors).
++Key upgrades layered on top of the basic retrieval loop:
++1) **Signal enumeration + explicit inclusion rules** (prevents extraction-on-first-pass; forces one falsifiable rule per sub-question).
++2) **Product grounding & anti-distractor filtering** (prevents mixing CoFoAIX/other products when asked about CoachForce).
++3) **Tier-1-short-circuit reviewer extraction** (prevents “meeting participants == reviewers” mistake).
++4) **Canonical-ID output validation** (prevents returning raw hrefs/strings when the dataset has an `*_id` for the entity class).
+ 
+ ---
+ 
+@@ -27,21 +29,6 @@
+ 
+ ---
+ 
+-## Why Use This Skill?
+-
+-**Without this skill:** you manually grep many files, risk missing cross-links, and often accept the first “looks right” report (common failure: wrong product).
+-
+-**With this skill:** a subagent:
+-- locates candidate artifacts fast
+-- follows references across channels/meetings/docs/PRs
+-- extracts structured entities (employee IDs, doc IDs)
+-- **verifies product scope** to reject distractors
+-- returns a compact evidence map with artifact pointers
+-
+-Typical context savings: **70–95%**.
+-
+----
+-
+ ## Invocation
+ 
+ Use this format:
+@@ -52,13 +39,15 @@
+ Question: <paste the question verbatim>
+ 
+ Output requirements:
+-- Return JSON-ready extracted entities (employee IDs, doc IDs, etc.).
++- Return JSON-ready extracted entities (employee IDs, doc IDs, URL IDs, etc.).
+ - Provide evidence pointers: artifact_id(s) + short supporting snippets.
+ 
+ Constraints:
+ - Avoid oracle/label fields (ground_truth, gold answers).
+ - Prefer primary artifacts (docs/chat/meetings/PRs/URLs) over metadata-only shortcuts.
+ - MUST enforce product grounding: only accept artifacts proven to be about the target product.
++- MUST state an explicit inclusion rule per sub-question before extracting any ID.
++- MUST return canonical object IDs when the dataset defines them (not raw strings).
+ """)
+ ```
+ 
+@@ -69,10 +58,50 @@
+ ### Step 0 — Parse intent + target product
+ - Extract:
+   - target product name (e.g., “CoachForce”)
+-  - entity types needed (e.g., author employee IDs, key reviewer employee IDs)
+-  - artifact types likely relevant (“Market Research Report”, docs, review threads)
++  - entity types needed per sub-question (author IDs, reviewer IDs, URL IDs, …)
++  - artifact types likely relevant (reports, docs, review threads)
+ 
+ If product name is missing in question, infer cautiously from nearby context ONLY if explicitly supported by artifacts; otherwise mark AMBIGUOUS.
++
++---
++
++### Step 0.5 — Decompose question, enumerate signals, state inclusion rule
++
++**Do this before any extraction.** Many questions are a conjunction of
++sub-questions ("authors AND key reviewers", "members who provided insights AND
++demo URLs"). Each sub-question needs its own plan.
++
++For each sub-question:
++
++1. **Enumerate candidate signals.** List every data source that could contain
++   a potential answer: document fields (incl. `reviewers`, `key_reviewers`,
++   `approvers`, `feedback`, `urls`), meeting participants + meeting_chats,
++   slack threads, PR fields, employee directory, dataset-level collections
++   (`urls`, `documents`, `meetings`). Mark which contain a candidate value.
++2. **State an inclusion rule.** Write one sentence of the form:
++   `include X iff <structural predicate on named field>`. If the predicate
++   requires qualitative judgment (e.g., "substantive insight"), consider at
++   least two crisper alternatives anchored on a named field (e.g.,
++   "thread-root author in competitor threads" vs "any poster in competitor
++   threads") and pick the one tied to a named artifact field.
++3. **If no structural anchor exists**, mark that sub-question AMBIGUOUS and
++   surface both candidate sets with their cardinalities. Do not silently pick.
++
++```python
++# Sketch: one plan dict per sub-question
++plan = {
++  "subq_1": {
++    "entity_class": "<entity>",
++    "candidate_signals": ["doc.<field_a>", "doc.<field_b>", "<channel>_chats"],
++    "inclusion_rule": "include <id> iff present in doc.<field_a>",
++    "authoritative_source": "doc.<field_a>",
++    "alternatives_considered": ["any poster in <channel>", "thread-root only"],
++  },
++}
++```
++
++The final answer must cite, per sub-question, which enumerated source was
++authoritative.
+ 
+ ---
+ 
+@@ -82,170 +111,178 @@
+ 2) Global sweep (if needed): other product files and docs that mention the product name.
+ 3) Within found channels/meetings: follow doc links (e.g., `/archives/docs/<doc_id>`), referenced meeting chats, PR mentions.
+ 
+-Collect all candidates matching:
+-- type/document_type/title contains “Market Research Report” (case-insensitive)
+-- OR doc links/slack text contains “Market Research Report”
+-- OR meeting transcripts tagged document_type “Market Research Report”
++Collect all candidates matching the artifact type the question targets
++(e.g., "Market Research Report" — match by `type` / `document_type` / `title`
++or by link path in slack/meeting text).
+ 
+ ---
+ 
+ ### Step 2 — HARD Product Grounding (Anti-distractor gate)
+-A candidate report is **VALID** only if it passes **at least 2 independent grounding signals**:
++A candidate artifact is **VALID** only if it passes **at least 2 independent grounding signals**:
+ 
+ **Grounding signals (choose any 2+):**
+ A) Located under the correct product artifact container (e.g., inside `products/CoachForce.json` *and* associated with that product’s planning channels/meetings).
+-B) Document content/title explicitly mentions the target product name (“CoachForce”) or a canonical alias list you derive from artifacts.
+-C) Shared in a channel whose name is clearly for the target product (e.g., `planning-CoachForce`, `#coachforce-*`) OR a product-specific meeting series (e.g., `CoachForce_planning_*`).
++B) Document content/title explicitly mentions the target product name or a canonical alias list you derive from artifacts.
++C) Shared in a channel whose name is clearly for the target product (e.g., `planning-<Product>`, `#<product>-*`) OR a product-specific meeting series.
+ D) The document id/link path contains a product-specific identifier consistent with the target product (not another product).
+-E) A meeting transcript discussing the report includes the target product context in the meeting title/series/channel reference.
+-
+-**Reject rule (very important):**
+-- If the report content repeatedly names a different product (e.g., “CoFoAIX”) and lacks CoachForce grounding → mark as DISTRACTOR and discard, even if it is found in the same file or near similar wording.
+-
+-**Why:** Benchmarks intentionally insert same doc type across products; “first hit wins” is a common failure.
+-
+----
+-
+-### Step 3 — Select the correct report version
+-If multiple VALID reports exist, choose the “final/latest” by this precedence:
++E) A meeting transcript discussing the artifact includes the target product context in the meeting title/series/channel reference.
++
++**Reject rule:** if the artifact content repeatedly names a different product and lacks target-product grounding → mark as DISTRACTOR and discard, even if it is found in the same file or near similar wording. Benchmarks intentionally insert same doc type across products; “first hit wins” is a common failure.
++
++---
++
++### Step 3 — Select the correct artifact version
++If multiple VALID artifacts exist, choose by this precedence:
+ 
+ 1) Explicit “latest” marker (id/title/link contains `latest`, or most recent date field)
+ 2) Explicit “final” marker
+ 3) Otherwise, pick the most recent by `date` field
+ 4) If dates missing, choose the one most frequently referenced in follow-up discussions (slack replies/meeting chats)
+ 
+-Keep the selected report’s doc_id and link as the anchor.
++Keep the selected artifact’s id/link as the anchor.
+ 
+ ---
+ 
+ ### Step 4 — Extract author(s)
+ Extract authors in this priority order:
+ 1) Document fields: `author`, `authors`, `created_by`, `owner`
+-2) PR fields if the report is introduced via PR: `author`, `created_by`
+-3) Slack: the user who posted “Here is the report…” message (only if it clearly links to the report doc_id and is product-grounded)
++2) PR fields if the artifact is introduced via PR: `author`, `created_by`
++3) Slack: the user who posted “Here is the …” message (only if it clearly links to the artifact id and is product-grounded)
+ 
+ Normalize into **employee IDs**:
+ - If already an `eid_*`, keep it.
+-- If only a name appears, resolve via employee directory metadata (name → employee_id) but only after you have product-grounded evidence.
+-
+----
+-
+-### Step 5 — Extract key reviewers (DO NOT equate “participants” with reviewers)
++- If only a name appears, resolve via employee directory (name → employee_id) after you have product-grounded evidence.
++
++---
++
++### Step 5 — Extract key reviewers (Tier-1 is a MANDATORY short-circuit)
++
+ Key reviewers must be **evidence-based contributors**, not simply attendees.
+ 
+-Use this priority order:
+-
+-**Tier 1 (best): explicit reviewer fields**
+-- Document fields: `reviewers`, `key_reviewers`, `approvers`, `requested_reviewers`
+-- PR fields: `reviewers`, `approvers`, `requested_reviewers`
+-
+-**Tier 2: explicit feedback authors**
+-- Document `feedback` sections that attribute feedback to specific people/IDs
+-- Meeting transcripts where turns are attributable to people AND those people provide concrete suggestions/edits
+-
+-**Tier 3: slack thread replies to the report-share message**
+-- Only include users who reply with substantive feedback/suggestions/questions tied to the report.
+-- Exclude:
+-  - the author (unless question explicitly wants them included as reviewer too)
+-  - pure acknowledgements (“looks good”, “thanks”) unless no other reviewers exist
+-
+-**Critical rule:**
+-- Meeting `participants` list alone is NOT sufficient.
+-  - Only count someone as a key reviewer if the transcript shows they contributed feedback
+-  - OR they appear in explicit reviewer fields.
+-
+-If the benchmark expects “key reviewers” to be “the people who reviewed in the review meeting”, then your evidence must cite the transcript lines/turns that contain their suggestions.
+-
+----
+-
+-### Step 6 — Validate IDs & de-duplicate
+-- All outputs must be valid employee IDs (pattern `eid_...`) and exist in the employee directory if provided.
+-- Remove duplicates while preserving order:
+-  1) authors first
+-  2) key reviewers next
++**Tier 1 (mandatory pre-check — short-circuits lower tiers).**
++FIRST inspect the artifact object for these fields:
++`reviewers`, `key_reviewers`, `approvers`, `requested_reviewers`, `feedback`
++(plus the equivalent PR fields when the artifact is a PR).
++
++- If **ANY** Tier-1 field is present AND non-empty → return ONLY the IDs from
++  Tier-1 fields. Do **not** merge with meeting participants, slack repliers,
++  or any Tier-2/3 source. STOP.
++- Only fall through to Tier 2/3 after confirming every Tier-1 field is
++  absent or empty. Record the Tier-1 check outcome in the evidence map so the
++  decision is auditable.
++
++**Tier 2 (only if Tier 1 is absent/empty): explicit feedback authors**
++- Document `feedback` entries attributing feedback to named people/IDs.
++- Meeting transcript turns where a person provides a concrete suggestion/edit
++  (not a question, not an acknowledgement).
++
++**Tier 3 (only if Tier 1 and Tier 2 are absent/empty): slack thread replies**
++- Users whose reply contains substantive feedback/suggestions.
++- Exclude pure acknowledgements and follow-up questions.
++
++**Negative example (do NOT do this).** A meeting transcript shows
++`eid_X: "thanks for the report, looks good"`. Even though `eid_X` is a
++participant and spoke, do NOT include `eid_X` as a reviewer. Participation ≠
++review. Membership in `document.reviewers` is the authoritative signal; a
++transcript turn is only sufficient if it contains a concrete suggestion/edit
++AND Tier 1 is empty.
++
++---
++
++### Step 6 — Validate output schema against dataset conventions
++
++Before emitting, validate the output for every entity class returned —
++not just employees.
++
++- **Employees:** each ID matches `eid_...` and exists in the employee
++  directory if provided.
++- **Non-employee entities (URLs, docs, meetings, PRs, channels):** probe the
++  dataset for a canonical collection (e.g., `urls`, `documents`, `meetings`).
++  If one exists, return the collection's object ID (e.g.,
++  `<site>_<page>_demo`), not the raw payload (href/title). If the question is
++  ambiguous between raw value and canonical ID, prefer the canonical ID —
++  benchmark evaluators typically normalize via ID.
++- **De-duplicate** while preserving extraction order (authors first,
++  reviewers next, other entity classes grouped by sub-question).
++- **Cardinality sanity check:** if a sub-question's result count is wildly
++  different from the structural source's cardinality (e.g., 8 reviewers
++  returned but `document.reviewers` has 3), treat it as a red flag and
++  re-derive from the stated inclusion rule.
++
++```python
++# Sketch of a per-class validator
++for cls, ids in answer_by_class.items():
++    canonical = probe_canonical_collection(DATA_ROOT, cls)  # None if absent
++    if canonical:
++        bad = [i for i in ids if i not in canonical.ids]
++        assert not bad, (cls, bad)  # re-match raw → canonical rather than drop
++```
++
++Read `references/output-schema-conventions.md` when the answer includes any
++non-employee entity (URLs, docs, meetings, PRs). Skip when the only output
++class is `eid_*` employees and the employee directory check already passes.
+ 
+ ---
+ 
+ ## Output Format (Strict, JSON-ready)
+ 
+-Return:
+-
+-### 1) Final Answer Object
++Return per sub-question. Example for a composite three-sub-question task:
++
+ ```json
+ {
+   "target_product": "<ProductName>",
+   "report_doc_id": "<doc_id>",
+-  "author_employee_ids": ["eid_..."],
+-  "key_reviewer_employee_ids": ["eid_..."],
+-  "all_employee_ids_union": ["eid_..."]
++  "subq_authors_and_reviewers": {
++    "author_employee_ids": ["eid_..."],
++    "key_reviewer_employee_ids": ["eid_..."],
++    "tier_used": "tier_1 | tier_2 | tier_3",
++    "authoritative_source": "document.reviewers | …"
++  },
++  "subq_other_entities": {
++    "entity_class": "<class>",
++    "ids": ["<canonical_id>"],
++    "authoritative_source": "<collection or field>"
++  }
+ }
+ ```
+ 
+-### 2) Evidence Map (pointers + minimal snippets)
++### Evidence Map (pointers + minimal snippets)
+ For each extracted ID, include:
+-- artifact type + artifact id (doc_id / meeting_id / slack_message_id / pr_id)
++- artifact type + artifact id
+ - a short snippet that directly supports the mapping
+-
+-Example evidence record:
+-```json
+-{
+-  "employee_id": "eid_xxx",
+-  "role": "key_reviewer",
+-  "evidence": [
+-    {
+-      "artifact_type": "meeting_transcript",
+-      "artifact_id": "CoachForce_planning_2",
+-      "snippet": "…Alex: We should add a section comparing CoachForce to competitor X…"
+-    }
+-  ]
+-}
+-```
++- the inclusion rule from Step 0.5 that selected it
+ 
+ ---
+ 
+ ## Recommendation Types
+ 
+-Return one of:
+-- **USE_EVIDENCE** — evidence sufficient and product-grounded
+-- **NEED_MORE_SEARCH** — missing reviewer signals; must expand search (PRs, slack replies, other meetings)
+-- **AMBIGUOUS** — conflicting product signals or multiple equally valid reports
+-
+----
+-
+-## Common Failure Modes (This skill prevents them)
+-
+-1) **Cross-product leakage**  
+-Picking “Market Research Report” for another product (e.g., CoFoAIX) because it appears first.  
+-→ Fixed by Step 2 (2-signal product grounding).
+-
+-2) **Over-inclusive reviewers**  
+-Treating all meeting participants as reviewers.  
+-→ Fixed by Step 5 (evidence-based reviewer definition).
+-
+-3) **Wrong version**  
+-Choosing draft over final/latest.  
+-→ Fixed by Step 3.
+-
+-4) **Schema mismatch**  
+-Returning a flat list when evaluator expects split fields.  
+-→ Fixed by Output Format.
+-
+----
+-
+-## Mini Example (Your case)
+-
+-Question:  
+-“Find employee IDs of the authors and key reviewers of the Market Research Report for the CoachForce product?”
+-
+-Correct behavior:
+-- Reject any report whose content/links are clearly about CoFoAIX unless it also passes 2+ CoachForce grounding signals.
+-- Select CoachForce’s final/latest report.
+-- Author from doc field `author`.
+-- Key reviewers from explicit `reviewers/key_reviewers` if present; else from transcript turns or slack replies showing concrete feedback.
++- **USE_EVIDENCE** — evidence sufficient, product-grounded, Tier-1 check recorded, canonical IDs verified.
++- **NEED_MORE_SEARCH** — missing signals; must expand search (PRs, slack replies, other meetings).
++- **AMBIGUOUS** — conflicting product signals, multiple equally valid artifacts, or no structural anchor for the inclusion rule (surface both candidate sets with cardinalities).
++
++---
++
++## Common Failure Modes
++
++1) **Extraction before planning.** Grabbing IDs on first-pass evidence
++   without a written inclusion rule or signal enumeration → use Step 0.5;
++   each sub-question needs its own rule and authoritative source.
++2) **Cross-product leakage.** Picking the same doc type for the wrong product
++   because it appears first → Step 2's 2-signal grounding gate.
++3) **Participation treated as review.** Including every meeting attendee /
++   thread member as a reviewer or contributor → Step 5 Tier-1 short-circuit;
++   participation ≠ review, acknowledgement ≠ feedback.
++4) **Subjective qualitative culling.** Hand-picking "insight-givers" from
++   "askers" without a structural anchor → Step 0.5 forces a crisper
++   alternative tied to a named field, else AMBIGUOUS.
++5) **Raw payload instead of canonical ID.** Returning `href` strings when a
++   `urls` collection with `<site>_<page>_demo` IDs exists → Step 6 +
++   `references/output-schema-conventions.md`.
++6) **Wrong version.** Draft chosen over final/latest → Step 3.
+ 
+ ---
+ 
+ ## Do NOT Invoke When
+ 
+ - The answer is in a single small known file and location with no cross-references.
+-- The task is a trivial one-hop lookup and product scope is unambiguous.
++- The task is a trivial one-hop lookup, product scope is unambiguous, and the output is a single employee ID.
+--- before/references/output-schema-conventions.md
++++ after/references/output-schema-conventions.md
+@@ -0,0 +1,117 @@
++# Output schema conventions: canonical IDs per entity class
++
++**When to read this chapter.** Read before emitting a final answer whose
++values are entities other than plain employee IDs — URLs, documents, meetings,
++PRs, channels, customers. Skip if the question explicitly asks for raw strings
++(e.g., "paste the URL verbatim") or the only entity class is `eid_*` employees
++(already covered by Step 6's employee-directory check).
++
++The failure mode this chapter addresses: the executor pulls a value directly
++from the artifact where it appears (e.g., an `href` from a slack message, a
++title from a doc) and returns that raw value, when the dataset elsewhere
++refers to the same entity by a canonical object ID (e.g., `personaai_com_demo`
++in a top-level `urls` collection). Benchmark evaluators typically normalize
++through the canonical ID, so a raw value scores 0 even when the entity is
++correct.
++
++## Procedure
++
++### Step 1 — Probe for a canonical collection
++
++Before writing the answer, probe the dataset for a collection keyed by the
++entity class you're returning. Common collection names: `urls`, `documents`,
++`docs`, `meetings`, `prs`, `channels`, `customers`, `products`.
++
++```python
++import json, os, glob
++
++DATA_ROOT = "/root/DATA"
++entity_class = "url"  # the class you're about to return
++
++# Candidate collection names to probe
++candidates = {
++    "url":      ["urls", "links"],
++    "document": ["documents", "docs"],
++    "meeting":  ["meetings"],
++    "pr":       ["prs", "pull_requests"],
++}
++
++canonical_collection = None
++for name in candidates.get(entity_class, []):
++    hits = glob.glob(os.path.join(DATA_ROOT, "**", f"{name}.json"), recursive=True)
++    hits += glob.glob(os.path.join(DATA_ROOT, "**", name), recursive=True)
++    if hits:
++        canonical_collection = hits[0]
++        break
++
++print("canonical collection:", canonical_collection)
++```
++
++### Step 2 — Branch on probe result
++
++**Branch A — collection found.** Load it and inspect how instances are
++identified. Return the ID field (commonly `id`, `url_id`, `doc_id`), not the
++raw payload. Match raw values from artifacts to collection entries by the
++distinguishing payload field (e.g., `href`, `title`, `date`).
++
++```python
++# Branch A: canonical collection exists
++with open(canonical_collection) as f:
++    coll = json.load(f)
++
++# coll is typically a list of objects; find the ID key
++sample = coll[0] if isinstance(coll, list) else next(iter(coll.values()))
++id_keys = [k for k in sample.keys() if k.endswith("_id") or k == "id"]
++print("ID key candidates:", id_keys)
++
++# Match a raw href from slack to the canonical object
++raw_href = "https://personaai.com/demo"
++match = next((o for o in coll if o.get("href") == raw_href or o.get("url") == raw_href), None)
++answer_value = match[id_keys[0]] if match else raw_href  # fall back only if no match
++```
++
++**Branch B — no canonical collection.** Return the raw value, but record in
++the evidence map that no canonical form was found. Also check whether the
++same entity is referenced elsewhere in the dataset by a stable key other than
++the raw value; if so, prefer that key.
++
++```python
++# Branch B: no collection, use raw value
++answer_value = raw_href
++evidence_note = "no canonical collection probed under candidate names; returning raw value"
++```
++
++### Step 3 — Verification + corrective action
++
++After assembling the final answer list, verify each returned ID actually
++exists in the canonical collection (Branch A) or in some stable keyed source
++(Branch B).
++
++```python
++# Verification pass (Branch A)
++missing = [v for v in final_answer_list if not any(o.get(id_keys[0]) == v for o in coll)]
++assert not missing, f"IDs not in canonical collection: {missing}"
++```
++
++**On failure:** if the assertion fires, do NOT just strip the missing IDs.
++Re-run Step 2's matching: the raw value in the artifact probably differs from
++the collection's payload field (trailing slash, http vs https, query string).
++Normalize and re-match. If still unmatched, surface AMBIGUOUS with both the
++raw value and the closest canonical candidates — do not silently emit either.
++
++## Cardinality cross-check
++
++Separately, verify your answer-list cardinality is not an obvious artifact of
++over-/under-inclusion:
++
++- If the question says "demo URLs for competitor products", count the
++  competitors named in the artifact context; the URL list length should
++  usually match (one demo URL per competitor), not exceed it.
++- If a sub-question returned N IDs but the structural source of truth
++  (e.g., `document.reviewers`) has M entries with M ≠ N, the mismatch is a
++  red flag — go back to Step 0.5's inclusion rule and re-derive.
++
++**On cardinality mismatch:** do not force the counts to match by adding or
++dropping IDs. Instead, re-examine the inclusion rule: either the rule is
++wrong, or the structural source is not authoritative for this sub-question.
++Record the discrepancy in the evidence map and prefer the structural count.

@@ -1,0 +1,336 @@
+--- before/fix-build/SKILL.md
++++ after/fix-build/SKILL.md
+@@ -28,6 +28,12 @@
+    set** `failing_prev`. Save the output — it is both the pre-patch
+    reproduction for ceiling checks and the first value in the per-step delta
+    comparison below.
++4. Identify the **required deliverables** before you start patching. For
++   build-fix tasks these are typically one or more `patch_{i}.diff` files
++   (one per root cause, produced via `git diff` on the exact files you
++   touched), a `failed_reasons.txt` describing each diagnosed cause, and
++   the diffs applied to the working tree. A green suite with no artifacts
++   on disk scores zero.
+ 
+ ```bash
+ # Generic shape — adapt the file names to the repo you're in
+@@ -49,39 +55,50 @@
+ 1. Apply one focused patch (one root cause per patch file).
+ 2. Re-run `<TEST_COMMAND>`; collect `failing_now` = the set of failing test
+    ids from this run.
+-3. **Delta check against `failing_prev`:**
+-   - `failing_now` is empty → **STOP immediately.** The build is fixed. Do
+-     not emit an additional patch for a symptom you noticed while reading
+-     the code (e.g. "this singleton skips `__init__` on repeat calls, I
+-     should defensively reset state in `init()`"). The grader rewards exit
+-     0, not code-review polish.
++3. **Delta check against `failing_prev`.** The rule below assumes
++   `<TEST_COMMAND>` output is a deterministic function of the patch stack.
++   Before acting on a `revert_last_patch` verdict, re-run `<TEST_COMMAND>`
++   2–3 more times with NO edits. If `failing_now` differs across those
++   reruns, you are observing a **flake**, not a regression — do not revert.
++   See the flake branch in `references/verify-after-each-patch.md`.
++   - `failing_now` is empty → **STOP immediately.** The build is fixed. Jump
++     to "Finalize deliverables when green" below. Do not emit an additional
++     patch for a symptom you noticed while reading the code, and do not
++     keep rerunning the suite past the cap in that section — extra reruns
++     expose you to flake-driven reverts of a correct fix.
+    - `failing_now ⊆ failing_prev` and non-empty → progress; set
+      `failing_prev = failing_now` and continue to step 4.
+-   - `failing_now` contains any test ∉ `failing_prev` → **REGRESSION
+-     introduced by your last patch.** Revert that patch (`git checkout --
+-     <files>` or delete `patch_N.diff`), re-run, and do not layer a
+-     compensating patch on top.
++   - `failing_now` contains any test ∉ `failing_prev` **and the reruns in
++     the preamble confirmed a stable failing set** → REGRESSION introduced
++     by your last patch. Revert that patch (`git checkout -- <files>` or
++     delete `patch_N.diff`), re-run, and do not layer a compensating patch
++     on top.
+ 4. For each test in `failing_now`, classify it (see decision rule below) and
+    plan the next focused patch.
+ 5. Emit `patch_{N+1}.diff` and loop at step 1.
+ 
+ ```python
+-# Generic delta-check sketch after every re-run
+-failing_now = parse_failing_ids(test_output)
++# Generic delta-check sketch — reruns gate the revert branch
++failing_now = parse_failing_ids(run_tests())
+ new_failures = failing_now - failing_prev
+ if not failing_now:
+-    stop("suite green")
++    finalize_deliverables_and_stop()
+ elif new_failures:
+-    revert_last_patch(new_failures)  # do NOT stack another patch
++    # Confirm it's a regression, not a flake, before reverting.
++    reruns = [parse_failing_ids(run_tests()) for _ in range(2)]
++    if any(new_failures - r for r in reruns):   # new failure clears on a rerun
++        mark_flake(new_failures)                # see L3 for clean-baseline check
++    else:
++        revert_last_patch(new_failures)
+ else:
+     failing_prev = failing_now
+     plan_next_patch(failing_now)
+ ```
+ 
+-Read references/verify-after-each-patch.md when `failing_now` is non-empty
+-after any patch, to run the full three-outcome branch (stop / continue /
+-revert) with worked rollback commands. Skip when the suite is already green
+-on the first re-run.
++Read `references/verify-after-each-patch.md` when `failing_now` is non-empty
++after any patch, OR when a `revert_last_patch` verdict appears but the same
++patch stack produced different failing sets on recent runs (flake branch).
++Skip when the suite is already green on the first re-run.
+ 
+ Decision rule — scope is bounded on **both** sides:
+ 
+@@ -104,23 +121,61 @@
+   shared machinery. If it passes or fails differently, an earlier patch
+   regressed it; fix at the narrowest site, not in the shared machinery.
+ 
+-Read references/triage-remaining-failure.md when a test still fails after
++Read `references/triage-remaining-failure.md` when a test still fails after
+ one or more patches and the next candidate edit would touch any of the
+ cross-cutting sites named in the ceiling above. Skip when the remaining
+ failures are plain collection/import errors or local attribute/method
+ fixes on the exact class the traceback names.
++
++## Finalize deliverables when green
++
++The grader rewards concrete artifacts on disk, not an in-memory green run.
++As soon as `<TEST_COMMAND>` has exited 0 **once** with the current patch
++stack, immediately produce the deliverables — before any additional
++characterization or confirmation reruns.
++
++1. For every file you edited, write `patch_{i}.diff` via `git diff -- <file>`
++   (one diff per diagnosed root cause). Verify each applies cleanly from a
++   stashed baseline with `git apply --check patch_{i}.diff`.
++2. Write `failed_reasons.txt` naming each root cause and which
++   `patch_{i}.diff` addresses it.
++3. Ensure the diffs are applied to the working tree (if you emitted them
++   from a committed state, re-apply with `git apply patch_{i}.diff`).
++
++```bash
++# Generic shape — do this the first time <TEST_COMMAND> exits 0.
++for f in $(git diff --name-only); do
++    i=$((i+1)); git diff -- "$f" > "patch_${i}.diff"
++    git apply --check "patch_${i}.diff"       # must succeed
++done
++printf 'root cause 1: ...\nroot cause 2: ...\n' > failed_reasons.txt
++```
++
++Decision rule — budget reruns and iterations:
++
++- **At most 3 confirmation reruns** after the first green run. Further
++  reruns are speculative; each additional run increases the chance a
++  flake fires and tempts you into reverting a correct fix.
++- **Iteration reserve.** When remaining iterations drop to ~20–30% of the
++  original budget, halt all optional work (extra reruns, flake
++  characterization, "while I'm here" code reading) and spend the rest
++  exclusively on finalizing deliverables above. A reverted-correct-fix
++  with no patch files on disk scores 0; a correct fix with patch files
++  written scores reward even if a later rerun flakes.
+ 
+ ## Common Pitfalls
+ 
+ - **Conflating "imports work" with "build passes."** A clean collection
+   phase with failing tests is still a red build. The success check is the
+   full test command's exit code.
+-- **Reasoning against an abstract goal instead of the failing-set delta.**
+-  Both stopping early ("the rest look pre-existing") and stacking an extra
+-  patch after the suite is green ("the code still has a smell I should
+-  fix defensively") come from comparing against an imagined target instead
+-  of `failing_now` vs `failing_prev`. Progress = strict subset. Done =
+-  empty set. New test in `failing_now` = revert, not compensate.
++- **Treating one suite run as ground truth instead of a sample.** Both
++  stopping early ("the rest look pre-existing"), stacking an extra patch
++  after the suite is green ("the code still has a smell"), AND reverting
++  a correct fix after one flaky red run come from reading a single run as
++  deterministic truth. Progress = strict subset. Done = empty set. New
++  test in `failing_now` requires a 2–3 rerun confirmation that the failure
++  is stable before any revert; if the failing set differs across those
++  reruns, it is a flake, not a regression.
+ - **Labeling a failure "pre-existing" from the traceback alone.** Without a
+   pre-patch reproduction or explicit prompt scoping, a failing test is in
+   scope. The traceback's age is not evidence.
+@@ -134,3 +189,8 @@
+ - **Fixing symptoms by editing the test.** When a traceback blames in-repo
+   production code (e.g. `AttributeError` on a project class), fix the
+   production code, not the test, unless the test itself is clearly wrong.
++- **Burning the iteration budget on characterization with nothing on
++  disk.** `max_iterations` termination with no `patch_{i}.diff` or
++  `failed_reasons.txt` on disk scores 0 even if you had a green suite
++  earlier. Finalize deliverables the first time the suite exits 0; treat
++  further reruns as optional and bounded.
+--- before/fix-build/references/verify-after-each-patch.md
++++ after/fix-build/references/verify-after-each-patch.md
+@@ -2,9 +2,11 @@
+ 
+ Read this after each `<TEST_COMMAND>` re-run during the Patch–rerun loop.
+ It converts the raw test output into a three-outcome decision: **stop**,
+-**continue**, or **revert**. The whole point is to detect regressions and
+-green-suite completion the moment they happen, so the next patch is only
+-emitted when it is actually needed.
++**continue**, or **revert** — plus a fourth branch (**flake, not
++regression**) for the case where the same patch stack produces different
++failing sets on consecutive runs. The whole point is to detect regressions
++and green-suite completion the moment they happen, without reverting a
++correct fix on the first noisy red.
+ 
+ The branched algorithm uses two sets:
+ 
+@@ -46,11 +48,10 @@
+ if not failing_now:
+     verdict = "stop_green"
+ elif new_failures:
+-    verdict = "revert_last_patch"
++    verdict = "revert_last_patch"      # tentative — confirm in Step 2a
+ elif failing_now <= failing_prev:
+     verdict = "continue_progress"
+ else:
+-    # unreachable given the two cases above, kept for clarity
+     verdict = "continue_progress"
+ 
+ print(verdict, "new:", new_failures, "fixed:", disappeared)
+@@ -58,16 +59,18 @@
+ 
+ Act on `verdict`:
+ 
+-- **`stop_green`** → The suite is green. **Do not emit another patch.**
+-  Not a "defensive" one, not a "while I'm here" cleanup. Common temptation
++- **`stop_green`** → The suite is green. **Do not emit another patch**, and
++  do not keep rerunning the suite to "be sure" — jump to SKILL.md's
++  "Finalize deliverables when green" section and write
++  `patch_{i}.diff` / `failed_reasons.txt` first. Common temptation
+   shapes to resist: "this singleton skips `__init__` on repeat calls, I
+-  should reset state in the module-level `init()` too"; "this except
+-  clause is too broad, let me narrow it"; "I noticed an unused import".
+-  The grader runs `<TEST_COMMAND>` and rewards exit 0, not code-review
+-  polish. Stop.
++  should reset state in the module-level `init()` too"; "let me rerun
++  10 more times to confirm". Each extra rerun exposes you to a flake-
++  driven revert of a correct fix. Cap further reruns at 3.
+ - **`revert_last_patch`** → At least one previously-passing test now
+-  fails. Your most recent patch introduced the regression. Revert it
+-  immediately before considering any alternative:
++  fails. **Before reverting, run Step 2a** to confirm the failure is
++  stable rather than a flake. Only after Step 2a confirms a stable
++  regression do you run the revert commands:
+ 
+   ```bash
+   # If the patch was committed as a diff file you applied:
+@@ -79,26 +82,101 @@
+ 
+   Do NOT layer a compensating patch on top. The compensating edit almost
+   always widens into the shared machinery the ceiling rule was trying to
+-  keep you out of (e.g. forcing a reset inside `pkg.init()` to work around
+-  a `@singleton` cache, which then tears down live state used by other
+-  tests' `setup_method`). After the revert, pick a narrower fix for the
+-  test that `failing_prev` was already tracking, if any; otherwise stop.
++  keep you out of.
+ - **`continue_progress`** → `failing_now` is a non-empty strict subset of
+   `failing_prev`. Set `failing_prev = failing_now`, classify the remaining
+   failures using SKILL.md's floor/ceiling decision rule, and emit the next
+   focused patch.
+ 
++## Step 2a — Confirm flake vs regression before reverting
++
++Triggered when Step 2 produced a tentative `revert_last_patch`. The
++delta-rollback rule assumes `<TEST_COMMAND>` output is a deterministic
++function of the patch stack. When the repo has test-isolation issues
++(shared singleton state across tests, request-count assertions sensitive
++to ordering, time-based assertions, background-thread races), the same
++patch stack can produce different failing sets on consecutive runs — a
++newly-failing test is then a **flake**, not a regression.
++
++```python
++# Re-run with NO edits; capture 2-3 more samples of the failing set.
++reruns = []
++for _ in range(2):   # 2 extra samples; add a third if the first two disagree
++    r = subprocess.run(TEST_CMD, capture_output=True, text=True)
++    reruns.append({
++        m.group(1)
++        for m in re.finditer(r"^(?:FAILED|ERROR)\s+(\S+)",
++                             r.stdout + r.stderr, re.MULTILINE)
++    })
++
++# Branch A: at least one rerun shows the newly-failing test passing
++#           → FLAKE on this patch stack. Do a clean-baseline comparison.
++# Branch B: every rerun shows the same new failures as the first red run
++#           → stable REGRESSION. Proceed to the revert commands in Step 2.
++if any(new_failures - r for r in reruns):
++    verdict = "flake_candidate"
++else:
++    verdict = "revert_last_patch"      # confirmed
++```
++
++If `verdict == "flake_candidate"`, confirm the flake is pre-existing (not
++caused by your patches) with a clean HEAD-side baseline. The stash MUST
++be clean — a partial stash invalidates the comparison:
++
++```bash
++git stash push -u -m "fix-build:baseline"
++git status --porcelain       # MUST print nothing tracked; abort if it does
++<TEST_COMMAND>; <TEST_COMMAND>; <TEST_COMMAND>   # same N reruns on HEAD
++git stash pop
++```
++
++```python
++# Verification step with corrective action on failure.
++status = subprocess.run(["git", "status", "--porcelain"],
++                        capture_output=True, text=True).stdout
++if status.strip():
++    # Stash was incomplete (common with untracked or ignored files).
++    # Corrective action: reconcile the working tree before retrying.
++    #   git stash pop                     # restore your patches
++    #   git stash push -u --include-untracked -m "fix-build:baseline-2"
++    #   git status --porcelain            # verify empty before continuing
++    raise SystemExit("baseline not clean; comparison invalid, reconcile first")
++
++# Compare flake rates on overlapping test ids.
++head_flaky = {t for r in head_reruns for t in r}
++if head_flaky & new_failures:
++    verdict = "flake_not_regression"   # pre-existing flake, keep patches
++else:
++    verdict = "revert_last_patch"      # flake is yours, revert
++```
++
++Act on the final verdict:
++
++- **`flake_not_regression`** → `git stash pop` to restore your patches
++  and treat the suite as green. Jump to SKILL.md's "Finalize
++  deliverables when green" immediately — do not run another 10+
++  confirmation passes.
++- **`revert_last_patch`** (confirmed) → Run the revert commands in
++  Step 2.
++
+ ## Step 3 — Verification before emitting the next patch
+ 
+ Before you write `patch_{N+1}.diff`, re-check the invariants:
+ 
+ ```python
+-assert verdict in {"stop_green", "continue_progress"}, (
++assert verdict in {"stop_green", "continue_progress",
++                   "flake_not_regression"}, (
+     "revert_last_patch means NO new patch — go revert first"
+ )
+ if verdict == "stop_green":
+     assert exit_code == 0, "green verdict but non-zero exit — re-parse output"
+-    # Corrective action: do not emit patch_{N+1}. Stop here.
++    # Corrective action: do not emit patch_{N+1}; go write deliverables.
++if verdict == "flake_not_regression":
++    # Corrective action: do not emit patch_{N+1} either; go write
++    # deliverables. Record the HEAD-side flake evidence in
++    # failed_reasons.txt as "pre-existing test-isolation flake,
++    # orthogonal to the fix".
++    pass
+ if verdict == "continue_progress":
+     assert failing_now < failing_prev_snapshot, (
+         "continue requires a strict subset; otherwise you are stacking "
+@@ -118,3 +196,8 @@
+ - Assertion `failing_now < failing_prev_snapshot` fires → the last patch
+   did not shrink the failing set. Revert it and pick a different fix at a
+   narrower site; do not emit another patch on top of a no-op.
++- `git status --porcelain` non-empty inside Step 2a → the stash is
++  incomplete, the HEAD comparison is invalid; reconcile the working tree
++  (restore patches, re-stash with `--include-untracked`, verify empty)
++  before re-running the baseline. Do NOT revert based on an unclean
++  baseline.

@@ -1,0 +1,249 @@
+--- before/references/timebase-and-smoothing.md
++++ after/references/timebase-and-smoothing.md
+@@ -0,0 +1,65 @@
++# Timebase-safe smoothing before emitting timestamps
++
++Read this when you smooth/aggregate a time series (energy, probabilities, activity flags) and then convert indices back into timestamps/seconds.
++
++## Core rule
++
++If you will output timestamps derived from indices, you must keep a **stable mapping** from index → time.
++
++Common safe choices:
++- **Length-preserving smoothing** where output index `t` still refers to original time `t`.
++- **Length-shrinking smoothing** (e.g., convolution `mode="valid"`) *only if* you apply a correct offset (and document whether the window is trailing or centered).
++
++## Runnable reference implementation (Python)
++
++```python
++import numpy as np
++
++
++def centered_moving_average(x: np.ndarray, window: int) -> np.ndarray:
++    """Length-preserving centered moving average with edge padding."""
++    x = np.asarray(x, dtype=float)
++    if window <= 1 or len(x) == 0:
++        return x
++    if window > len(x):
++        return np.full_like(x, float(np.mean(x)))
++
++    kernel = np.ones(window, dtype=float) / window
++    pad_left = window // 2
++    pad_right = window - 1 - pad_left  # defines even-window semantics
++    x_pad = np.pad(x, (pad_left, pad_right), mode="edge")
++    return np.convolve(x_pad, kernel, mode="valid")
++
++
++def first_crossing_time(smoothed: np.ndarray, threshold: float) -> int:
++    for t, v in enumerate(smoothed):
++        if v > threshold:
++            return int(t)
++    return 0
++
++
++# Synthetic check: step at T should be detected at (about) T
++T = 10
++x = np.r_[np.zeros(T), np.ones(30)]
++sm = centered_moving_average(x, window=5)
++assert len(sm) == len(x)
++assert first_crossing_time(sm, threshold=0.6) in range(T - 1, T + 2)
++```
++
++## Branch: if you *must* use `mode="valid"`
++
++Let `y = convolve(x, window, mode="valid")`.
++
++- If you interpret `y[i]` as the **trailing** mean over `x[i : i+W]` and want a timestamp for the *end* of that window, use `t = i + (W - 1)`.
++- If you interpret `y[i]` as a **centered** mean, use `t = i + (W - 1) // 2` for odd `W` (even `W` is inherently ambiguous; pick and document a convention).
++
++## Verification step (required)
++
++1. Create a small synthetic series with a known transition at time `T` (a step, pulse, or ramp).
++2. Run your smoothing + detector to produce an emitted time `t_hat`.
++3. Check that `t_hat` is within an acceptable tolerance of `T`.
++
++If the check fails:
++- If output length differs from input length, either switch to a length-preserving smoother or apply the correct `mode="valid"` offset.
++- If even window sizes are involved, enforce odd windows or explicitly encode your chosen even-window alignment.
++- Re-run the synthetic check before changing any detector thresholds.
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -7,11 +7,15 @@
+ 
+ Detects initial silence segments by analyzing pre-computed energy data. Finds the transition point from low-energy silence to higher-energy content.
+ 
+-## Use Cases
++## Timebase contract (read before using)
+ 
+-- Finding initial silence in recordings
+-- Detecting pre-roll silence before content
+-- Identifying setup/title card periods
++- The input `energies` is a **per-second** series where index `t` corresponds to the interval **[t, t+1) seconds** in the original audio/video.
++- Every emitted segment time (`start`, `end`, `duration`) is in **original seconds** on that same timeline.
++- If you smooth/aggregate energies before converting indices back into seconds, you must either:
++  - use a **length-preserving** smoothing method where smoothed index `t` still refers to original second `t`, **or**
++  - explicitly compensate indices by the window alignment offset and document the chosen semantics (trailing vs centered).
++
++Read references/timebase-and-smoothing.md when you smooth a time series and then emit timestamps from its indices. Skip when you do no smoothing/aggregation before timestamp conversion.
+ 
+ ## Usage
+ 
+@@ -27,7 +31,7 @@
+ - `--output`: Path to output JSON file
+ - `--threshold-multiplier`: Energy threshold multiplier (default: 1.5)
+ - `--initial-window`: Seconds for baseline calculation (default: 60)
+-- `--smoothing-window`: Moving average window (default: 30)
++- `--smoothing-window`: Moving average window in seconds (default: 30)
+ 
+ ### Output Format
+ 
+@@ -51,8 +55,8 @@
+ 
+ 1. Load pre-computed energy data
+ 2. Calculate baseline from first N seconds (likely silent)
+-3. Apply smoothing with moving average
+-4. Find where smoothed energy exceeds baseline x multiplier
++3. Apply **length-preserving** smoothing aligned to original seconds
++4. Find the first second where smoothed energy exceeds baseline × multiplier
+ 
+ ## Dependencies
+ 
+--- before/silence-detector/scripts/detect_silence.py
++++ after/silence-detector/scripts/detect_silence.py
+@@ -1,7 +1,17 @@
+ #!/usr/bin/env python3
+-"""
+-Silence detector - finds initial silence segment using energy data.
++"""Silence detector - finds initial silence segment using energy data.
++
+ Detects low-energy periods at the start of audio (e.g., title slides, setup time).
++
++Timebase contract:
++- The input `energies` is a per-second series where index `t` corresponds to the
++  interval [t, t+1) seconds of the original audio/video.
++- The returned `silence_end` is in the SAME coordinate system (original seconds).
++
++Smoothing contract:
++- `smoothing_window` is in seconds over the per-second energy series.
++- Smoothing is *length-preserving* and uses a centered moving average (window
++  aligned to the original index), so smoothed index `t` still refers to second `t`.
+ """
+ 
+ import argparse
+@@ -10,31 +20,57 @@
+ import numpy as np
+ 
+ 
++def _centered_moving_average(x: np.ndarray, window: int) -> np.ndarray:
++    """Length-preserving centered moving average.
++
++    Uses edge padding so output length equals input length and output index `t`
++    remains aligned to original second `t`.
++    """
++
++    if window <= 1 or len(x) == 0:
++        return x
++    if window > len(x):
++        # Fall back to global mean repeated; still length-preserving and aligned.
++        return np.full_like(x, fill_value=float(np.mean(x)), dtype=float)
++
++    kernel = np.ones(window, dtype=float) / float(window)
++    pad = window // 2
++    # If window is even, centered alignment is ambiguous by 0.5s; define semantics
++    # by using a slightly right-biased padding (pad_left=window//2, pad_right=window-1-pad_left)
++    pad_left = pad
++    pad_right = window - 1 - pad_left
++    x_pad = np.pad(x.astype(float), (pad_left, pad_right), mode="edge")
++    return np.convolve(x_pad, kernel, mode="valid")
++
++
+ def detect_initial_silence(energies, threshold_multiplier=1.5, initial_window=60, smoothing_window=30):
+-    """Detect initial silence using energy threshold method."""
++    """Detect initial silence using an energy threshold method.
+ 
+-    energies = np.array(energies)
++    Returns:
++      silence_end_seconds (int): end of initial silence in original seconds.
++      analysis (dict): baseline/threshold info.
++    """
+ 
+-    # Calculate initial average (baseline from silent period)
+-    initial_avg = np.mean(energies[: min(initial_window, len(energies))])
++    energies = np.asarray(energies, dtype=float)
++
++    # Calculate initial average (baseline from likely-silent period)
++    initial_slice = energies[: min(initial_window, len(energies))]
++    initial_avg = float(np.mean(initial_slice)) if len(initial_slice) else 0.0
+ 
+     # Calculate threshold
+-    threshold = initial_avg * threshold_multiplier
++    threshold = initial_avg * float(threshold_multiplier)
+ 
+-    # Apply moving average to smooth
+-    if len(energies) >= smoothing_window:
+-        smoothed = np.convolve(energies, np.ones(smoothing_window) / smoothing_window, mode="valid")
+-    else:
+-        smoothed = energies
++    # Apply length-preserving smoothing aligned to original seconds
++    smoothed = _centered_moving_average(energies, int(smoothing_window))
+ 
+     # Find where smoothed energy exceeds threshold (end of silence)
+     silence_end = 0
+-    for i in range(len(smoothed)):
+-        if smoothed[i] > threshold:
+-            silence_end = i
++    for t in range(len(smoothed)):
++        if smoothed[t] > threshold:
++            silence_end = int(t)
+             break
+ 
+-    return silence_end, {"initial_avg": float(initial_avg), "threshold": float(threshold)}
++    return silence_end, {"initial_avg": initial_avg, "threshold": float(threshold)}
+ 
+ 
+ def main():
+@@ -43,22 +79,26 @@
+     parser.add_argument("--output", required=True, help="Path to output JSON file")
+     parser.add_argument("--threshold-multiplier", type=float, default=1.5, help="Threshold multiplier (default: 1.5)")
+     parser.add_argument("--initial-window", type=int, default=60, help="Initial window for baseline (default: 60)")
+-    parser.add_argument("--smoothing-window", type=int, default=30, help="Smoothing window (default: 30)")
++    parser.add_argument("--smoothing-window", type=int, default=30, help="Smoothing window in seconds (default: 30)")
+ 
+     args = parser.parse_args()
+ 
+     print(f"Detecting initial silence from: {args.energies}")
+-    print(f"Parameters: multiplier={args.threshold_multiplier}, initial={args.initial_window}s, smoothing={args.smoothing_window}s")
++    print(
++        "Parameters: "
++        f"multiplier={args.threshold_multiplier}, initial={args.initial_window}s, smoothing={args.smoothing_window}s"
++    )
+ 
+     # Load energy data
+     with open(args.energies) as f:
+         energy_data = json.load(f)
+ 
+     energies = energy_data["energies"]
+-    total_seconds = energy_data["total_seconds"]
+ 
+     # Detect initial silence
+-    silence_end, analysis = detect_initial_silence(energies, args.threshold_multiplier, args.initial_window, args.smoothing_window)
++    silence_end, analysis = detect_initial_silence(
++        energies, args.threshold_multiplier, args.initial_window, args.smoothing_window
++    )
+ 
+     # Build segments list (same format as pause detector)
+     segments = []
+--- before/video-processor/SKILL.md
++++ after/video-processor/SKILL.md
+@@ -19,7 +19,10 @@
+ 
+ 1. Extract the input video's audio.
+ 2. Calculate the audio-energy sequence.
+-3. Detect the non-teaching opening with the silence detector's result, then start long-pause detection at that returned boundary. Run the documented detector defaults before considering any tuning.
++3. Detect the non-teaching opening with the silence detector's result, then start long-pause detection at that returned boundary.
++   - Required contract: the silence detector must emit `start/end` in **original video seconds** (same timebase as ffmpeg/ffprobe).
++   - If the detector smooths/aggregates energies, it must be **length-preserving** or compensate indices so the returned boundary is not shifted by the smoothing window.
++   - Run the documented detector defaults before considering any tuning.
+ 4. Combine, sort, clamp, and de-overlap all removal segments. Preserve every positive gap; merge only overlapping or touching intervals.
+ 5. Process the original video with the combined segments to create the compressed video.
+ 6. Generate the task-format compression report from the actual original video, compressed video, and final segment list.

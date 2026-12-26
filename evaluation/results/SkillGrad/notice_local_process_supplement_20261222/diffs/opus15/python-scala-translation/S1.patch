@@ -1,0 +1,678 @@
+--- before/python-scala-functional/SKILL.md
++++ after/python-scala-functional/SKILL.md
+@@ -4,6 +4,17 @@
+ ---
+ 
+ # Python to Scala Functional Programming Translation
++
++> **API-shape caveat for translation tasks.** Sealed-trait ADTs and type
++> classes (both covered below) are powerful idiomatic patterns, but they
++> change the shape of **caller-visible call sites**. If the Python
++> parameter is a union (`str | bytes`, `int | float | Decimal`), lifting
++> it to a sealed ADT forces callers to wrap values
++> (`st.tokenize(StringOrBytes.Str("abc"))`) — the evaluator will not do
++> that. See `python-scala-idioms/SKILL.md` → "Preserve the Python public
++> API shape" and `references/preserve-python-api.md` for the overload /
++> `Any`+match alternatives. Use sealed ADTs for the translator's own
++> internal domain types, not to re-express Python caller-visible unions.
+ 
+ ## Higher-Order Functions
+ 
+@@ -100,7 +111,8 @@
+   case _ => "unknown"
+ }
+ 
+-// Case class pattern matching (preferred)
++// Case class pattern matching (preferred for the translator's OWN
++// domain types — not as a wrapper around Python union-typed arguments):
+ sealed trait Result
+ case class Success(value: Int) extends Result
+ case class Error(message: String) extends Result
+@@ -368,3 +380,10 @@
+ 
+ def display[A](a: A)(implicit s: Show[A]): String = s.show(a)
+ ```
++
++Caveat for translation tasks: a Python class that dispatches on
++`isinstance` under one class name (e.g. one `NumericTokenizer` handling
++`int`, `float`, `Decimal`) is **not** a type-class setup — it stays as
++one non-parametric Scala class with a runtime pattern match. A parametric
++`Foo[A: Numeric]` cannot be instantiated once and used with mixed numeric
++element types.
+--- before/python-scala-idioms/SKILL.md
++++ after/python-scala-idioms/SKILL.md
+@@ -1,17 +1,95 @@
+ ---
+ name: python-scala-idioms
+-description: Guide for writing idiomatic Scala when translating from Python. Use when the goal is not just syntactic translation but producing clean, idiomatic Scala code. Covers immutability, expression-based style, sealed hierarchies, and common Scala conventions.
++description: Guide for writing idiomatic Scala when translating from Python, balancing idiomatic style against preserving the Python public API shape that evaluators probe (names, parameter types, union-type dispatch).
+ ---
+ 
+ # Python to Idiomatic Scala Translation
+ 
+-## Core Principles
++## Translation workflow (do this before writing any Scala)
++
++The evaluator for a translation task calls your Scala using the **Python
++public API shape** (method names, parameter names, accepted argument types).
++A Scala file that compiles and passes your own hand-written tests can still
++score 0 if the evaluator's call sites do not type-check against it. Follow
++these three steps in order on every task:
++
++1. **Read the Python source end to end.** Confirm the last line read is
++   EOF, not a tool clip. If the first read is clipped at ~N lines, continue
++   with ranged reads (`sed -n`, `tail`, chunked reads) until every public
++   symbol named in the task statement has been seen in the source. Never
++   translate a class whose Python definition has not been read — the
++   invented method names and parameter lists that result are usually the
++   single largest source of lost points.
++2. **Enumerate public symbols.** For each class, method, field, and
++   constructor parameter the task names, record: exact name (preserve
++   underscores), accepted argument types (including union-typed params
++   like `str | bytes`), and defaults. This becomes your Scala plan.
++3. **Verify against raw-type call sites, not your own tests.** After
++   emitting Scala, write a short snippet using only Python-shaped raw types
++   (`st.tokenize("abc")`, not `st.tokenize(StringOrBytes.Str("abc"))`) and
++   confirm it compiles. "My hand-written tests pass" is circular evidence
++   when those tests use translator-defined wrapper types.
++
++Idiomatic Scala (the rest of this file) is a soft target; the hard target
++is API-shape preservation. When the two conflict, preserve API shape.
++
++## Preserve the Python public API shape
++
++Evaluator-visible divergences — not behavioral bugs — are the dominant
++failure mode. The core rules:
++
++- **Union-typed parameters (`A | B`)** → use method overloads or an
++  `Any`-typed parameter with internal pattern match. Do **not** force the
++  caller to wrap values in a sealed ADT.
++- **Runtime-dispatch classes stay as one class.** A Python class that
++  tokenizes `int | float | Decimal` under one class name becomes **one**
++  Scala class, not a parametric `Foo[A: Numeric]` that forces one instance
++  per element type.
++- **Constructor parameter names and types.** Preserve the Python name
++  verbatim when the evaluator may call by keyword; change at most one of
++  {name, type} per parameter.
++- **Idiomatic renames are opt-in.** `snake_case` → `camelCase` on fields
++  and methods is safe only when the evaluator does not key on the Python
++  name; when in doubt, declare both names.
++- **No mid-task paradigm swaps.** Fix a failing overload locally (rename
++  the method, add a disambiguator); do not flip a type class into a subtype
++  trait or vice versa.
++
++```scala
++// Generic pattern — preserve Python signature `foo(value: A | B)`:
++
++// Fix A: overloads (preferred for 2-3 closed arms)
++class Foo {
++  def method(value: TypeA): Result = ???
++  def method(value: TypeB): Result = ???
++}
++
++// Fix B: Any + pattern match (preferred for open-ended unions)
++class Foo {
++  def method(value: Any): Result = value match {
++    case a: TypeA => ???
++    case b: TypeB => ???
++    case other    => throw new IllegalArgumentException(s"Unsupported: $other")
++  }
++}
++```
++
++Read `references/preserve-python-api.md` when the task names Python public
++symbols with union types, keyword constructor parameters, runtime
++`isinstance` dispatch, or when you are about to rename a Python
++`snake_case` field or method. Skip when the Python module is small (one or
++two helper functions with scalar primitive parameters) and the task does
++not pin specific symbol names.
++
++## Core Principles (idiomatic Scala — subject to the API-shape rules above)
+ 
+ When translating Python to Scala, aim for idiomatic Scala, not literal translation:
+ 
+ 1. **Prefer immutability** - Use `val` over `var`, immutable collections
+ 2. **Expression-based** - Everything returns a value, minimize statements
+ 3. **Type safety** - Leverage Scala's type system, avoid `Any`
++   *(exception: `Any` is the correct choice for Python union-typed
++   parameters — see "Preserve the Python public API shape" above)*
+ 4. **Pattern matching** - Use instead of if-else chains
+ 5. **Avoid null** - Use `Option`, `Either`, `Try`
+ 
+@@ -97,6 +175,11 @@
+ // Compiler warns if you miss a case!
+ ```
+ 
++Note: Sealed hierarchies model **the translator's own domain types**. Do
++**not** retrofit a sealed hierarchy around a parameter whose Python type is
++`A | B` — that forces every caller to wrap in your ADT. See the overloads /
++`Any`+match pattern in "Preserve the Python public API shape" above.
++
+ ## Replace Null Checks with Option
+ 
+ ```python
+@@ -157,12 +240,6 @@
+ // Scala - separate side effects
+ val items = (0 until 10).map(_ * 2).toList
+ items.foreach(x => println(s"Value: $x"))
+-
+-// Or use tap for debugging
+-val items = (0 until 10)
+-  .map(_ * 2)
+-  .tapEach(x => println(s"Value: $x"))
+-  .toList
+ ```
+ 
+ ## Use Named Parameters for Clarity
+@@ -185,48 +262,18 @@
+ ): User = ???
+ 
+ val user = createUser("Alice", "alice@example.com", admin = true)
+-
+-// Case class with defaults is often better
+-case class User(
+-  name: String,
+-  email: String,
+-  admin: Boolean = false,
+-  active: Boolean = true
+-)
+-
+-val user = User("Alice", "alice@example.com", admin = true)
+ ```
+ 
+ ## Scala Naming Conventions
+ 
+-| Python | Scala |
+-|--------|-------|
+-| `snake_case` (variables, functions) | `camelCase` |
+-| `SCREAMING_SNAKE` (constants) | `CamelCase` or `PascalCase` |
+-| `PascalCase` (classes) | `PascalCase` |
+-| `_private` | `private` keyword |
+-| `__very_private` | `private[this]` |
+-
+-```python
+-# Python
+-MAX_RETRY_COUNT = 3
+-def calculate_total_price(items):
+-    pass
+-
+-class ShoppingCart:
+-    def __init__(self):
+-        self._items = []
+-```
+-
+-```scala
+-// Scala
+-val MaxRetryCount = 3  // or final val MAX_RETRY_COUNT
+-def calculateTotalPrice(items: List[Item]): Double = ???
+-
+-class ShoppingCart {
+-  private var items: List[Item] = Nil
+-}
+-```
++| Python | Scala (idiomatic) | API-shape caveat |
++|--------|-------------------|------------------|
++| `snake_case` (locals, private helpers) | `camelCase` | always safe |
++| `snake_case` (public method / field) | `camelCase` | **safe only if the evaluator does not key on the Python name**; when in doubt declare both — see `references/preserve-python-api.md` §4 |
++| `snake_case` (constructor keyword parameter) | **keep `snake_case`** when evaluator may call by keyword | changing both the name and the type at once is the dominant divergence class — see §3 of the reference |
++| `SCREAMING_SNAKE` (constants) | `CamelCase` or keep uppercase | enum constants: match Python form (see `python-scala-collections` "enum type") |
++| `PascalCase` (classes) | `PascalCase` | always safe |
++| `_private` | `private` keyword | safe |
+ 
+ ## Avoid Returning Unit
+ 
+@@ -239,12 +286,7 @@
+ 
+ ```scala
+ // Scala - consider returning useful information
+-def saveUser(user: User): Either[Error, UserId] = {
+-  db.save(user) match {
+-    case Right(id) => Right(id)
+-    case Left(err) => Left(err)
+-  }
+-}
++def saveUser(user: User): Either[Error, UserId] = ???
+ 
+ // Or at minimum, use Try
+ def saveUser(user: User): Try[Unit] = Try {
+@@ -273,10 +315,6 @@
+   def apply(config: Config): Parser = new Parser(config)
+   def apply(): Parser = new Parser(Config())
+ }
+-
+-// Usage
+-val parser = Parser()  // Calls apply()
+-val parser = Parser(customConfig)
+ ```
+ 
+ ## Cheat Sheet: Common Transformations
+@@ -297,6 +335,29 @@
+ | Mutable accumulator loop | `foldLeft` / `foldRight` |
+ | `for i, x in enumerate(xs)` | `xs.zipWithIndex` |
+ 
++## Common Pitfalls
++
++- **Wrapping Python union-typed arguments in a sealed ADT.** Breaks every
++  evaluator call site that passes raw `String`, `Int`, `datetime`, etc.
++  Use overloads or `Any`+pattern-match instead.
++- **Making a runtime-dispatch class parametric.** `Foo[A: Numeric]` cannot
++  be instantiated once and used with mixed `Int`/`Double`/`BigDecimal` —
++  keep it one class.
++- **Simultaneously renaming AND retyping a constructor parameter.**
++  (`format_str: str | None` → `format: Option[DateTimeFormatter]`). Change
++  at most one at a time; prefer keeping both when the evaluator may call by
++  keyword.
++- **Translating a class whose Python source you have not read.** Invented
++  method names (`tokenizeWithPositions`, `countTokens`) and invented
++  parameters (`minLength`, `stripPunctuation`) are the tell. Return to the
++  source and confirm EOF first.
++- **Treating "my hand-written tests pass" as sufficient verification.**
++  Tests that use translator-defined wrapper types exercise the diverged
++  API, not the Python one. Verify with raw-type call sites.
++- **Mid-task paradigm swaps to dodge a compile error.** Fix the overload
++  locally (rename, disambiguate) rather than flipping a type class into a
++  subtype trait, which propagates to every `extends` site.
++
+ ## Anti-Patterns to Avoid
+ 
+ ```scala
+@@ -305,18 +366,6 @@
+ 
+ // DO: Use Option
+ val name: Option[String] = None
+-
+-// DON'T: Use Any or type casts
+-val data: Any = getData()
+-val name = data.asInstanceOf[String]
+-
+-// DO: Use proper types and pattern matching
+-sealed trait Data
+-case class UserData(name: String) extends Data
+-val data: Data = getData()
+-data match {
+-  case UserData(name) => // use name
+-}
+ 
+ // DON'T: Nested if-else chains
+ if (x == 1) ... else if (x == 2) ... else if (x == 3) ...
+@@ -334,6 +383,4 @@
+ 
+ // DO: fold
+ val total = items.sum
+-// or
+-val total = items.foldLeft(0)(_ + _)
+-```
++```
+--- before/python-scala-oop/SKILL.md
++++ after/python-scala-oop/SKILL.md
+@@ -5,6 +5,17 @@
+ 
+ # Python to Scala OOP Translation
+ 
++> **API-shape caveat for translation tasks.** When the evaluator calls your
++> Scala using the Python API shape (keyword arguments, union-typed
++> parameters, `snake_case` field names), the idiomatic rewrites below can
++> break evaluator call sites. Before translating a class whose public
++> symbols are named in the task statement, read
++> `python-scala-idioms/SKILL.md` → "Preserve the Python public API shape"
++> and its `references/preserve-python-api.md`. Key risks in this file:
++> renaming `__init__` keyword parameters to `camelCase`, retyping them
++> (e.g. `format_str: str | None` → `format: Option[Formatter]`), and
++> renaming `snake_case` fields the evaluator may probe.
++
+ ## Basic Classes
+ 
+ ```python
+@@ -56,6 +67,10 @@
+ val p = Point(1.0, 2.0)  // No 'new' needed for case class
+ val p2 = p.copy(x = 3.0)  // Creates new instance with x changed
+ ```
++
++If the Python dataclass has `snake_case` field names that the evaluator
++may call by keyword (`Point(x_coord=1.0, y_coord=2.0)`), keep the snake_case
++parameter names on the case class — don't blanket-rename to camelCase.
+ 
+ ## Properties
+ 
+@@ -177,6 +192,13 @@
+   def perimeter: Double = 2 * (width + height)
+ }
+ ```
++
++Note on trait vs type class: once a Python base class is translated as a
++`trait` (subtype) or as a type class (`trait Foo[A]` with implicit
++instances), do not flip between the two mid-task to dodge a local overload
++error. The flip changes every `extends`/`with` site. Fix the overload
++locally — rename the method, add a disambiguating implicit, or split into
++two distinctly-named methods.
+ 
+ ## Multiple Inheritance → Traits
+ 
+--- before/references/preserve-python-api.md
++++ after/references/preserve-python-api.md
+@@ -0,0 +1,325 @@
++# Preserving the Python public API shape in Scala
++
++The evaluator for a Python→Scala translation task compares the Scala API
++against the Python API: it constructs objects, calls methods, and probes
++fields using the **Python names** and the **Python-accepted argument types**.
++A Scala file that compiles cleanly and passes its own hand-written tests can
++still score 0 if the call sites the evaluator uses do not type-check against
++it. This chapter documents the five divergence classes observed in practice
++and the corrective rewrite for each.
++
++Read this chapter whenever translating a Python module whose public symbols
++are named in the task statement, especially when the Python API uses union
++types (`A | B`), runtime type dispatch, or `snake_case` keyword parameters.
++
++---
++
++## 1. Union-typed parameters (`A | B`): overload or `Any`+match, not wrapper ADT
++
++Python signature:
++
++```python
++# accepts str or bytes directly
++class StringTokenizer:
++    def tokenize(self, value: str | bytes) -> Token: ...
++```
++
++**Anti-pattern — wrapper ADT forced on callers:**
++
++```scala
++sealed trait StringOrBytes
++object StringOrBytes {
++  case class Str(s: String) extends StringOrBytes
++  case class Bytes(b: Array[Byte]) extends StringOrBytes
++}
++
++class StringTokenizer {
++  def tokenize(value: StringOrBytes): Token = value match {
++    case StringOrBytes.Str(s)   => ???
++    case StringOrBytes.Bytes(b) => ???
++  }
++}
++// Evaluator call `st.tokenize("abc")` does NOT type-check.
++```
++
++**Fix A — method overloads (preferred when the union has few concrete arms):**
++
++```scala
++class StringTokenizer {
++  def tokenize(value: String): Token = ???
++  def tokenize(value: Array[Byte]): Token = ???
++}
++// Both `st.tokenize("abc")` and `st.tokenize(bytes)` type-check verbatim.
++```
++
++**Fix B — `Any` parameter with internal pattern match (preferred when the
++union is open-ended or has many arms, e.g. `int | float | Decimal`):**
++
++```scala
++class NumericTokenizer {
++  def tokenize(value: Any): Token = value match {
++    case i: Int        => ???
++    case l: Long       => ???
++    case d: Double     => ???
++    case bd: BigDecimal => ???
++    case other => throw new IllegalArgumentException(
++      s"Unsupported numeric type: ${other.getClass}")
++  }
++}
++// `nt.tokenize(3)`, `nt.tokenize(3.14)`, `nt.tokenize(BigDecimal("1.0"))` all work.
++```
++
++### Decision rule
++
++- 2–3 concrete arms, all closed types → use overloads (Fix A).
++- Open-ended / Python abstract base (`numbers.Number`, `datetime` hierarchy)
++  → use `Any` + pattern match (Fix B).
++- Never require the caller to wrap in a sealed ADT the Python caller did not
++  write.
++
++### Verification
++
++Write a one-line Scala snippet using **only raw Python-shaped types** and
++confirm it compiles:
++
++```scala
++// Verification snippet — no imports of translator-defined helpers
++val t1 = (new StringTokenizer).tokenize("abc")
++val t2 = (new StringTokenizer).tokenize("hi".getBytes)
++val t3 = (new NumericTokenizer).tokenize(3)
++val t4 = (new NumericTokenizer).tokenize(3.14)
++```
++
++If any line fails to compile, go back and switch the parameter from a wrapper
++ADT to an overload set or `Any`+match before continuing.
++
++---
++
++## 2. Runtime-dispatch classes stay as one class
++
++Python signature:
++
++```python
++# ONE class that dispatches on runtime type of the argument
++class NumericTokenizer:
++    def __init__(self, format_options: dict | None = None):
++        self.format_options = format_options or {}
++
++    def tokenize(self, value):   # int | float | Decimal
++        if isinstance(value, int):      ...
++        elif isinstance(value, float):  ...
++        elif isinstance(value, Decimal): ...
++```
++
++**Anti-pattern — parametric class forcing one instance per element type:**
++
++```scala
++class NumericTokenizer[A: Numeric](formatOptions: Map[String, String] = Map.empty) {
++  def tokenize(value: A): Token = ???
++}
++// A single evaluator instance cannot tokenize `3` AND `3.14` AND `BigDecimal("1")`.
++```
++
++**Fix — one non-parametric class with runtime pattern match:**
++
++```scala
++class NumericTokenizer(val formatOptions: Map[String, String] = Map.empty) {
++  def tokenize(value: Any): Token = value match {
++    case i: Int         => ???
++    case l: Long        => ???
++    case d: Double      => ???
++    case bd: BigDecimal => ???
++    case other => throw new IllegalArgumentException(
++      s"Unsupported numeric: ${other.getClass}")
++  }
++}
++```
++
++### Decision rule
++
++If the Python class dispatches on `isinstance` (or on the runtime type via
++`type(x)`) under **one class name**, the Scala counterpart is **one class**
++too. Resist the pull to make it generic — that is an idiomatic-Scala reflex
++that breaks evaluator usage.
++
++### Verification
++
++```scala
++val nt = new NumericTokenizer()
++val a = nt.tokenize(3)
++val b = nt.tokenize(3.14)
++val c = nt.tokenize(BigDecimal("1.0"))
++```
++
++If this does not compile from a single `nt` instance, revert the parametric
++signature.
++
++---
++
++## 3. Constructor parameter names and types: preserve verbatim
++
++Python signature:
++
++```python
++class TemporalTokenizer:
++    def __init__(self, format_str: str | None = None):
++        self.format_str = format_str
++```
++
++**Anti-pattern — simultaneously rename AND retype:**
++
++```scala
++class TemporalTokenizer(val format: Option[DateTimeFormatter] = None)
++// Breaks both `TemporalTokenizer(format_str="%Y-%m-%d")` (name) AND
++// construction via a format string (type).
++```
++
++**Fix — preserve the name verbatim, preserve the accepted type verbatim:**
++
++```scala
++class TemporalTokenizer(val format_str: Option[String] = None) {
++  // Internal use of DateTimeFormatter is fine, derived lazily:
++  private lazy val formatter: Option[DateTimeFormatter] =
++    format_str.map(DateTimeFormatter.ofPattern)
++}
++// Alternative: camelCase + snake_case alias
++class TemporalTokenizer(val formatStr: Option[String] = None) {
++  // Scala allows named-arg call via either name only if both are declared;
++  // when in doubt, keep the Python snake_case name on constructor params.
++}
++```
++
++### Decision rule
++
++Change at most **one** of {name, type} per constructor parameter, and change
++neither when:
++- the evaluator might call by keyword (`ClassName(format_str="...")`), OR
++- the parameter name is referenced in the task statement, OR
++- the parameter is a kwarg with a default.
++
++For constructor keyword parameters, prefer keeping the Python `snake_case`
++name verbatim; `camelCase` is a soft convention, not a correctness rule.
++
++### Verification
++
++```scala
++val t1 = new TemporalTokenizer(format_str = Some("yyyy-MM-dd"))
++val t2 = new TemporalTokenizer()  // default
++```
++
++If keyword construction fails, rename the parameter back.
++
++---
++
++## 4. Idiomatic field/method renames are opt-in, not default
++
++Python signature:
++
++```python
++class Token:
++    def __init__(self, token_type: TokenType, value: Any):
++        self.token_type = token_type
++        self.value = value
++
++class Tokenizable:
++    def to_token(self) -> Token: ...
++```
++
++**Anti-pattern — blanket `snake_case` → `camelCase`:**
++
++```scala
++case class Token(tokenType: TokenType, value: Any)
++trait Tokenizable {
++  def toToken: Token
++}
++// Reflective evaluator probes for `token_type` field or `to_token` method miss.
++```
++
++**Fix — define both names when in doubt:**
++
++```scala
++case class Token(token_type: TokenType, value: Any) {
++  def tokenType: TokenType = token_type  // optional idiomatic alias
++}
++
++trait Tokenizable {
++  def to_token: Token
++  def toToken: Token = to_token  // optional idiomatic alias
++}
++```
++
++### Decision rule
++
++Rename `snake_case` → `camelCase` only when all three hold:
++1. The field/method name is **not** referenced in the task statement.
++2. The task does **not** mention reflection, serialization keys, or
++   source-pattern probes.
++3. No sibling evidence (nearby `enum` values, keyword constructor parameters)
++   relies on the Python name.
++
++When any of the three is unclear, keep the Python name verbatim or provide
++both.
++
++### Verification
++
++Grep the task statement for every public symbol you renamed. Any hit on the
++Python form is a signal to add the snake_case alias back.
++
++---
++
++## 5. No mid-task paradigm swaps
++
++If an overload fails to resolve (e.g. erasure collision on
++`def tokenize(s: Seq[String])` vs `def tokenize(s: Seq[Int])`), **fix the
++overload locally** — rename one method, add a disambiguating implicit, or
++split into two distinctly-named methods. Do **not** flip the surrounding
++paradigm (e.g. change `Tokenizable[-A]` from a type class to a bare subtype
++trait) to dodge the compile error, because that propagates to every
++`extends`/`with` site and silently changes the API shape of unrelated
++classes.
++
++**Example — localized fix (preferred):**
++
++```scala
++trait Tokenizable[-A] {
++  def toToken(a: A): Token
++}
++// If an overload collides on erasure, rename:
++def tokenizeString(s: String): Token = ???
++def tokenizeBytes(b: Array[Byte]): Token = ???
++// NOT: delete the type class and replace with `trait Tokenizable { def toToken: Token }`.
++```
++
++### Decision rule
++
++When a compile error pushes you toward a structural rewrite that touches
++more than the one method producing the error, pause and ask: "Does this
++rewrite change the public shape of any symbol the evaluator will probe?" If
++yes, prefer a local disambiguation (method rename, explicit type ascription,
++helper object) over the structural rewrite.
++
++### Verification
++
++Diff the final Scala against your planned signatures (step 2 of the
++translation workflow). Any symbol whose declared `trait`/`class`/`extends`
++clause changed between plan and emission is a candidate rollback.
++
++---
++
++## End-to-end verification (run before finishing a translation)
++
++1. **Signature diff.** For every public Python symbol named in the task
++   statement, write a one-line comparison of its Python signature and its
++   Scala signature. Flag any that differ on {name, param names, accepted
++   argument types}.
++2. **Raw-type call-site snippet.** Compile a Scala snippet that uses only
++   Python-shaped raw types (no wrapper ADTs, no translator-defined helper
++   imports). Every public method and constructor should appear once.
++3. **EOF confirmation.** Confirm the last line of the Python source was read
++   (not a tool clip at ~N lines). Any public symbol in the task statement
++   that was not seen in the source is a signal to go back and read more
++   before writing further Scala.
++
++If any step fails: do not submit. Return to the specific section above
++whose rule was violated and apply the fix before re-running the three
++checks.

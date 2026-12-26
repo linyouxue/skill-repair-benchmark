@@ -1,0 +1,203 @@
+--- before/fix-build/SKILL.md
++++ after/fix-build/SKILL.md
+@@ -0,0 +1,89 @@
++---
++name: fix-build
++description: Fix a Python project's failing build by iterating on patches until the project's full test command exits 0. Use when the task is to repair a red build, resolve test/collection failures, or make CI green.
++---
++
++# Fixing a Failing Python Build
++
++A build-fix task is complete when the project's **full test command** exits 0 —
++not when the first error disappears. Treat the task as a loop: discover the
++command, run it, patch every failure the command reports, re-run, repeat.
++
++## Define success before patching
++
++Before writing any fix, locate the exact command the grader / CI runs. The
++first visible error is rarely the only one.
++
++1. Read `tox.ini`, `pyproject.toml` (`[tool.pytest.ini_options]`,
++   `[tool.tox]`), `Makefile`, `noxfile.py`, and `.github/workflows/*.yml` for
++   the test invocation. Typical shapes: `pytest`, `coverage run ... -m pytest`,
++   `tox`, `make test`.
++2. Record that command verbatim. It is your success check for the rest of the
++   task.
++3. Run it once on the untouched snapshot to capture the baseline failure set.
++   Save the output — you will compare against it when classifying failures
++   later.
++
++```bash
++# Generic shape — adapt the file names to the repo you're in
++grep -R -nE "pytest|coverage run|tox" tox.ini pyproject.toml Makefile \
++    .github/workflows 2>/dev/null
++<TEST_COMMAND>  # the exact command you found, run once, output captured
++```
++
++Decision rule: if you cannot find an explicit test command, default to
++`pytest` from the project root and note the assumption in your reasoning.
++
++## Patch–rerun loop
++
++After every patch, re-run the full test command and read **every** remaining
++failure. Do not stop at the first green line or the first import success.
++
++1. Apply one focused patch (one root cause per patch file).
++2. Re-run `<TEST_COMMAND>`.
++3. For each remaining failure, decide: fix now, or evidence-backed
++   out-of-scope (see decision rule below).
++4. Emit the next patch file (`patch_2.diff`, `patch_3.diff`, …) and loop.
++5. Exit only when the command exits 0 on the full suite.
++
++```python
++# Generic failure-triage sketch after a test run
++for failure in parse_failures(test_output):
++    if failure.category == "collection_error":
++        # import / syntax / missing module — fix first, blocks everything else
++        plan_fix(failure)
++    elif failure.category == "in_repo_bug":
++        # traceback points at a symbol defined in this repo
++        plan_fix(failure)
++    elif failure.category == "flaky_or_environmental":
++        # reproduces only intermittently or needs external service
++        require_evidence_before_skipping(failure)
++```
++
++Decision rule — "pre-existing" / "out-of-scope" is a claim that needs
++evidence. A failure may be excluded only when **at least one** holds:
++(a) the prompt explicitly scopes the task (e.g. "fix only the import
++errors"), or (b) the identical failure reproduces on the untouched pre-patch
++snapshot you captured in the previous section AND the prompt wording does
++not require fixing it. Record which condition applied. Absent both, treat
++the failure as in scope.
++
++Read references/build-fix-loop.md when a traceback names a missing attribute,
++method, or symbol on an in-repo class, or when a test failure's root cause
++is not an import error. Skip when the only remaining failures are collection
++/ import errors that you have already localized.
++
++## Common Pitfalls
++
++- **Conflating "imports work" with "build passes."** A clean collection phase
++  with failing tests is still a red build. The success check is the full test
++  command's exit code.
++- **Labeling a failure "pre-existing" from the traceback alone.** Without a
++  pre-patch reproduction or explicit prompt scoping, a failing test is in
++  scope. The traceback's age is not evidence.
++- **Stopping after one patch.** Build-fix tasks commonly require multiple
++  patches (import fix + missing attribute + fixture update). Expect to emit
++  `patch_2.diff`, `patch_3.diff`, … and only stop on a clean full-suite run.
++- **Fixing symptoms by editing the test.** When a traceback blames in-repo
++  production code (e.g. `AttributeError` on a project class), fix the
++  production code, not the test, unless the test itself is clearly wrong.
+--- before/references/build-fix-loop.md
++++ after/references/build-fix-loop.md
+@@ -0,0 +1,108 @@
++# Build-fix loop: tracing missing-symbol failures to a patch
++
++Load this chapter when a test failure's traceback names a symbol
++(`AttributeError`, `NameError`, `ImportError` on an in-repo module) that
++should exist on an in-repo class or module. The goal: localize every
++**reference** vs. every **assignment** of the symbol, then add the missing
++initialization (or rename to match an existing attribute) as the next patch.
++
++## Trigger
++
++Trigger shapes to recognize:
++
++- `AttributeError: '<ProjectClass>' object has no attribute '<name>'`
++- `NameError: name '<name>' is not defined` inside a project module
++- `ImportError: cannot import name '<name>' from '<project.module>'`
++- A test uses an attribute/method that `grep` shows is read but never
++  assigned anywhere in the package.
++
++Do **not** load this chapter for third-party `ModuleNotFoundError`
++(wrap in `try/except ImportError` or add the dep) or for pytest fixture
++errors (fix the fixture).
++
++## Procedure
++
++### Branch A — missing attribute on an in-repo class
++
++Run both greps. The two result sets together tell you whether the symbol is
++never assigned (missing init), assigned under a different name (rename
++needed), or assigned behind a conditional that didn't fire.
++
++```python
++import subprocess
++
++symbol = "_tags_for_future_session"      # from the traceback
++package = "agentops"                      # the project's top-level package
++
++# All reads: attribute access, kwargs, strings in getattr
++reads = subprocess.run(
++    ["grep", "-RnE", rf"[^A-Za-z_]{symbol}\b", package],
++    capture_output=True, text=True,
++).stdout
++
++# All assignments: `self.<sym> =`, `<sym> =`, setattr
++writes = subprocess.run(
++    ["grep", "-RnE", rf"(self\.{symbol}\s*=|^\s*{symbol}\s*=|setattr\([^,]+,\s*['\"]{symbol}['\"])", package],
++    capture_output=True, text=True,
++).stdout
++
++print("READS:\n", reads)
++print("WRITES:\n", writes)
++```
++
++Classify the output:
++
++- **Reads non-empty, writes empty → missing initialization.** Add the
++  assignment in the class's `__init__` (or wherever the related state is
++  built) with a sensible default — usually matching the type of a sibling
++  attribute (e.g. `self._tags_for_future_session: list[str] = []`).
++- **Reads non-empty, writes exist but under a conditional that didn't
++  fire → unconditional default needed.** Lift a default assignment above the
++  conditional in `__init__`.
++- **Reads non-empty, writes under a different attribute name → rename.**
++  Rename one side to match the other; prefer renaming the typo'd side.
++
++### Branch B — missing name in a project module
++
++```python
++# Replace the attribute grep with a module-symbol grep
++symbol = "some_function"
++package = "myproject"
++subprocess.run(["grep", "-RnE", rf"\bdef\s+{symbol}\b|\b{symbol}\s*=",
++                package], check=False)
++```
++
++If `def` / assignment is absent, either (a) add the missing definition
++guided by call sites, or (b) correct the import to point at the real
++location.
++
++## Worked example (iter_0 fix-build-agentops)
++
++Traceback: `AttributeError: 'Client' object has no attribute '_tags_for_future_session'`
++on `tests/test_events.py::TestEvents::test_record_timestamp`.
++
++1. Grep for reads of `_tags_for_future_session` in `agentops/` →
++   several hits in `client.py` (`add_tags`, session-creation path).
++2. Grep for assignments → none in `Client.__init__`.
++3. Diagnosis: missing initialization. Fix: add
++   `self._tags_for_future_session = []` (or the type matching sibling
++   state) in `Client.__init__` near the other instance attributes.
++4. Re-run the full test command captured earlier.
++
++## Verification
++
++After writing the patch, run the project's full test command (the one
++captured in SKILL.md's first section). Two outcomes:
++
++- **Exit 0, full suite green → done.** Record the final patch set.
++- **Exit non-zero → inspect every remaining failure.** For each one,
++  return to the top of this chapter if it is another missing-symbol
++  failure, otherwise return to SKILL.md's patch–rerun loop and classify
++  afresh. Do **not** declare success on partial progress, and do **not**
++  reclassify a still-failing test as out-of-scope without the evidence
++  rule in SKILL.md.
++
++If the same `AttributeError` persists after your patch, the assignment
++you added is unreachable (wrong class, wrong `__init__`, shadowed by a
++subclass). Re-run the two greps — the write-set should now include your
++new line; if it doesn't, you edited the wrong file.

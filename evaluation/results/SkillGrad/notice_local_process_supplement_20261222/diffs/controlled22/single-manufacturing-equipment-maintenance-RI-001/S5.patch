@@ -1,0 +1,388 @@
+--- before/references/peak-requirement-derivation.md
++++ after/references/peak-requirement-derivation.md
+@@ -0,0 +1,70 @@
++# Peak requirement derivation (avoid over-generalizing alloy-scoped guidance)
++
++Use this chapter when you must compute peak-temperature compliance and the handbook language might be scoped (eutectic vs lead-free, paste-specific guidance, “~X°C above melting/liquidus”).
++
++## Goal
++
++Derive `required_min_peak_c` in a way that is faithful to the handbook’s scope. Do not default to `liquidus + margin` unless the handbook explicitly defines that rule for the alloy/paste in question.
++
++## Procedure
++
++1. Identify the alloy/paste context (from handbook section heading, profile family, or prompt inputs).
++2. Extract peak requirement rule(s) from the matching context:
++   - absolute minimum peak, or
++   - margin above melting/liquidus, or
++   - a recommended peak range.
++3. If multiple rules apply, compute the strictest *enforceable* minimum requirement.
++4. If you cannot establish scope (e.g., sentence about a specific alloy but your runs use unknown alloy), treat the requirement as a blocking dependency and escalate retrieval.
++
++## Runnable example
++
++```python
++
++def derive_required_min_peak(liquidus_c, rule):
++    """rule: dict with optional keys: abs_min_peak_c, margin_above_liquidus_c, scope_ok"""
++    if not rule.get("scope_ok", False):
++        return None
++
++    candidates = []
++    if rule.get("abs_min_peak_c") is not None:
++        candidates.append(float(rule["abs_min_peak_c"]))
++    if rule.get("margin_above_liquidus_c") is not None and liquidus_c is not None:
++        candidates.append(float(liquidus_c) + float(rule["margin_above_liquidus_c"]))
++
++    return max(candidates) if candidates else None
++
++# Branch A: scope verified, margin rule applies
++rule_a = {"scope_ok": True, "abs_min_peak_c": None, "margin_above_liquidus_c": 20}
++print(derive_required_min_peak(183, rule_a))
++
++# Branch B: scope not verified (e.g., eutectic-only sentence but unknown alloy)
++rule_b = {"scope_ok": False, "abs_min_peak_c": None, "margin_above_liquidus_c": 20}
++print(derive_required_min_peak(183, rule_b))
++```
++
++## Runtime branches you must implement
++
++- **Branch A (scope verified):** apply the rule(s) and compute `required_min_peak_c`.
++- **Branch B (scope ambiguous/mismatched):** set `required_min_peak_c = None` and *stop* compliance evaluation that depends on it; escalate handbook retrieval (search headings/tables for alloy-specific peak guidance).
++
++## Verification (with corrective action)
++
++1. Verify that every non-null `required_min_peak_c` has:
++   - an extracted source quote/page reference, and
++   - a recorded scope condition that matches the alloy/paste used.
++2. If verification fails:
++   - revert `required_min_peak_c` to `None`,
++   - broaden handbook search terms (Tp, peak, max product temp, margin above liquidus/melting, alloy name),
++   - re-derive using the correctly scoped rule before writing any dependent pass/fail outputs.
++
++```python
++
++def verify_peak_rule(required_min_peak_c, source_ref, scope_ok):
++    if required_min_peak_c is None:
++        return True
++    assert source_ref, "missing source reference for non-null required_min_peak_c"
++    assert scope_ok is True, "non-null required_min_peak_c but scope_ok is not True"
++    return True
++
++verify_peak_rule(203.0, source_ref="handbook p.12", scope_ok=True)
++```
+--- before/references/representative-thermocouple-policy.md
++++ after/references/representative-thermocouple-policy.md
+@@ -0,0 +1,97 @@
++# Representative thermocouple policy (location-driven, not outcome-driven)
++
++Use this chapter when the handbook gives thermocouple placement guidance (e.g., cold spot, largest/smallest mass, named positions) but your outputs require a single run-level thermocouple (`tc_id`) and metric value.
++
++## Goal
++
++Translate handbook language like “thermocouple the largest and smallest device” into an explicit, testable selection policy that maps `tc_location` → which sensor(s) are eligible to represent the run.
++
++## Procedure
++
++1. **Extract placement terms** from the handbook and map them to allowed `tc_location` labels in the dataset.
++2. Build a `location_priority` list ordered from most to least representative.
++3. Apply the policy consistently for each metric (ramp/TAL/peak). Do **not** switch between max/min across all thermocouples unless the handbook explicitly says “worst case across all sensors.”
++4. Define a **fallback** only when the intended locations are missing in a run.
++
++## Runnable example
++
++```python
++from collections import defaultdict
++
++# Example inputs (replace with real df-derived rows)
++rows = [
++    {"run_id": "R1", "tc_id": "1", "tc_location": "largest_mass", "value": 1.2},
++    {"run_id": "R1", "tc_id": "2", "tc_location": "smallest_mass", "value": 1.8},
++    {"run_id": "R1", "tc_id": "3", "tc_location": "ambient", "value": 0.9},
++]
++
++cfg = {
++    "representative_tc_policy": {
++        "metric": {
++            "mode": "named_location",
++            "location_priority": ["largest_mass", "smallest_mass"],
++            "fallback": "any",   # or "worst_case"
++        }
++    }
++}
++
++def pick_representative(rows_one_run, policy):
++    mode = policy["mode"]
++    if mode == "named_location":
++        for loc in policy.get("location_priority", []):
++            cand = [r for r in rows_one_run if r.get("tc_location") == loc and r.get("value") is not None]
++            if cand:
++                return sorted(cand, key=lambda r: (r["tc_id"]))[0]
++        # fallback branch
++        if policy.get("fallback") == "worst_case":
++            cand = [r for r in rows_one_run if r.get("value") is not None]
++            return sorted(cand, key=lambda r: (-r["value"], r["tc_id"]))[0] if cand else None
++        if policy.get("fallback") == "any":
++            cand = [r for r in rows_one_run if r.get("value") is not None]
++            return sorted(cand, key=lambda r: (r["tc_id"]))[0] if cand else None
++        return None
++    elif mode == "worst_case":
++        cand = [r for r in rows_one_run if r.get("value") is not None]
++        return sorted(cand, key=lambda r: (-r["value"], r["tc_id"]))[0] if cand else None
++    else:
++        raise ValueError(f"unknown mode: {mode}")
++
++picked = pick_representative(rows, cfg["representative_tc_policy"]["metric"])
++print(picked)
++```
++
++## Runtime branches you must implement
++
++- **Branch A (intended locations exist):** pick the first matching location in `location_priority`, tie-break by smallest `tc_id`.
++- **Branch B (intended locations missing):** apply `fallback` (either pick any deterministic TC, or pick worst-case if the handbook explicitly allows it).
++
++## Verification (with corrective action)
++
++After computing outputs for a sample of runs:
++
++1. **Verify selection uses location policy:** for each sampled run, assert the chosen `tc_id` is from the highest-priority available `tc_location`.
++2. If the assertion fails:
++   - print the run’s available `(tc_id, tc_location)` pairs,
++   - update `location_priority` to match the handbook’s wording *and* the dataset’s labels,
++   - re-run the metric computation before writing final JSONs.
++
++```python
++
++def verify_location_policy(run_rows, picked, location_priority):
++    if picked is None:
++        return True
++    available_locs = {r.get("tc_location") for r in run_rows}
++    expected = None
++    for loc in location_priority:
++        if loc in available_locs:
++            expected = loc
++            break
++    if expected is None:
++        return True  # nothing to verify; all intended locations absent
++    assert picked.get("tc_location") == expected, (
++        f"picked tc_location={picked.get('tc_location')} but expected={expected}"
++    )
++    return True
++
++verify_location_policy(rows, picked, ["largest_mass", "smallest_mass"])
++```
+--- before/reflow-machine-maintenance-guidance/SKILL.md
++++ after/reflow-machine-maintenance-guidance/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: reflow-machine-maintenance-guidance
+-description: Answer reflow equipment maintenance questions by extracting definitions and limits from the handbook and computing thermocouple and MES metrics deterministically.
++description: Answer reflow equipment maintenance questions by extracting definitions and limits from a handbook and computing thermocouple/MES metrics deterministically.
+ ---
+ 
+ This skill should be considered when you need to answer reflow equipment maintenance questions based on thermocouple data, MES data, defect data, and reflow technical handbooks.
+@@ -8,17 +8,25 @@
+ ## Handbook-first planning (prevent definition→algorithm mapping errors)
+ 
+ 1. Extract *each* handbook term into an explicit algorithm choice in a config object (region/window type, metric equation, sensor-selection policy); do not silently assume an implementation.
+-2. For each metric, bind two decisions explicitly: **(a)** region/window definition and **(b)** “representative thermocouple” policy; do not choose a TC by outcome (max/min) unless the handbook explicitly frames acceptance as worst/best case.
+-3. Classify each region/window as one of: **temperature band**, **time window**, **zone/section window**. Prefer the handbook’s section/zone definition when present; use a temperature band only when the handbook defines the metric in that band.
+-4. If a region is a temperature band, decide how to handle **boundary crossings** (segments entering/leaving the band). Use interpolation rather than dropping crossing segments.
+-5. Confirm the ramp-rate computation method the handbook intends (max local slope vs average ΔT/Δt between defined points vs other stated equation); if unclear, run a spot-check comparing plausible implementations before finalizing outputs.
+-6. Treat any prompt-implied handbook numeric limit as a **blocking dependency**: if an initial search doesn’t find it, escalate retrieval before computing dependent outputs.
++2. For each metric, bind three decisions explicitly: **(a)** region/window definition, **(b)** metric equation, and **(c)** “representative thermocouple” selection policy derived from handbook placement guidance.
++3. Treat “representative thermocouple” as a **filter/priority over `tc_location`** (e.g., named location, cold spot, largest/smallest mass). Do not reduce across all thermocouples by min/max unless the handbook explicitly frames acceptance as worst/best case across sensors.
++4. Classify each region/window as one of: **temperature band**, **time window**, **zone/section window**. Prefer the handbook’s section/zone definition when present; use a temperature band only when the handbook defines the metric in that band.
++5. If a region is a temperature band, decide how to handle **boundary crossings** (segments entering/leaving the band). Use interpolation rather than dropping crossing segments.
++6. Confirm the ramp-rate computation method the handbook intends (max local slope vs average ΔT/Δt between defined points vs other stated equation); if unclear, run a spot-check comparing plausible implementations before finalizing outputs.
++7. Treat any prompt-implied handbook numeric limit as a **blocking dependency**: if an initial search doesn’t find it, escalate retrieval before computing dependent outputs.
++8. Do not generalize a handbook statement scoped to a specific alloy/paste (e.g., a eutectic “~20°C above melting” note) into a universal rule (e.g., `required_min_peak = liquidus + margin`) unless the handbook explicitly presents it as a general margin-above-liquidus rule for the alloy in question.
+ 
+ ```python
+ cfg = {
+   "regions": {"name": {"type": "temp_band" or "time_band" or "zone_band", "params": {}}},
+   "metric_defs": {"metric": {"equation": "finite_difference" or "avg_between_points", "limit": None}},
+-  "representative_tc_policy": {"metric": "handbook_named" or "cold_spot" or "worst_case"},
++  "representative_tc_policy": {
++    "metric": {
++      "mode": "named_location" or "cold_spot" or "worst_case",
++      "location_priority": [],  # ordered list of allowed tc_location labels
++      "fallback": "any" or "worst_case",
++    }
++  },
+ }
+ # Keep cfg as the single source of truth used by all computations.
+ ```
+@@ -28,6 +36,10 @@
+ Read references/preheat-ramp-interpretation.md when ramp is defined over a temperature band or “preheat” is ambiguous between section vs temperature range. Skip when the handbook provides an explicit time/zone window and an explicit ramp computation rule.
+ 
+ Read references/handbook-threshold-retrieval-escalation.md when a prompt-implied numeric requirement (e.g., peak minimum, TAL limits, ramp limit) is missing after an initial handbook text search. Skip when all required limits are already extracted as numbers with a quoted handbook source.
++
++Read references/representative-thermocouple-policy.md when the handbook mentions thermocouple placement guidance (cold spot, largest/smallest mass, named locations) but the computation needs a single run-level value. Skip when the handbook explicitly says to take worst/best case across all thermocouples.
++
++Read references/peak-requirement-derivation.md when peak-temperature compliance depends on alloy/paste-specific guidance or a “margin above liquidus/melting” statement. Skip when the handbook provides an explicit universal min peak rule.
+ 
+ ## Thermocouple metric recipes (generic)
+ 
+@@ -55,25 +67,27 @@
+ ## Run-level reduction across thermocouples (representative sensor)
+ 
+ 1. Compute the metric per thermocouple first.
+-2. Select the run-level “representative” thermocouple using the handbook’s policy for that metric (named location / cold spot / worst case), not by whichever TC gives the most convenient pass/fail outcome.
++2. Choose the run-level “representative” thermocouple by **handbook policy** (named location / cold spot / worst case). Implement named-location policies by filtering/priority over `tc_location`, with a documented fallback only when required locations are missing.
+ 3. Apply deterministic tie-breaks when multiple thermocouples have the same metric value (e.g., pick smallest `tc_id`).
+ 
+ ```python
+-def pick_representative(items, mode="max"):
+-    # items: list of (tc_id, value) with value not None
+-    if not items:
+-        return None, None
+-    if mode == "max":
+-        return sorted(items, key=lambda x: (-x[1], x[0]))[0]
+-    return sorted(items, key=lambda x: (x[1], x[0]))[0]
++
++def pick_by_location_priority(rows, location_priority):
++    # rows: list of dicts with keys {tc_id, tc_location, value}
++    for loc in location_priority:
++        cand = [r for r in rows if r.get("tc_location") == loc and r.get("value") is not None]
++        if cand:
++            return sorted(cand, key=lambda r: (r["tc_id"]))[0]
++    return None
+ ```
+ 
+-Decision rule: if the handbook provides placement guidance (e.g., “cold spot”, “largest thermal mass”), treat that as a named policy; do not substitute min/max across TCs unless the handbook explicitly equates that guidance to a worst/best-case reduction.
++Decision rule: if the handbook provides placement guidance, treat it as a named policy; do not substitute min/max across all thermocouples unless the handbook explicitly equates that guidance to a worst/best-case reduction.
+ 
+ ## Common Pitfalls
+ 
+ - Finalizing a `null` handbook threshold after a shallow text search and continuing as if compliance checks are valid (often yields empty failing lists).
+ - Implementing a handbook term (e.g., “preheat”, “representative thermocouple”) without first pinning it to an explicit region/window, equation, and selection policy in config.
+ - Temperature-band computations that drop boundary-crossing segments instead of interpolating (systematically under/over-estimating maxima/minima).
+-- Picking min vs max across thermocouples without tying it to the handbook’s placement guidance (named location / cold spot / worst case).
++- Picking min/max across thermocouples as a default “representative” reduction even though the handbook implies a named location (cold spot / largest/smallest mass / explicit placement guidance).
++- Turning a statement scoped to a specific alloy/paste into a universal numeric rule (e.g., assuming every alloy requires `liquidus + margin` without handbook support).
+ - Failing to spot-check a plausible alternate interpretation when the handbook language is descriptive (“generally between…”) rather than prescriptive.
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -58,9 +58,9 @@
+ - Thermal profile overview: defines “preheat”, “soak”, “reflow”, “cooling”.
+ - Ramp rate guidance: “ramp”, “slope”, “°C/s”, “C/s”.
+ - Liquidus & wetting time: “liquidus”, “time above liquidus”, “TAL”, “wetting”.
+-- Peak temperature guidance: “peak”, “minimum peak”, “margin above liquidus”.
++- Peak temperature guidance: “peak”, "Tp", “minimum peak”, “margin above liquidus/melting”.
+ - Conveyor / dwell feasibility: “conveyor speed”, “dwell time”, “heated length”, “zone length”, “time-in-oven”.
+-- Thermocouple placement: “cold spot”, “worst case”, “representative sensor”.
++- Thermocouple placement: “cold spot”, “worst case”, “representative sensor”, “largest mass”, “smallest mass”.
+ 
+ Goal: extract a compact config object from the handbook and use it for all computations:
+ 
+@@ -78,10 +78,10 @@
+   },
+   "liquidus": {"source": "mes_log" or "handbook_constant", "value_c": None},
+   "representative_tc_policy": {
+-    # Must be tied to handbook placement guidance; do not select a TC by outcome unless handbook says worst/best case.
+-    "q01": "handbook_named",
+-    "q02": "handbook_named",
+-    "q03": "handbook_named",
++    # Treat as filter/priority over tc_location; do not select a TC by outcome unless handbook says worst/best case.
++    "q01": {"mode": "named_location", "location_priority": [], "fallback": "any"},
++    "q02": {"mode": "named_location", "location_priority": [], "fallback": "any"},
++    "q03": {"mode": "named_location", "location_priority": [], "fallback": "any"},
+   },
+   "metric_equations": {
+     # e.g., ramp is "max_local_slope" vs "avg_between_points"; lock in per handbook.
+@@ -94,6 +94,10 @@
+ If multiple constraints exist in the handbook, implement all and apply the **strictest binding constraint**, documenting which one binds.
+ 
+ Read references/preheat-ramp-interpretation.md when Q01 ramp is defined over a temperature range or “preheat” is ambiguous between section vs temperature band. Skip when the handbook explicitly defines the preheat window (time/zone) *and* the ramp computation method.
++
++Read references/representative-thermocouple-policy.md when the handbook mentions thermocouple placement guidance (cold spot, largest/smallest mass, named locations) but the computation needs a single run-level value. Skip when the handbook explicitly says to take worst/best case across all thermocouples.
++
++Read references/peak-requirement-derivation.md when peak-temperature compliance depends on alloy/paste-specific guidance or a “margin above liquidus/melting” statement. Skip when the handbook provides an explicit universal min peak rule.
+ 
+ ---
+ 
+@@ -174,16 +178,17 @@
+ - If selecting maximum metric: choose `(max_value, smallest_tc_id)`.
+ - If selecting minimum metric: choose `(min_value, smallest_tc_id)`.
+ 
+-**Representative thermocouple must follow handbook placement guidance per metric.** If the handbook is ambiguous, explicitly choose a policy, document it if allowed, and keep it deterministic.
+-
+-```python
+-def select_item(items, mode="min"):
+-    # items: list of (tc_id, value) with value not None
+-    if not items:
+-        return None, None
+-    if mode == "max":
+-        return sorted(items, key=lambda x: (-x[1], x[0]))[0]
+-    return sorted(items, key=lambda x: (x[1], x[0]))[0]
++**Representative thermocouple must follow handbook placement guidance per metric.** Implement named-location guidance as a location-priority filter over `tc_location`, with a fallback only when those locations are missing.
++
++```python
++
++def select_representative(rows, location_priority):
++    # rows: list of dicts with keys {tc_id, tc_location, value}
++    for loc in location_priority:
++        cand = [r for r in rows if r.get("tc_location") == loc and r.get("value") is not None]
++        if cand:
++            return sorted(cand, key=lambda r: (r["tc_id"]))[0]
++    return None
+ ```
+ 
+ ### 5. Peak and margin
+@@ -191,13 +196,12 @@
+ Per TC:
+ - `peak_tc = max(temp_c)`
+ 
+-Run-level behavior depends on handbook’s “cold spot / worst case” guidance; commonly:
+-- `min_peak_run = min(peak_tc)` (tie by tc_id)
++Run-level behavior depends on handbook’s “cold spot / worst case” guidance; do not default to `min(peak_tc)` unless the handbook explicitly says the limiting/cold-spot sensor should govern.
+ 
+ Requirement derivation:
+ - If handbook gives absolute min peak: `required_min_peak_c = that value`
+-- If handbook gives margin above liquidus: `required_min_peak_c = liquidus + peak_margin`
+-- If it gives both, apply the stricter (higher) required minimum.
++- If handbook gives margin above liquidus/melting for the alloy in question: `required_min_peak_c = liquidus + peak_margin`
++- If scope is ambiguous (e.g., a sentence about a specific eutectic alloy): do not generalize; extract the alloy-specific rule or escalate retrieval.
+ 
+ Runs with **no thermocouple data**: failing for peak by task requirement.
+ 
+@@ -260,7 +264,7 @@
+ - Definition of “preheat” region (temp band / zone band / time band)
+ - Ramp equation definition (max local slope vs average ΔT/Δt, etc.)
+ - Ramp limit (°C/s)
+-- Representative TC rule for ramp (handbook-guided)
++- Representative TC rule for ramp (handbook-guided; location priority)
+ 
+ Compute:
+ - For each run and each TC: ramp within preheat region using the handbook-defined equation.
+@@ -272,15 +276,17 @@
+ Handbook requirements:
+ - TAL window definition, min/max TAL
+ - Liquidus temperature source/value
++- Representative TC rule for TAL (handbook-guided; location priority)
+ 
+ Compute TAL using interpolation.
+-Representative TC: follow handbook; if ambiguous, choose the policy explicitly and keep it deterministic.
+ 
+ ### Q03 (/app/output/q03.json) – Peak requirement
+ Handbook requirements:
+-- Peak requirement rule (absolute min and/or margin above liquidus)
+-
+-Compute per TC peak; select run’s limiting TC per handbook.
++- Peak requirement rule (absolute min and/or margin above liquidus/melting)
++- Scope: alloy/paste applicability (do not universalize a scoped statement)
++- Representative TC rule for peak (handbook-guided; location priority or cold spot)
++
++Compute per TC peak; select run’s representative/limiting TC per handbook.
+ If run has no TC data: failing.
+ 
+ ### Q04 (/app/output/q04.json) – Conveyor speed feasibility
+@@ -335,5 +341,6 @@
+ - Treating a prompt-implied handbook numeric threshold as optional and defaulting it to `null` after a shallow search, which silently neuters downstream failing/violating-run lists.
+ - Implementing a handbook term (e.g., “preheat”, “representative thermocouple”) without first pinning it to an explicit region/window and selection policy in config.
+ - Temperature-band computations that drop boundary-crossing segments instead of interpolating (systematically under/over-estimating maxima/minima).
+-- Picking min vs max across thermocouples without tying it to the handbook’s placement guidance (named location / cold spot / worst case).
++- Picking min/max across thermocouples without tying it to the handbook’s placement guidance (named location / cold spot / worst case).
++- Turning a statement scoped to a specific alloy/paste into a universal numeric rule (e.g., assuming every alloy requires `liquidus + margin` without handbook support).
+ - Failing to spot-check a plausible alternate interpretation when the handbook language is descriptive (“generally between…”) rather than prescriptive.

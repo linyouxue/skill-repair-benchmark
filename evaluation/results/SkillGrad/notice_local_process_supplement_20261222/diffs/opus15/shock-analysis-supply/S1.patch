@@ -1,0 +1,534 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: xlsx
+-description: "Comprehensive spreadsheet creation, editing, and analysis with support for formulas, formatting, data analysis, and visualization. When Claude needs to work with spreadsheets (.xlsx, .xlsm, .csv, .tsv, etc) for: (1) Creating new spreadsheets with formulas and formatting, (2) Reading or analyzing data, (3) Modify existing spreadsheets while preserving formulas, (4) Data analysis and visualization in spreadsheets, or (5) Recalculating formulas"
++description: "Create, edit, and analyze spreadsheets (.xlsx, .xlsm, .csv, .tsv). Covers formulas, formatting, data analysis, visualization, template editing, Excel-feature tasks (Solver, Goal Seek), and recalculating workbooks produced by openpyxl."
+ license: Proprietary. LICENSE.txt has complete terms
+ ---
+ 
+@@ -70,6 +70,58 @@
+ 
+ **LibreOffice Required for Formula Recalculation**: You can assume LibreOffice is installed for recalculating formula values using the `recalc.py` script. The script automatically configures LibreOffice on first run
+ 
++## Inspect provided templates before writing
++
++When the task supplies a workbook template, every column, row, and header already encodes expected semantics (which variable goes where, units, year range). Writing before reading causes variable-choice mistakes and unit-scale mistakes that no downstream formula will fix.
++
++Before writing a single value:
++
++1. `load_workbook(path)` and iterate `wb.sheetnames` — open EVERY sheet, including any `Notes`, `README`, `Metadata`, or `Definitions` sheet.
++2. For each column/row you intend to fill, record: exact header text, implied units (ratio vs index vs currency scale), year/row range, and any variable-name hint in the header.
++3. If the mandated source ships its own metadata/variable-definitions sheet, open and read it — pick which source variable fills each template column from the metadata, not from a guess.
++
++```python
++from openpyxl import load_workbook
++wb = load_workbook(template_path)
++for name in wb.sheetnames:
++    ws = wb[name]
++    # record headers for every column you plan to fill
++    headers = [ws.cell(row=header_row, column=c).value for c in range(1, ws.max_column + 1)]
++    # inspect any metadata/notes rows above or below the table
++```
++
++Decision rule: if the template header implies units different from the raw source (e.g. header says millions, source gives units), add an Excel cell comment on the first data cell showing the conversion factor explicitly.
++
++Read references/template-inspection.md when the template has multiple sheets, a metadata/notes sheet, or when you must choose which source variable fills a given template column. Skip when creating a brand-new workbook with no supplied template.
++
++## Honor mandated data sources and tools
++
++When the task names a specific data source (a URL, a named dataset release, a specific vintage) and/or a specific acquisition tool (Playwright MCP browser, a named Python/R package, an API), those names are binding. The common failure is: the easy path breaks (404, timeout, parse error) and the executor silently substitutes typed-in values from memory, often with a false provenance claim.
++
++Rules:
++
++- A 404 or parse failure on a direct URL is NOT a license to hardcode. It is a trigger to escalate to the mandated fallback (e.g. Playwright MCP browser) or to actually extract from the named package.
++- Never cite a source you did not actually open. If you claim "from package X" or "from URL Y", the extraction/fetch must have happened in this run.
++- Every raw-data cell written from an external source MUST carry an Excel cell comment naming the exact source actually used (URL + access date, or package name + version + file path inside the archive).
++- When the mandated dataset ends before the required horizon, do NOT fill the gap with CAGR, linear interpolation, or any other convenience formula. Check for a newer vintage; check for a documented bridge/extension series; only if neither exists, leave the cells blank with a comment "source ends YYYY; no authoritative extension found".
++
++```python
++# Generic acquisition skeleton — exhaust mandated path before escalating
++def acquire(source_spec):
++    try:
++        return direct_download(source_spec.url)        # 1. direct URL
++    except (HTTPError, ParseError):
++        pass
++    try:
++        return extract_from_named_package(source_spec)  # 2. named package / archive
++    except (NotFound, ExtractError):
++        pass
++    return playwright_mcp_fetch(source_spec)            # 3. mandated browser path
++    # 4. if all mandated paths fail: surface blocker; do NOT type values from memory
++```
++
++Read references/live-data-acquisition.md when the task names a specific online data source, a specific acquisition tool (Playwright MCP, a named package), or when the mandated source ends before the required horizon. Skip when all inputs are supplied in the task prompt or the template itself.
++
+ ## Reading and analyzing data
+ 
+ ### Data analysis with pandas
+@@ -125,6 +177,30 @@
+ ```
+ 
+ This applies to ALL calculations - totals, percentages, ratios, differences, etc. The spreadsheet should be able to recalculate when source data changes.
++
++### Excel Solver / Goal Seek / Data Table tasks
++
++When the task mandates an Excel-native solver feature (Solver, Goal Seek, Data Table, Scenario Manager), the workbook itself must contain the wiring — pre-solving the problem in Python/numpy and pasting the solved values into the changing cells is a failure mode even when the pasted numbers are numerically correct.
++
++Required structure:
++- **Changing cells**: left as editable inputs with reasonable initial guesses (zeros or a copy of the source series are both fine). Label as a guess with a cell comment.
++- **Objective cell**: an Excel formula whose value depends on the changing cells. The grader must be able to perturb a changing cell and watch the objective react.
++- **Constraints**: written as Excel formulas referencing the changing cells, not pre-evaluated numbers.
++
++```python
++# Generic Solver wiring pattern
++for i, row in enumerate(data_rows, start=first_row):
++    sheet.cell(row=row, column=input_col).value = source_value[i]        # input (blue)
++    sheet.cell(row=row, column=changing_col).value = source_value[i]     # initial guess
++    sheet.cell(row=row, column=residual_col).value = (
++        f"={input_col_letter}{row}-{changing_col_letter}{row}"            # formula
++    )
++sheet[objective_cell] = f"=SUMPRODUCT({residual_range},{residual_range})" # drives Solver
++```
++
++Decision rule: if your implementation would still produce the right numbers after someone deletes the entire Python script, Solver was NOT wired — the cells are hardcoded. The wiring must live inside the workbook.
++
++Read references/excel-solver-setup.md when the task names Excel Solver, Goal Seek, Data Table, or Scenario Manager, or when a step requires minimizing/maximizing an objective subject to constraints. Skip when the computation is a straightforward formula chain with no optimization step.
+ 
+ ## Common Workflow
+ 1. **Choose tool**: pandas for data, openpyxl for formulas/formatting
+@@ -237,6 +313,10 @@
+ - [ ] **Division by zero**: Check denominators before using `/` in formulas (#DIV/0!)
+ - [ ] **Wrong references**: Verify all cell references point to intended cells (#REF!)
+ - [ ] **Cross-sheet references**: Use correct format (Sheet1!A1) for linking sheets
++- [ ] **Unread template**: Values written before every sheet (including metadata/notes) was opened — causes wrong variable choice and wrong unit scaling
++- [ ] **False provenance / silent hardcoding**: Values typed from memory after a mandated fetch failed; cell comments cite sources that were never actually opened
++- [ ] **Convenience extrapolation**: Gaps between a dataset's end year and the required horizon filled with CAGR or linear-interp instead of locating a newer vintage or leaving cells blank with a provenance comment
++- [ ] **Pre-solved Solver cells**: Objective-cell task delivered with numpy-computed numbers pasted into the changing cells; objective is not a live formula
+ 
+ ### Formula Testing Strategy
+ - [ ] **Start small**: Test formulas on 2-3 cells before applying broadly
+--- before/xlsx/references/excel-solver-setup.md
++++ after/xlsx/references/excel-solver-setup.md
+@@ -0,0 +1,142 @@
++# Excel Solver / Goal Seek / Data Table setup
++
++Trigger: the task names Excel Solver, Goal Seek, Data Table, or Scenario
++Manager, or a step requires minimizing/maximizing an objective subject to
++constraints that reference input cells.
++
++The failure mode this chapter prevents: solving the system in Python/numpy
++and pasting the solved values into the "changing cells". The workbook then
++looks correct on first open but is hardcoded — the objective cell will not
++respond when an input changes, and the Solver wiring the grader expects to
++inspect is not present.
++
++## Required workbook structure
++
++Three cell roles must exist as live Excel structures:
++
++1. **Changing cells** — editable inputs that Solver is allowed to modify.
++   Initial values are guesses, NOT the final solution. Zeros or a copy of
++   the input series are both acceptable guesses; label them in a cell
++   comment as "initial guess".
++2. **Objective cell** — an Excel formula whose value depends on the
++   changing cells (directly or through intermediate formulas). This is the
++   cell Solver minimizes/maximizes.
++3. **Constraint formulas** — Excel formulas referencing the changing cells,
++   not pre-evaluated numbers. These appear either as named constraint
++   cells or inline inside the objective expression.
++
++## Worked example — HP-filter-style smoothing
++
++The HP filter minimizes `Σ (y - trend)² + λ Σ (Δ²trend)²` over the trend
++series. Both terms must be live Excel formulas built from the trend
++(changing) cells.
++
++```python
++from openpyxl import load_workbook
++from openpyxl.comments import Comment
++
++wb = load_workbook(template_path)
++ws = wb[target_sheet]
++
++INPUT_COL   = "K"   # observed series y
++TREND_COL   = "L"   # changing cells (Solver minimizes over these)
++SQERR_COL   = "M"   # (y - trend)^2
++D2_COL      = "N"   # (trend_{t+1} - 2*trend_t + trend_{t-1})^2
++FIRST, LAST = 6, 27
++LAMBDA_CELL = "$P$3"
++
++for r in range(FIRST, LAST + 1):
++    # 1. Changing cell: initial guess = observed value, labeled as guess
++    cell = ws[f"{TREND_COL}{r}"]
++    cell.value = f"={INPUT_COL}{r}"       # guess formula — Solver will overwrite
++    cell.comment = Comment("Solver changing cell — initial guess", "setup")
++
++    # 2. Squared-residual formula (live)
++    ws[f"{SQERR_COL}{r}"] = f"=({INPUT_COL}{r}-{TREND_COL}{r})^2"
++
++    # 3. Second-difference squared, interior rows only
++    if FIRST < r < LAST:
++        ws[f"{D2_COL}{r}"] = (
++            f"=({TREND_COL}{r+1}-2*{TREND_COL}{r}+{TREND_COL}{r-1})^2"
++        )
++
++# 4. Objective cell: live formula over the two sums
++ws["P5"] = (
++    f"=SUM({SQERR_COL}{FIRST}:{SQERR_COL}{LAST})"
++    f"+{LAMBDA_CELL}*SUM({D2_COL}{FIRST+1}:{D2_COL}{LAST-1})"
++)
++ws["P5"].comment = Comment(
++    "Solver objective: minimize by changing "
++    f"{TREND_COL}{FIRST}:{TREND_COL}{LAST}",
++    "setup",
++)
++
++wb.save(output_path)
++```
++
++## Decision rule — did I wire it, or did I pre-solve it?
++
++Delete the Python script. Open the workbook. Change one input cell
++(`K10`). Press F9 to recalc. Does the objective cell (`P5`) change?
++
++- **Yes → wired correctly.** The changing cells are initial guesses; a
++  human will press Solver → Solve to minimize.
++- **No → pre-solved.** The changing cells hold hardcoded numeric answers,
++  and the objective is dead. Rewrite following the pattern above.
++
++## Branch — Goal Seek / Data Table / Scenario Manager
++
++Same principle, different wiring:
++
++- **Goal Seek**: the "set cell" is a live formula; the "by changing" cell
++  is an editable input with an initial guess.
++- **Data Table**: the input column/row is a list of scenario values; the
++  result column/row references a single formula cell that reads the
++  scenario value from the table's input position.
++- **Scenario Manager**: each scenario stores values for the SAME set of
++  input cells; downstream calculations are formulas, not pasted outputs.
++
++In every case: the OUTPUT the feature produces must be a formula at
++author time, not a numeric paste.
++
++## Verification step
++
++After saving, re-open with `data_only=False` and run three checks:
++
++```python
++from openpyxl import load_workbook
++
++wb = load_workbook(output_path)
++ws = wb[target_sheet]
++
++# Check 1: every changing cell holds a formula or a plain number labeled
++# as a guess — never a numpy-derived long decimal with no comment.
++for r in range(FIRST, LAST + 1):
++    c = ws[f"{TREND_COL}{r}"]
++    is_formula = isinstance(c.value, str) and c.value.startswith("=")
++    has_guess_comment = c.comment is not None and "guess" in c.comment.text.lower()
++    assert is_formula or has_guess_comment, (
++        f"{c.coordinate}: changing cell is neither a formula nor a labeled guess"
++    )
++
++# Check 2: objective cell is a formula referencing the changing-cell range.
++obj = ws["P5"]
++assert isinstance(obj.value, str) and obj.value.startswith("="), "objective not a formula"
++assert f"{TREND_COL}{FIRST}" in obj.value or SQERR_COL in obj.value, (
++    "objective does not transitively reference the changing cells"
++)
++
++# Check 3: run recalc.py and perturb-test — change one input, re-recalc,
++# confirm the objective value moves.
++```
++
++**On failure:**
++
++- Check 1 fires → the changing cells were pasted as pre-solved numbers.
++  Overwrite them with the initial-guess formula pattern above and resave.
++- Check 2 fires → the objective was written as a number. Replace with the
++  `SUM(...) + λ·SUM(...)` formula referencing the live residual columns.
++- Check 3 perturbation shows no movement → an intermediate column
++  (residuals, second differences) was itself hardcoded. Walk the
++  dependency chain from objective back to changing cells and rewrite each
++  intermediate as a formula.
+--- before/xlsx/references/live-data-acquisition.md
++++ after/xlsx/references/live-data-acquisition.md
+@@ -0,0 +1,155 @@
++# Live data acquisition under a mandated source/tool
++
++Trigger: the task names a specific online source (a URL, a named dataset
++release, a vintage) and/or a specific acquisition tool (Playwright MCP
++browser, a named Python/R package, a specific API). This chapter also
++covers the related gap-at-end-of-dataset situation.
++
++The failure mode this chapter prevents: the easy path (direct URL) breaks,
++and the executor silently substitutes typed-in values from memory, often
++with a fabricated provenance comment ("from package X" when package X was
++never actually opened).
++
++## The acquisition ladder
++
++Climb in order. Do not skip rungs. A failure at rung N triggers rung N+1,
++NOT a jump to typed-in hardcodes.
++
++```
++1. Direct download of the mandated URL
++2. Extraction from the mandated named package / tarball / archive
++3. Mandated browser automation (e.g. Playwright MCP) against the source site
++4. Surface the blocker to the user — do NOT fabricate values
++```
++
++### Branch 1 — direct download
++
++```python
++import requests
++r = requests.get(url, timeout=30)
++r.raise_for_status()         # 404 / 5xx raises; proceed to rung 2
++open(local_path, "wb").write(r.content)
++```
++
++### Branch 2 — named-package extraction
++
++Only cite a package as the source if the extraction actually ran in this
++session.
++
++```python
++import tarfile, io
++with tarfile.open(archive_path) as tf:
++    members = tf.getnames()
++    target = next(m for m in members if m.endswith(expected_filename))
++    data = tf.extractfile(target).read()
++    # parse data (xlsx, csv, rds, etc.) — if parse fails, proceed to rung 3
++```
++
++### Branch 3 — mandated browser (Playwright MCP)
++
++When the task names Playwright MCP (or any specific browser-automation
++tool), a 404 on the direct URL is the trigger to switch here, not to
++skip to hardcodes. The browser can reach pages that redirect, require
++cookies, or hide the real download link behind a landing page.
++
++```python
++# Pseudocode — invoke the tool your harness exposes
++page = mcp_browser.open(landing_page_url)
++download_link = mcp_browser.find_link(page, text_contains="xlsx")
++mcp_browser.download(download_link, to=local_path)
++```
++
++### Branch 4 — surface the blocker
++
++If all mandated rungs fail, STOP. Write a note stating which rungs were
++tried and how each failed. Do not type values from memory. Do not cite a
++source you did not actually open.
++
++## Horizon-gap branch — dataset ends before required horizon
++
++Trigger: inspection (`template-inspection.md`) shows the template expects
++coverage through year Y, but the mandated source ends at year X < Y.
++
++Do NOT fill the gap with CAGR, linear interpolation, or any other
++convenience formula. Instead:
++
++```
++a. Check for a newer vintage of the same source (next release, revised file)
++b. Check whether the task implicitly points at a bridge/extension series
++   (another variable in the same source, a national-accounts counterpart)
++c. If neither (a) nor (b) resolves, leave cells blank with a comment
++   "source ends YYYY; no authoritative extension found"
++```
++
++```python
++from openpyxl.comments import Comment
++
++if latest_year < required_horizon:
++    # Try (a): list releases on the source's download page
++    # Try (b): search the source's variable catalog for an explicit
++    #          extension/bridge note tied to this variable
++    # If both fail, write blanks + provenance comment:
++    for yr in range(latest_year + 1, required_horizon + 1):
++        cell = sheet.cell(row=target_row, column=year_to_col[yr])
++        cell.value = None
++        cell.comment = Comment(
++            f"source {source_name} ends {latest_year}; "
++            f"no authoritative extension found",
++            "acquisition"
++        )
++```
++
++## Provenance comments are mandatory
++
++Every raw-data cell written from an external source carries a comment
++naming the exact source actually used. Comments must be truthful: if you
++got the value from the browser, say so; if you extracted from a tarball,
++name the archive path and version.
++
++```python
++from openpyxl.comments import Comment
++
++cell.value = raw_value
++cell.comment = Comment(
++    f"Source: {source_name} {vintage}; fetched {date} via {method}; "
++    f"path={inside_archive_path or url}",
++    "acquisition"
++)
++```
++
++Forbidden provenance patterns:
++
++- "From package X" when the archive was never opened in this session.
++- "From URL Y" when Y returned 404 and the value came from somewhere else.
++- No comment at all on a raw-data cell.
++
++## Verification step
++
++Before saving, iterate every cell written from an external source and
++assert each has a provenance comment whose text names a source actually
++touched in this session.
++
++```python
++touched_sources = {"<url_or_package_or_browser_url_actually_fetched>"}
++problems = []
++for coord in externally_sourced_cells:
++    c = sheet[coord]
++    if c.comment is None:
++        problems.append((coord, "no comment"))
++        continue
++    text = c.comment.text
++    if not any(src in text for src in touched_sources):
++        problems.append((coord, f"comment cites unseen source: {text!r}"))
++assert not problems, problems
++```
++
++**On failure:**
++
++- If a cell has no comment, attach one now naming the source actually
++  used; if you cannot name a source actually opened this session, DELETE
++  the cell value and treat the field as a blocker (do not ship typed-in
++  hardcodes).
++- If a comment cites a source not in `touched_sources`, the comment is a
++  false-provenance claim. Rewrite the comment to the real source, or if
++  no real source exists, clear the value and comment and surface the
++  blocker.
+--- before/xlsx/references/template-inspection.md
++++ after/xlsx/references/template-inspection.md
+@@ -0,0 +1,117 @@
++# Template inspection before writing
++
++Trigger: the task supplies a workbook template with multiple sheets, a
++metadata/notes/README sheet, or a column whose intended source variable is
++ambiguous from the header alone.
++
++The inspection pass answers four questions before any write happens:
++
++1. **What sheets exist, and does any sheet carry metadata/notes/definitions?**
++2. **For each column I plan to fill: what is the exact header text, what units does it imply, what year/row range does it span?**
++3. **If my raw source ships its own metadata/variable-definitions sheet, which of its variables matches each template column?**
++4. **Does the required horizon (last filled column) extend past the end year of the mandated source?** (If yes, see `live-data-acquisition.md`'s extension-gap branch — do not plan a CAGR.)
++
++## Runnable inspection pass
++
++```python
++from openpyxl import load_workbook
++
++wb = load_workbook(template_path)
++report = {}
++for name in wb.sheetnames:
++    ws = wb[name]
++    # Capture top-left block to find header rows and any notes text
++    preview = []
++    for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, 10),
++                            values_only=True):
++        preview.append(row)
++    report[name] = {
++        "dims": (ws.max_row, ws.max_column),
++        "preview": preview,
++    }
++
++# Identify metadata-like sheets by name OR by low row count + prose content
++META_HINTS = ("notes", "readme", "metadata", "definitions", "variables",
++              "dictionary", "legend", "about")
++meta_sheets = [n for n in wb.sheetnames if any(h in n.lower() for h in META_HINTS)]
++```
++
++### Branch A — a metadata/notes sheet exists
++
++Open and READ it in full. Record every variable definition and every unit
++note. Only then decide which source variable fills each template column.
++
++```python
++if meta_sheets:
++    for name in meta_sheets:
++        ws = wb[name]
++        for row in ws.iter_rows(values_only=True):
++            # print or log every row; do not skip
++            print(name, row)
++```
++
++### Branch B — no metadata sheet, headers alone must disambiguate
++
++For each column to fill, record the exact header string and look for unit
++hints embedded in it (`$mm`, `(ratio)`, `%`, `index`, `GEL millions`). Match
++these to the source's own variable list. If the match is still ambiguous
++after reading the source's variable catalog, treat it as a blocker to
++surface — do NOT guess.
++
++```python
++headers = {col: ws.cell(row=header_row, column=col).value
++           for col in range(1, ws.max_column + 1)}
++ambiguous = [col for col, h in headers.items()
++             if h and not any(hint in str(h).lower()
++                              for hint in ("ratio", "index", "$", "%", "mm",
++                                           "millions", "billions", "gel",
++                                           "usd", "eur"))]
++```
++
++## Unit-scale handling
++
++When the template header implies units different from the raw source,
++convert in Python, write the converted number, and add a cell comment on
++the first data cell of that column that shows the explicit conversion
++factor (e.g. `"GEL / 1_000_000 — header reads 'GEL millions'"`). Never
++scale on judgment alone.
++
++```python
++from openpyxl.comments import Comment
++
++sheet.cell(row=first_data_row, column=col).value = raw_value / 1_000_000
++sheet.cell(row=first_data_row, column=col).comment = Comment(
++    "Scaled: raw GEL / 1_000_000 — header reads 'GEL millions'",
++    "inspector"
++)
++```
++
++## Verification step
++
++After writing, re-open the saved workbook with `data_only=False` and
++confirm, for every column you filled:
++
++- The header you read at inspection time still matches what is in the file
++  (you did not accidentally overwrite the header row).
++- The first data cell for each column carries a provenance comment naming
++  the source and, where applicable, the unit conversion.
++
++```python
++wb2 = load_workbook(output_path)
++ws2 = wb2[target_sheet]
++for col in filled_columns:
++    header_now = ws2.cell(row=header_row, column=col).value
++    assert header_now == recorded_headers[col], (
++        f"header for col {col} changed: {recorded_headers[col]!r} -> {header_now!r}"
++    )
++    first = ws2.cell(row=first_data_row, column=col)
++    assert first.comment is not None, (
++        f"col {col} missing provenance comment at {first.coordinate}"
++    )
++```
++
++**On failure:** if the header-match assertion fires, re-open the original
++template, re-record the header text, and rewrite the data cells WITHOUT
++touching the header row. If the comment assertion fires, iterate the
++filled cells and attach the missing provenance comment before saving
++again — do not ship the workbook with un-sourced raw-data cells.

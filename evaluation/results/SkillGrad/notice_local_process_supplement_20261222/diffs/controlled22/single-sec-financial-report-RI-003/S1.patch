@@ -1,0 +1,218 @@
+--- before/13f-analyzer/SKILL.md
++++ after/13f-analyzer/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: 13f-analyzer
+-description: Perform various data analysis on SEC 13-F and obtain some insights of fund activities such as number of holdings, AUM, and change of holdings between two quarters.
++description: Analyze SEC 13F data to summarize a fund’s holdings, compare holdings across quarters, and find top holders of a security.
+ ---
+ 
+ ## Overview
+@@ -10,6 +10,28 @@
+ `scripts/...` and `/root/scripts/...` are not equivalent paths. If a helper
+ cannot be found, check `/skills/13f-analyzer/scripts` before writing a replacement
+ analysis pipeline.
++
++## Quarter-scoped inputs (must verify before trusting outputs)
++
++Cross-quarter analysis is only correct when every invoked helper reads inputs
++from the intended quarter directories under `/root/<quarter>/...` (or a provided
++`--data_root`), not from fixed global paths like `/root/INFOTABLE.tsv`.
++
++Before using any helper output in an answer:
++
++1. Confirm the helper accepts `--quarter` (and `--baseline_quarter` for
++   comparisons) and that those arguments are actually used to construct every
++   input path it reads.
++2. Print/log the resolved input filenames (or inspect the script) and verify
++   they contain the requested quarter(s).
++3. Sanity-check quarter alignment: row counts are non-zero and key report-period
++   fields (e.g., cover page `REPORTCALENDARORQUARTER`) match the intended
++   quarter(s).
++
++Read `references/quarter_scoped_io.md` when a helper’s output depends on which
++quarter directory was read (especially cross-quarter “Top Buys/Top Sells” or
++“top holders” queries). Skip when the helper only uses caller-provided in-memory
++data and does not read from `/root/<quarter>/...`.
+ 
+ ### Analyze the holding summary of a particular fund in one quarter:
+ 
+@@ -41,7 +63,18 @@
+     --baseline_accession_number <accession number assigned in q2>
+ ```
+ 
+-This script will print out the dynamic changes of holdings from 2025-q2 to 2025-q3. Such as newly purchased stocks ranked by notional value, and newly sold stocks ranked by notional value.
++This script will print out the dynamic changes of holdings from 2025-q2 to 2025-q3, such as newly purchased stocks ranked by notional value, and newly sold stocks ranked by notional value.
++
++## VALUE units (state/normalize before “dollar value” ranking)
++
++The 13F `VALUE` field is commonly reported in thousands of dollars. When a task
++asks for a “dollar value” change or rankings by value increase, explicitly
++state the unit you are using and keep it consistent across both quarters; if
++true dollars are required, normalize accordingly before computing deltas.
++
++Read `references/value_units.md` when computing or reporting cross-quarter
++“value increase/decrease” amounts or rankings. Skip when the question only
++requires share counts or a non-monetary ordering.
+ 
+ ### Analyze which funds hold a stock to the most extent
+ 
+--- before/fuzzy-name-search/SKILL.md
++++ after/fuzzy-name-search/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: fuzzy-name-search
+-description: This skill includes search capability in 13F, such as fuzzy search a fund information using possibly inaccurate name, or fuzzy search a stock cusip info using its name.
++description: Search 13F fund and security metadata by fuzzy or exact identifiers to retrieve accessions and CUSIPs.
+ ---
+ 
+ ## Overview
+@@ -11,6 +11,15 @@
+ while filing data lives under `/root/<quarter>`. Run the helpers from their
+ absolute `/skills/...` paths; do not look for them under `/root/scripts` or
+ replace them merely because the current working directory is `/root`.
++
++Quarter-scoped reminder: when you use a result (accession, report period) as an
++input to quarter-specific analysis, verify the accession and any downstream
++helper reads are aligned to the intended quarter directory.
++
++Read `references/quarter_scoped_io.md` when a later step will compare two
++quarters or when you suspect a helper may be reading from a fixed/global path.
++Skip when you are only retrieving metadata and not running quarter-scoped
++analysis.
+ 
+ 
+ ## Usage
+--- before/references/quarter_scoped_io.md
++++ after/references/quarter_scoped_io.md
+@@ -0,0 +1,75 @@
++# Quarter-scoped I/O for 13F helpers
++
++Use this when correctness depends on reading the *intended quarter’s* files (or
++comparing two quarters). The goal is to prevent plausible-but-wrong outputs
++caused by helpers reading a fixed/global path or a stale quarter.
++
++## Procedure: verify a helper actually uses the requested quarter
++
++### 1) Inspect or instrument the helper to reveal resolved paths
++
++- If you can read the script, locate where it loads files and confirm every
++  read is constructed from `--quarter` / `--baseline_quarter` (or a `--data_root`
++  argument).
++- If uncertain, add or enable a debug print of the resolved input file paths.
++
++Example debug snippet (add near the file reads):
++
++```python
++from pathlib import Path
++
++def quarter_path(data_root: str, quarter: str, filename: str) -> Path:
++    return Path(data_root) / quarter / filename
++
++data_root = args.data_root if hasattr(args, "data_root") else "/root"
++input_path = quarter_path(data_root, args.quarter, "INFOTABLE.tsv")
++print(f"[debug] reading: {input_path}")
++```
++
++### 2) Runtime branch: fixed/global path vs quarter-scoped path
++
++Run the helper once and check the debug output.
++
++- **Branch A (bad):** the printed path does *not* include the requested quarter
++  directory (e.g., `/root/INFOTABLE.tsv` or an unqualified relative path).
++  - Corrective action: patch the script so every input read is built from
++    `Path(data_root) / quarter / <filename>` (and do the same for the baseline
++    quarter where applicable). Re-run with debug prints.
++
++- **Branch B (good):** the printed path includes `/root/<quarter>/...` (or your
++  chosen data root) for every input.
++  - Proceed to sanity checks below.
++
++### 3) Sanity checks for quarter alignment (cheap, catches silent misreads)
++
++Run one or more checks that are hard to pass if the wrong quarter was read.
++
++```python
++import pandas as pd
++
++infotable = pd.read_csv(input_path, sep="\t", dtype=str)
++print("rows:", len(infotable))
++
++# Optional: if the helper uses a cover page TSV/CSV, check its report period.
++# (Use the actual filename used by your bundle’s dataset.)
++cover_path = quarter_path(data_root, args.quarter, "COVERPAGE.tsv")
++if cover_path.exists():
++    cover = pd.read_csv(cover_path, sep="\t", dtype=str)
++    print("report period:", cover.get("REPORTCALENDARORQUARTER", [None])[0])
++```
++
++Verification and next action on failure:
++
++- If `rows == 0`, or the report period field is missing/unexpected:
++  1) confirm the quarter string matches an existing `/root/<quarter>` directory,
++  2) list the directory to confirm the expected filenames exist,
++  3) re-check the helper’s path construction (it may be reading a different
++     file than you think).
++- If the sanity checks pass, lock in the quarter(s) used and continue analysis.
++
++## Cross-quarter comparisons: verify both quarters and both accessions
++
++When comparing two quarters, repeat the steps above for *both* the current and
++baseline quarters. Additionally, confirm each accession number corresponds to
++its quarter by checking the filing’s cover page report period (or the
++quarter-specific metadata table in your dataset).
+--- before/references/value_units.md
++++ after/references/value_units.md
+@@ -0,0 +1,52 @@
++# 13F VALUE units: normalize before “dollar value” calculations
++
++Use this when a task asks for “dollar value”, “value increase/decrease”, or a
++ranking by value change across quarters.
++
++## Core rule
++
++The 13F `VALUE` field is commonly reported in **thousands of dollars**. Treating
++it as dollars without stating/normalizing units can yield answers off by 1,000
++that still look directionally correct.
++
++## Procedure (with branches)
++
++### 1) Decide what unit the *task* expects
++
++- If the prompt explicitly says “in thousands”, keep values in thousands.
++- If the prompt says “dollars” or shows examples in full dollars, convert.
++- If unspecified, state your unit assumption in the answer and keep it
++  consistent throughout the computation.
++
++### 2) Runtime branch: normalize or keep raw
++
++```python
++import pandas as pd
++
++def normalize_value(df: pd.DataFrame, value_col: str = "VALUE", unit: str = "thousands") -> pd.DataFrame:
++    out = df.copy()
++    out[value_col] = pd.to_numeric(out[value_col], errors="coerce")
++    if unit == "dollars":
++        out[value_col] = out[value_col] * 1000
++    elif unit == "thousands":
++        pass
++    else:
++        raise ValueError("unit must be 'dollars' or 'thousands'")
++    return out
++
++# Branch choice controlled by what the task expects
++unit = "dollars"  # or "thousands"
++current = normalize_value(current_df, unit=unit)
++baseline = normalize_value(baseline_df, unit=unit)
++```
++
++### 3) Verification and next action on failure
++
++After normalization, verify both quarters use the *same* unit and that deltas
++are computed from the normalized column.
++
++- If you discover one quarter was normalized and the other wasn’t: re-run the
++  normalization step for both inputs and recompute deltas/rankings.
++- If rankings look suspiciously scaled (e.g., exactly 1,000x off from expected
++  magnitude): switch the unit assumption, re-normalize both quarters, and
++  explicitly report the unit in the final answer.

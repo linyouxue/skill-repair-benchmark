@@ -1,0 +1,373 @@
+--- before/references/representative-tc-selection.md
++++ after/references/representative-tc-selection.md
+@@ -1,4 +1,4 @@
+-# Representative-TC selection
++# Representative-TC selection (per-metric)
+ 
+ Use this reference when the handbook mentions thermocouple placement by name
+ (e.g. `largest_mass`, "coldest point", "worst-case location") OR when the task
+@@ -8,33 +8,76 @@
+ 
+ ## Why this matters
+ 
+-A generic "max ramp across all TCs" or "min TAL across all TCs" reduction
+-produces different `tc_id` and numeric values from the handbook-designated
+-representative TC. The handbook's placement guidance takes precedence over any
+-generic worst-case tie-break.
++Different metrics have different **physically-governing worst-case TCs**. A
++single-TC-for-all-metrics rule produces two opposite failure modes:
++
++- Picking the slowest-heating TC (`largest_mass`) for a ramp-rate check
++  **understates** max slope — a 2 °C/s violator may show up as compliant.
++- Picking a single TC for TAL cannot answer both bounds of a TAL window —
++  a two-sided window (upper overshoot + lower minimum dwell) requires a
++  **different** TC at each bound.
++- `largest_mass` **is** the right choice for a "minimum peak above liquidus"
++  check because it is the coolest-at-peak channel.
++
++The handbook naming `largest_mass` as a measurement site does not license
++using it for every metric. It only names where to put the sensor.
++
++## Pre-coding enumeration (mandatory before any TC reduction)
++
++For **each** per-run question, write down in a code comment:
++
++1. The metric name (ramp / TAL / peak / other).
++2. The physical direction of "worst case" for that metric
++   (`fastest-heating`, `hottest-above-liquidus`, `coolest`,
++   `longest-above-liquidus`, …).
++3. Which TC location best satisfies that direction according to the
++   handbook. If the handbook does not name one for this specific metric,
++   write `generic fallback` and record which TC-id tie-break applies.
++
++Only after this three-line comment is written for every per-run question
++should the reduction code be written.
++
++## Per-metric decision table
++
++| Metric            | Worst-case direction      | Preferred TC                            | Generic fallback                      |
++|-------------------|---------------------------|-----------------------------------------|---------------------------------------|
++| Ramp (upper limit)| fastest-heating           | handbook-named `exposed`/`smallest_mass`| `max over all TCs, (max_value, smallest tc_id)` |
++| Peak (min peak)   | coolest-at-peak           | handbook-named `largest_mass`/`cold spot`| `min over all TCs, (min_value, smallest tc_id)` |
++| TAL upper bound   | hottest / longest above   | handbook-named `hottest` channel         | `max over per-TC TAL values`         |
++| TAL lower bound   | coolest / shortest above  | handbook-named `coldest` channel         | `min over per-TC TAL values`         |
++
++**Consistency across questions is NOT required.** The same `tc_id` may govern
++ramp, TAL, and peak only when the handbook explicitly says one location
++governs all three.
+ 
+ ## Decision procedure
+ 
+-Three inputs:
+-1. The handbook's thermocouple-placement section — does it name a location?
++Three inputs per metric:
++1. The handbook's placement text — does it name a location *for this metric*
++   (ramp / TAL / peak) specifically, or only as a general measurement site?
+ 2. The TC dataset's `location`/`position` column — what values appear?
+ 3. The task prompt — does it say "representative"/"per handbook"?
+ 
+ Branches:
+ 
+-- **Branch A (handbook names a placement AND it matches a value in the TC
+-  dataset's location column).** Filter TCs to that location. Compute the
+-  metric on that single TC per run. Break ties by `tc_id` ascending. Use the
+-  same representative TC across all per-run questions (ramp, TAL, peak).
++- **Branch A (handbook names a placement for this metric AND it matches a
++  value in the TC dataset's location column).** Filter TCs to that location.
++  Compute the metric on that single TC per run. Break ties by `tc_id` asc.
+ 
+-- **Branch B (handbook names a placement but no TC row has that location).**
+-  This is a data/handbook mismatch — do not silently fall back. Record the
+-  mismatch in a code comment and emit the metric as `null` for runs where
+-  no matching TC exists. For runs where some TCs match, use branch A.
++- **Branch B (handbook names a general measurement site but not a per-metric
++  representative).** Use the decision-table fallback for this metric — do
++  NOT assume the measurement-site TC governs. Example: handbook says
++  "measure both `largest_mass` and `smallest_mass`" without naming a
++  per-metric worst case — for ramp use max-over-all-TCs, for peak use
++  min-over-all-TCs, for TAL use per-TC + window-bound mapping.
+ 
+-- **Branch C (handbook offers no placement guidance).** Fall back to the
+-  generic reduction: `(max_value, smallest_tc_id)` for max metrics,
+-  `(min_value, smallest_tc_id)` for min metrics.
++- **Branch C (handbook names a placement but no TC row has that location).**
++  Data/handbook mismatch — do not silently fall back. Record the mismatch
++  in a code comment and emit the metric as `null` for runs without a
++  matching TC.
++
++- **Branch D (handbook offers no placement guidance at all).** Fall back to
++  the generic reduction from the decision table.
+ 
+ ## Code
+ 
+@@ -48,57 +91,80 @@
+     """
+     tc_rows: all TC rows for one run, with columns [tc_id, location, ...].
+     metric_fn: callable(tc_group_df) -> float, computes the metric for one TC.
+-    mode: "max" or "min", used only for branch C fallback.
+-    rep_location: handbook-named location, or None.
++    mode: "max" or "min", used only for the generic fallback.
++    rep_location: handbook-named location FOR THIS METRIC, or None.
++                  Set to None when the handbook names only a general
++                  measurement site, not a per-metric representative.
+     Returns (metric_value, chosen_tc_id).
+     """
+-    # Branch A / B
++    # Branch A / C
+     if rep_location is not None:
+         matched = tc_rows[tc_rows["location"] == rep_location]
+         if matched.empty:
+-            # Branch B: handbook names a location absent from the data
+-            print(f"[warn] rep_location={rep_location!r} not in TC data for this run")
++            # Branch C: handbook names a location absent from the data
++            print(f"[warn] rep_location={rep_location!r} not in TC data")
+             return (None, None)
+-        # Branch A: one or more matching TCs — pick smallest tc_id
+         chosen_tc_id = sorted(matched["tc_id"].unique())[0]
+         value = metric_fn(matched[matched["tc_id"] == chosen_tc_id])
+         return (value, chosen_tc_id)
+ 
+-    # Branch C: generic fallback
+-    per_tc = []
+-    for tc_id, grp in tc_rows.groupby("tc_id"):
+-        per_tc.append((metric_fn(grp), tc_id))
+-    reducer = max if mode == "max" else min
+-    # tie-break: (value, tc_id ascending) — negate for max to keep tc_id asc
++    # Branch B / D: generic fallback (per the decision table for this metric)
++    per_tc = [(metric_fn(grp), tc_id) for tc_id, grp in tc_rows.groupby("tc_id")]
+     if mode == "max":
+-        value, chosen_tc_id = max(per_tc, key=lambda x: (x[0], -ord(x[1][0])))
+-        # simpler: sort then pick
+-        per_tc.sort(key=lambda x: (-x[0], x[1]))
+-        value, chosen_tc_id = per_tc[0]
++        per_tc.sort(key=lambda x: (-x[0] if x[0] is not None else float("inf"), x[1]))
+     else:
+-        per_tc.sort(key=lambda x: (x[0], x[1]))
+-        value, chosen_tc_id = per_tc[0]
+-    return (value, chosen_tc_id)
++        per_tc.sort(key=lambda x: (x[0] if x[0] is not None else float("inf"), x[1]))
++    return per_tc[0]
+ ```
++
++Call once per metric with the metric-appropriate `rep_location` and `mode`.
++A two-sided TAL window needs two calls — one with `mode="max"` for the upper
++bound and one with `mode="min"` for the lower bound.
+ 
+ ## Verification
+ 
+-After computing ramp, TAL, and peak for a run, check:
++After computing per-metric results, run **both** checks:
+ 
+ ```python
+-# All three per-run metrics should name the SAME tc_id when a representative
+-# location is set by the handbook.
+-if cfg["representative_tc_location"] is not None:
+-    tc_ids = {ramp_result[1], tal_result[1], peak_result[1]} - {None}
+-    assert len(tc_ids) <= 1, (
+-        f"representative TC must be consistent across ramp/TAL/peak, got {tc_ids}"
+-    )
++# 1. Per-metric selection reasonableness — do NOT assume ramp/TAL/peak share
++#    a tc_id. They should share one only when the handbook explicitly says
++#    one location governs all three.
++chosen = {"ramp": ramp_result[1], "tal": tal_result[1], "peak": peak_result[1]}
++print("chosen tc per metric:", chosen)
++
++# 2. Paired-anomaly cross-check: if one metric reports near-zero violators
++#    (< 10%) while another reports mass non-compliance (> 80%) and both
++#    were computed from the SAME tc_id, the shared TC-selection is likely
++#    miscalibrated per-metric.
++ramp_viol_rate = (~df["ramp_ok"]).mean()
++tal_viol_rate  = (~df["tal_ok"]).mean()
++peak_viol_rate = (~df["peak_ok"]).mean()
++rates = {"ramp": ramp_viol_rate, "tal": tal_viol_rate, "peak": peak_viol_rate}
++near_zero = [m for m, r in rates.items() if r < 0.10]
++mass_fail = [m for m, r in rates.items() if r > 0.80]
++if near_zero and mass_fail:
++    shared = {m: chosen[m] for m in near_zero + mass_fail}
++    if len(set(shared.values()) - {None}) == 1:
++        raise AssertionError(
++            f"paired anomaly under shared tc_id={set(shared.values())}: "
++            f"near-zero={near_zero} alongside mass-fail={mass_fail} — "
++            f"re-pick TC per metric before shipping"
++        )
+ ```
+ 
+-**If the assertion fires:** branch C was taken for at least one metric despite
+-`representative_tc_location` being set. Re-run that metric through branch A.
+-Do not patch the output values individually — fix the reducer call so all
+-three metrics come from the same TC.
++**If check 1 shows the same tc_id across ramp/TAL/peak and the handbook does
++NOT explicitly name one location for all three:** re-read the enumeration
++comments. For each metric where you used the measurement-site TC without
++handbook authority, re-run the reduction with the decision-table fallback
++(ramp → max over all TCs; peak → min over all TCs; TAL → per-TC with window-
++bound mapping).
+ 
+-**If branch B triggered a warning but you still shipped a number:** replace
++**If check 2's assertion fires:** the single-TC rule is masking real
++violations on one metric and manufacturing false ones on another. Re-run
++each flagged metric through its decision-table fallback (not through the
++same handbook-named TC). Do NOT dismiss the asymmetry as a "real production
++anomaly" or "the data is just unusual" — that is a rationalisation hedge,
++not an explanation.
++
++**If branch C triggered a warning but you still shipped a number:** replace
+ the number with `null` and leave a code comment explaining the mismatch.
+--- before/reflow-machine-maintenance-guidance/SKILL.md
++++ after/reflow-machine-maintenance-guidance/SKILL.md
+@@ -9,7 +9,7 @@
+ 
+ TAL interpretation. "Time above liquidus / melting point" has two defensible readings — integral (sum of every above-threshold segment, including after cooling discontinuities) and contiguous (first upward crossing to last downward crossing, one window per run). Pick the reading the handbook endorses; if the integral reading causes > 80 % of runs to fall outside the handbook's TAL window, treat that as a signal to re-check the interpretation before letting the verdict cascade into downstream ranking.
+ 
+-Representative-TC precedence (critical). Before reducing multiple TCs to one run-level value, check the handbook's thermocouple-placement section AND the TC dataset's `location`/`position` column. If the handbook names a representative location (e.g. `largest_mass`, "coldest point", "worst-case"), filter TCs to that location first and read the metric from that single TC (ties by `tc_id`). The same representative TC applies to ramp, TAL and peak for a given run unless the handbook says otherwise. Only when the handbook offers no placement guidance, fall back to generic reductions: max metric → `(max_value, smallest_tc_id)`, min metric → `(min_value, smallest_tc_id)`. See `../references/representative-tc-selection.md` for the branched procedure.
++Representative-TC selection is **per-metric**, not per-run. Different metrics have different physically-governing worst-case TCs: ramp = fastest-heating channel, peak (min-peak check) = coolest/`largest_mass` channel, TAL upper bound = hottest channel, TAL lower bound = coolest channel. Use the same TC across ramp/TAL/peak only when the handbook explicitly names one location as governing all three — a handbook naming `largest_mass` as a general measurement site is NOT such a statement. Before writing any reduction code, enumerate for each per-run question what "worst case" means physically and which TC satisfies it; only then write the reduction. See `../references/representative-tc-selection.md` for the per-metric decision table and the paired-anomaly cross-check.
+ 
+ Conveyor feasibility (no fabrication). The grounded templates `(L_eff_cm / t_min_s) * 60` and `(L_eff_cm / t_max_s) * 60` are the only sanctioned formulas. When `oven_model` is not directly mapped in the handbook, derive `L_eff_cm` from zone count × zone length (the leading digit prefix in oven_model names the zone count, e.g. `8Z`, `10Z`). If no input can be grounded, emit `required_min_speed_cm_min = null` and `meets = false` — never ship a self-admitted "suspicious" formula. See `../references/conveyor-feasibility.md`.
+ 
+@@ -30,8 +30,13 @@
+ #   "tal_min_s": ...,
+ #   "tal_max_s": ...,
+ #   "peak_margin_c": ...,
+-#   "representative_tc_location": None,   # e.g. "largest_mass" if named by handbook
+-#   conveyor feasibility can be many forms; represent as a rule object
++#   # Per-metric representative TC locations. None = use the generic
++#   # fallback for that metric (see references/representative-tc-selection.md).
++#   "rep_tc_ramp": None,   # e.g. "smallest_mass" / "exposed" if handbook names one for ramp
++#   "rep_tc_peak": None,   # e.g. "largest_mass" / "coldest_point" if handbook names one for peak
++#   "rep_tc_tal_upper": None,
++#   "rep_tc_tal_lower": None,
++#   # conveyor feasibility can be many forms; represent as a rule object
+ }
+ runs = pd.read_csv(os.path.join(DATA_DIR, "mes_log.csv"))
+ tc   = pd.read_csv(os.path.join(DATA_DIR, "thermocouples.csv"))
+@@ -90,4 +95,4 @@
+     return total
+ ```
+ 
+-Pre-ship checks. In addition to mechanical checks (string IDs, sorted arrays, 2dp, no NaN), run three semantic checks: (1) **Hedge scan** — if your reasoning contains "this seems suspicious", "probably", "I'll assume", or "the handbook doesn't say directly", stop and re-open the handbook on the specific concept. (2) **Quantitative-anomaly scan** — if your own sanity logs show `0/N` per group, a filter removing > 80 % of rows, or ≥ 50 % null answers in a grouped output, stop and re-read the prompt to confirm it actually licenses that outcome. (3) **Per-question spot-check** — hand-verify one representative cell for each question type, not only Q1; for "best run" picks, confirm either the chosen run is marked compliant in the Q1–Q4 outputs (strict scope) or that every expected group has a non-null pick (soft scope).
++Pre-ship checks. In addition to mechanical checks (string IDs, sorted arrays, 2dp, no NaN), run three semantic checks: (1) **Hedge scan** — if your reasoning contains "this seems suspicious", "probably", "I'll assume", "the handbook doesn't say directly", "real production anomaly", or "the data is just unusual" (the last two are *rationalisation* hedges masquerading as explanations), stop and re-open the handbook on the specific concept. (2) **Quantitative-anomaly scan** — any `0/N` per group line, any filter removing > 80 % of rows, any ≥ 50 % null answers in a grouped output, AND any metric with a **near-zero violator count** (< 10 %) where some non-compliance is realistic. Both the under-flag and over-flag directions matter. (3) **Paired-anomaly cross-check across metrics** — when one metric shows near-zero violators (< 10 %) and another shows mass non-compliance (> 80 %) and both were computed from a *shared* TC-selection or interpretation rule, the shared rule is miscalibrated per-metric, not the data. Hard stop until the per-metric rule is re-examined. (4) **Per-question spot-check** — hand-verify one representative cell for each question type; cross-check that violator counts across Q1–Q3 are mutually plausible (don't ship with 4/60 ramp violations alongside 51/60 TAL violations under a shared TC assumption without justifying the asymmetry).
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -24,7 +24,7 @@
+ - Liquidus & wetting time: “liquidus”, “time above liquidus”, “TAL”, “wetting”.
+ - Peak temperature guidance: “peak”, “minimum peak”, “margin above liquidus”.
+ - Conveyor / dwell feasibility: “conveyor speed”, “dwell time”, “heated length”, “zone length”, “time-in-oven”, oven zone-count prefixes (e.g. `8Z`, `10Z`).
+-- Thermocouple placement: “cold spot”, “worst case”, “representative sensor”, named locations such as `largest_mass` / `coldest_point`. Cross-check with the TC dataset's `location`/`position` column so the handbook's named placement maps to a concrete `tc_id`.
++- Thermocouple placement: “cold spot”, “worst case”, “representative sensor”, named locations such as `largest_mass` / `coldest_point`. Cross-check with the TC dataset's `location`/`position` column so the handbook's named placement maps to a concrete `tc_id`. Note: a handbook naming a *measurement site* (e.g. "measure both the largest and smallest device") is NOT the same as naming a *per-metric representative* — see section 4.
+ 
+ Goal: extract a compact config object from the handbook and use it for all computations:
+ 
+@@ -44,10 +44,12 @@
+ 
+   "peak_margin_c": ...,
+ 
+-  # Representative-TC rule from the handbook (location string that must
+-  # match the TC dataset's location column). None = fall back to generic
+-  # min/max tie-break — see section 4.
+-  "representative_tc_location": None,
++  # Per-metric representative-TC locations (set independently; see section 4).
++  # None = use the metric's generic fallback.
++  "rep_tc_ramp":       None,   # fastest-heating TC if handbook names one
++  "rep_tc_peak":       None,   # coolest TC (often "largest_mass") if named
++  "rep_tc_tal_upper":  None,   # hottest TC for TAL upper bound
++  "rep_tc_tal_lower":  None,   # coolest TC for TAL lower bound
+ 
+   # conveyor feasibility can be many forms; represent as a rule object
+   "conveyor_rule": {...},
+@@ -132,36 +134,39 @@
+     return total
+ ```
+ 
+-4. Representative sensor selection (precedence rule)
+-When reducing multiple thermocouples to one run-level result, apply this precedence — **check the handbook before falling back to a generic min/max**:
+-
+-(a) **Handbook-named placement first.** Re-read the handbook's thermocouple-placement section. If it names a specific location as the representative sensor (e.g. `largest_mass`, "coldest point", "worst-case location"), filter TCs to that location (match against the TC dataset's `location`/`position` column) and read the metric from that single TC. Break ties by `tc_id`. The same representative TC must be used across all per-run questions (ramp, TAL, peak) unless the handbook says otherwise.
+-
+-(b) **Generic fallback.** Only when the handbook truly offers no placement guidance:
+-- max metric (e.g. ramp): choose `(max_value, smallest_tc_id)`.
+-- min metric (e.g. coldest TAL or peak): choose `(min_value, smallest_tc_id)`.
+-
+-```python
+-# precedence sketch — generic variable names only
++4. Representative sensor selection — **per-metric**, not per-run
++Different metrics have different physically-governing worst-case TCs. Use the same TC across ramp/TAL/peak only when the handbook explicitly names one location as governing all three.
++
++Pre-coding rule: before writing any reduction code, for each per-run question write a three-line comment naming (i) the metric, (ii) the physical worst-case direction, (iii) which TC satisfies it. Only then write the reduction.
++
++Per-metric defaults (handbook-named placement takes precedence when available):
++- **Ramp (upper limit):** fastest-heating TC. Fallback: `max over all TCs, (max_value, smallest tc_id)`.
++- **Peak (min-peak check):** coolest TC (often `largest_mass`). Fallback: `min over all TCs, (min_value, smallest tc_id)`.
++- **TAL upper bound:** hottest / longest-above-liquidus TC. Fallback: `max over per-TC TAL values`.
++- **TAL lower bound:** coolest / shortest-above-liquidus TC. Fallback: `min over per-TC TAL values`.
++- A two-sided TAL window needs **two** calls (one per bound), not one.
++
++```python
++# generic sketch — call once per metric with the metric-appropriate inputs
+ def reduce_tcs(tc_rows, metric_fn, mode, rep_location):
+     if rep_location is not None:
+         rep = tc_rows[tc_rows["location"] == rep_location]
+         if not rep.empty:
+             rep = rep.sort_values("tc_id")
+             return metric_fn(rep.iloc[0])      # single representative TC
+-    # fallback: generic reduction across all TCs
++    # fallback: generic reduction across all TCs (per the metric's row above)
+     per_tc = [(metric_fn(row), row["tc_id"]) for _, row in tc_rows.iterrows()]
+     return (max if mode == "max" else min)(per_tc, key=lambda x: (x[0], x[1]))
+ ```
+ 
+-Decision rule: if the task prompt says "representative" / "per handbook guidance" and the handbook names a location, step (a) is mandatory — a generic max/min across all TCs is a defect.
+-
+-Read `../references/representative-tc-selection.md` when the handbook mentions TC placement by name (e.g. `largest_mass`, "cold spot") OR when the task prompt asks for the "representative" / "most representative" TC. Skip when the handbook makes no placement statement and the task asks for an unqualified min/max.
++Decision rule: if the handbook names a location only as a general *measurement site* (e.g. "measure both the largest and smallest device") without saying it is the representative for a specific metric, do NOT reuse it across metrics — treat `rep_location = None` for metrics the handbook does not call out.
++
++Read `../references/representative-tc-selection.md` when any per-run metric (ramp / TAL / peak) must be reduced to one TC — it carries the per-metric decision table, the pre-coding enumeration template, and a paired-anomaly cross-check. Skip when the task asks only for an unqualified min/max with no per-metric semantics.
+ 
+ 5. Peak and margin
+ Per TC:
+ - `peak_tc = max(temp_c)`
+-Run-level peak uses the representative-TC rule in section 4 (not a blind min across all TCs).
++Run-level peak uses the per-metric peak rule in section 4 (coolest TC, often `largest_mass`).
+ Requirement:
+ - `required_peak = liquidus + peak_margin`
+ 
+@@ -258,11 +263,12 @@
+ tc   = tc.sort_values(["run_id","tc_id","time_s"], kind="mergesort")
+ 
+ # 1) Retrieve cfg from handbook (via RAG): regions, limits, windows, margins,
+-#    representative_tc_location, feasibility rules
++#    per-metric rep_tc_* locations, feasibility rules
+ cfg = {...}
+ 
+ # 2) Compute per-run metrics deterministically with stable tie-breaks and interpolation
+-#    - use the representative-TC rule (section 4) consistently across ramp/TAL/peak
++#    - use the PER-METRIC representative-TC rule (section 4): ramp / peak / TAL
++#      each select their own worst-case TC; do not reuse one TC blindly
+ # 3) Build JSON objects with sorted IDs and 2dp rounding
+ # 4) For "best run" questions, pick strict vs. graded mode by prompt wording (section 7)
+ # 5) Write outputs into /app/output
+@@ -277,17 +283,19 @@
+ - Arrays sorted lexicographically.
+ - Floats rounded to 2 decimals.
+ - No NaN/Inf in JSON.
+-- Sensor selection uses deterministic tie-breaks AND respects the handbook's named placement when one exists (section 4).
++- Sensor selection uses deterministic tie-breaks AND respects the handbook's named placement when one exists FOR THAT METRIC (section 4).
+ - Any “time above threshold” uses interpolation (not naive threshold counting).
+ 
+ Semantic — do not skip:
+-- **Narrative hedge check.** Scan your own reasoning for phrases like "this seems suspicious", "probably", "I'll assume", "I'm not sure", "the handbook doesn't say directly". Each such phrase is a stop signal — re-open the handbook, search for the exact concept that triggered the hedge, resolve it, and only then write the output.
+-- **Quantitative anomaly in sanity logs.** Scan your own printed diagnostics for structural red flags — specifically: any `0/N` or "100% fail" line per group; any filter that removes > 80 % of rows; any output file where ≥ 50 % of grouped answers are `null`. These are signals that a policy, formula, or filter is miscalibrated — not that the data is pathological. Re-read the task prompt and ask whether its wording actually licenses this outcome (e.g. strict "compliant" vs. soft "quality and efficiency") before shipping.
+-- **Per-question spot-check.** Hand-compute one representative cell for **each** question type (not just Q1 ramp). For ranking / "best run" answers, verify that (i) the chosen top pick is flagged compliant in the earlier Q1–Q4 outputs when the prompt is in strict scope, and (ii) `best_run_id` is non-null for every expected group unless the prompt explicitly licenses null.
++- **Narrative hedge check.** Scan your own reasoning for phrases like "this seems suspicious", "probably", "I'll assume", "I'm not sure", "the handbook doesn't say directly", AND the rationalisation hedges "real production anomaly" / "the data is just unusual" / "this might just be how the line runs". Each is a stop signal — re-open the handbook, search for the exact concept that triggered the hedge, resolve it, and only then write the output. Rationalisations are hedges with extra steps.
++- **Quantitative anomaly in sanity logs.** Scan your own printed diagnostics for structural red flags: any `0/N` or "100% fail" line per group; any filter that removes > 80 % of rows; any output file where ≥ 50 % of grouped answers are `null`; AND any metric with a **near-zero violator count** (< 10 %) where some non-compliance is realistic. Both over- and under-flagging matter. Re-read the task prompt before shipping and ask whether its wording actually licenses the outcome.
++- **Paired-anomaly cross-check across metrics.** When one metric shows near-zero violators (< 10 %) and another shows mass non-compliance (> 80 %) AND both were computed from a shared TC-selection or interpretation rule, the shared rule is per-metric miscalibrated — not the data. Hard stop: re-pick the TC per metric (section 4) before shipping. Do NOT dismiss as "real production anomaly".
++- **Per-question spot-check.** Hand-compute one representative cell for **each** question type (not just Q1 ramp). Cross-check that violator counts across Q1–Q3 are mutually plausible — a near-zero count on one metric alongside mass non-compliance on another under a shared TC assumption is the signature of per-metric mis-selection. For ranking / "best run" answers, verify that (i) the chosen top pick is flagged compliant in the earlier Q1–Q4 outputs when the prompt is in strict scope, and (ii) `best_run_id` is non-null for every expected group unless the prompt explicitly licenses null.
+ 
+ ## Common pitfalls
+ 
+-- **Generic max/min reduction when the handbook names a representative TC.** Collapsing across all TCs with `(max_value, smallest_tc_id)` / `(min_value, smallest_tc_id)` is the fallback, not the default. If the handbook names a placement (`largest_mass`, "coldest point", …) use that single TC — see section 4.
++- **Applying one handbook-named TC uniformly to every metric when the handbook only names it as a measurement site, not a per-metric representative.** Different metrics have different worst-case directions (ramp = fastest-heating, peak = coolest, TAL = hottest for upper / coolest for lower). Using `largest_mass` for ramp understates slope; using one TC for TAL cannot answer a two-sided window. See section 4 — select per metric, not per run.
++- **Generic max/min reduction when the handbook does name a per-metric representative TC.** The opposite failure mode: when the handbook explicitly names a placement for a specific metric, honour it; the generic fallback is only for metrics the handbook does not call out.
+ - **Inventing a conveyor feasibility formula when the handbook mapping is unclear.** The grounded templates `(L_eff / t_bound) * 60` are the only sanctioned path; if the inputs can't be grounded, emit `null` + `meets=false`. "Suspiciously tiny thresholds that every run clears" is the signature of a fabricated formula.
+ - **Miscalibrated compliance filter in "best run" ranking.** Picking a violator from your own Q1–Q4 outputs (under-filter) and emitting `null` for most groups because a hard mask wiped them out (over-filter) are both failures of the same mechanism: not matching the filter strictness to the prompt wording. Section 7 names the two modes.
+-- **Shipping on an acknowledged anomaly.** Both natural-language hedges ("this seems suspicious", "probably") AND quantitative anomalies in your own sanity logs (`0/N compliant`, > 80 % filter removal, ≥ 50 % null answers) are stop signals, not disclaimers. Re-check before writing output.
++- **Shipping on an acknowledged anomaly.** Natural-language hedges ("this seems suspicious", "probably"), rationalisation hedges ("real production anomaly", "the data is just unusual"), AND quantitative anomalies in your own sanity logs (`0/N compliant`, > 80 % filter removal, ≥ 50 % null answers, < 10 % violators on a metric with realistic non-compliance, paired asymmetric flag rates under a shared TC rule) are all stop signals, not disclaimers. Re-check before writing output.
