@@ -1,0 +1,215 @@
+--- before/file-organizer/SKILL.md
++++ after/file-organizer/SKILL.md
+@@ -33,35 +33,42 @@
+ 
+ ## Classify with an uncertainty gate
+ 
+-Use a scoring function, but require a minimum confidence and separation between top candidates.
++Use a scoring function, but treat uncertainty as an actionable state: **do not move** low-evidence items until they have been resolved by a second pass.
+ 
+ ```python
+ from dataclasses import dataclass
+-from typing import Dict, Tuple
++from typing import Dict
+ 
+ @dataclass
+ class Decision:
+     label: str | None
+     scores: Dict[str, float]
++    reason: str
+ 
+-def decide(scores: Dict[str, float], min_best=2.0, min_margin=1.0) -> Decision:
++def decide(scores: Dict[str, float], *, min_best=2.0, min_margin=1.0) -> Decision:
+     best, best_s = max(scores.items(), key=lambda kv: kv[1])
+     second_s = sorted(scores.values(), reverse=True)[1] if len(scores) > 1 else 0.0
+-    if best_s < min_best or (best_s - second_s) < min_margin:
+-        return Decision(label=None, scores=scores)  # uncertain
+-    return Decision(label=best, scores=scores)
++    if best_s < min_best:
++        return Decision(label=None, scores=scores, reason="best_below_min")
++    if (best_s - second_s) < min_margin:
++        return Decision(label=None, scores=scores, reason="margin_below_min")
++    return Decision(label=best, scores=scores, reason="confident")
+ 
+ scores = {"topic_a": 0.0, "topic_b": 0.0}
+ print(decide(scores))
+ ```
+ 
+-Decision rule: If `label is None`, put the item into a **review queue** (e.g., CSV/markdown) and run a second pass (more text, different extractor, or higher-recall classifier) before moving.
++Decision rule: Mark the file **uncertain** (and do not move it yet) when:
++- extraction is empty/failed/garbled, OR
++- all/near-zero scores, ties, or top-2 margin below threshold.
+ 
+-Read references/uncertainty-gated-routing.md when any category assignment might be wrong under weak evidence (all-zero, ties, or low scores). Skip when the dataset has deterministic labels (e.g., explicit tags) for every file.
++Then: write the item to a **review queue** (CSV/markdown) with its evidence and run a second pass (more text, alternate extractor, metadata, or a higher-recall classifier). Only after the queue is empty should bulk moves happen.
+ 
+-## Post-write verification
++Read references/uncertainty-gated-routing.md when any category assignment might be wrong under weak evidence (all-zero, ties, low margin, or extraction failures). Skip when the dataset has deterministic labels (e.g., explicit tags) for every file.
+ 
+-After moving, verify that: (a) every file moved exactly once, and (b) the uncertain set was resolved, not silently defaulted.
++## Post-move verification
++
++After moving, verify filesystem completeness *and* semantic plausibility for borderline items.
+ 
+ ```python
+ from collections import Counter
+@@ -72,9 +79,12 @@
+     return c
+ ```
+ 
++Decision rule: If you cannot justify a file’s destination with recorded evidence (title/abstract line, metadata, or matched cues), treat it as misfiled: move it back to review, re-extract, and re-classify.
++
+ ## Common Pitfalls
+ 
+-- Forcing a category when evidence is weak (e.g., all scores are zero) instead of routing to review.
++- Treating uncertainty as “pick a fallback folder” instead of “pause moves and resolve via second pass.”
+ - Extracting too little or garbled text and trusting downstream scoring anyway.
++- Verifying only that “all files moved/no leftovers,” which does not detect semantic misclassification.
+ - Using keyword overlap as the primary signal when higher-precision cues (embedded tags/metadata) exist.
+ - Printing a “low confidence” list but not acting on it (no second pass, no review resolution).
+--- before/references/uncertainty-gated-routing.md
++++ after/references/uncertainty-gated-routing.md
+@@ -1,77 +1,92 @@
+-# Uncertainty-gated routing (review queue + second pass)
++# Uncertainty-gated routing for file organization
+ 
+-Use this chapter when you can extract some signal but classification is ambiguous (ties, all-zero, or low margin).
++Use this procedure when you must organize documents into semantic folders but some items have weak evidence (empty extraction, all/near-zero scores, ties, or low score margins). The goal is to prevent silent misclassification by making uncertainty *action-forcing*.
+ 
+-## Goal
++## Procedure
+ 
+-Prevent silent misclassification by (1) detecting uncertainty, (2) generating a review queue, (3) re-running a second-pass classifier, and (4) verifying the uncertain set is fully resolved before moving files.
+-
+-## Runnable procedure (with branches)
++1. Run extraction + scoring for every file, but return `label=None` for uncertain cases.
++2. Do **not** move uncertain files. Write them to a review queue with the best available evidence.
++3. Second pass on the queue: expand extraction scope and incorporate higher-precision cues.
++4. Only after the queue is empty, do bulk moves.
++5. Post-move: spot-check a sample per folder and all borderline items; if a file looks wrong, move it back to the queue and repeat.
+ 
+ ```python
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+-from typing import Dict, List, Tuple
++from pathlib import Path
++from typing import Dict, Iterable, List
+ 
+ @dataclass
+ class Item:
+-    path: str
+-    scores: Dict[str, float]
++    path: Path
++    text: str
++    meta: Dict[str, str]
+ 
+ @dataclass
+-class Routed:
+-    path: str
+-    dest: str | None
++class Decision:
++    label: str | None
+     scores: Dict[str, float]
+     reason: str
+ 
+-def route(scores: Dict[str, float], min_best=2.0, min_margin=1.0) -> Tuple[str | None, str]:
++def score_item(item: Item, labels: Iterable[str]) -> Dict[str, float]:
++    # Placeholder: implement your scorer (keywords, embedding similarity, rules, etc.)
++    return {lab: 0.0 for lab in labels}
++
++def decide(scores: Dict[str, float], text_ok: bool, *, min_best=2.0, min_margin=1.0) -> Decision:
+     best, best_s = max(scores.items(), key=lambda kv: kv[1])
+     second_s = sorted(scores.values(), reverse=True)[1] if len(scores) > 1 else 0.0
+ 
+-    # Branch A: all/mostly zero or weak best score
++    if not text_ok:
++        return Decision(None, scores, "extraction_failed_or_empty")
+     if best_s < min_best:
+-        return None, "best_below_threshold"
++        return Decision(None, scores, "best_below_min")
++    if (best_s - second_s) < min_margin:
++        return Decision(None, scores, "margin_below_min")
++    return Decision(best, scores, "confident")
+ 
+-    # Branch B: ambiguous separation
+-    if (best_s - second_s) < min_margin:
+-        return None, "margin_too_small"
++def build_review_row(item: Item, decision: Decision) -> Dict[str, str]:
++    return {
++        "path": str(item.path),
++        "reason": decision.reason,
++        "top_label": max(decision.scores, key=decision.scores.get),
++        "top_score": str(decision.scores[max(decision.scores, key=decision.scores.get)]),
++        "evidence": (item.meta.get("title") or item.text[:200]).replace("\n", " "),
++    }
+ 
+-    return best, "confident"
+-
+-def second_pass(item: Item) -> Dict[str, float]:
+-    # Replace with richer model: more text, metadata, or an external classifier.
+-    return {k: v for k, v in item.scores.items()}
+-
+-def process(items: List[Item]) -> List[Routed]:
+-    out: List[Routed] = []
+-    review: List[Item] = []
+-
+-    for it in items:
+-        dest, reason = route(it.scores)
+-        out.append(Routed(it.path, dest, it.scores, reason))
+-        if dest is None:
+-            review.append(it)
+-
+-    # Second pass for uncertain items
+-    for it in review:
+-        rescored = second_pass(it)
+-        dest, reason = route(rescored)
+-        out.append(Routed(it.path, dest, rescored, f"second_pass:{reason}"))
+-
+-    return out
+-
+-items = [Item("a.pdf", {"topic_a": 0.0, "topic_b": 0.0}), Item("b.pdf", {"topic_a": 3.0, "topic_b": 2.6})]
+-for r in process(items):
+-    print(r)
++def route(items: List[Item], labels: List[str]) -> tuple[list[dict], list[dict]]:
++    moves, review = [], []
++    for item in items:
++        scores = score_item(item, labels)
++        text_ok = len(item.text.strip()) > 80  # generic proxy; replace with your check
++        d = decide(scores, text_ok)
++        if d.label is None:
++            review.append(build_review_row(item, d))
++        else:
++            moves.append({"path": str(item.path), "dest": d.label, "evidence": item.text[:120]})
++    return moves, review
+ ```
+ 
+-## Verification + corrective action
++## Second-pass branch
+ 
+-Verification:
+-- Assert there are **no remaining `dest is None`** before any filesystem move.
+-- Spot-check a small sample of assignments near the threshold by reading the extracted snippet.
++Branch based on *why* the item is uncertain:
+ 
+-Next corrective action on failure:
+-- If any `dest is None` remains, do not move that file; expand extraction scope and/or tighten label rules (e.g., add a high-precision tag rule) and rerun the routing until all are resolved.
++- If `reason == "extraction_failed_or_empty"`: retry extraction with an alternate method and larger scope; include metadata (PDF Title/Subject) when available.
++- If `reason in {"best_below_min", "margin_below_min"}`: add higher-precision cues (tags, metadata), increase recall (more pages, more tokens), or use a different classifier; then rescore.
++
++## Verification (must be action-forcing)
++
++After the second pass, verify the review queue shrank and that remaining items are not moved:
++
++```python
++def verify_queue_resolved(review_rows: list[dict]) -> None:
++    if review_rows:
++        # Next corrective action: do NOT bulk-move; iterate on extraction/scoring for these exact paths.
++        paths = [r["path"] for r in review_rows[:10]]
++        raise RuntimeError(
++            "Unresolved uncertain items remain; iterate second-pass extraction/scoring before moving. "
++            f"Example paths: {paths}"
++        )
++```
++
++If the verification raises, take the listed paths, run a more expensive extraction/classifier, and re-run routing until the review queue is empty (or the task explicitly allows leaving an 'Uncertain' folder).

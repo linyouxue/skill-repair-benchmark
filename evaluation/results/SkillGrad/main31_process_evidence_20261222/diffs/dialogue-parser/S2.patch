@@ -1,0 +1,160 @@
+--- before/dialogue-graph/SKILL.md
++++ after/dialogue-graph/SKILL.md
+@@ -1,20 +1,21 @@
+ ---
+ name: dialogue-graph
+-description: Build, validate, and serialize dialogue graphs using the provided dialogue_graph module to avoid schema drift when parsing scripts into nodes and edges.
++description: Build, validate, and serialize dialogue graphs with the provided dialogue_graph library while preserving the script faithfully and handling terminals, missing targets, and label normalization per validator behavior.
+ ---
+ 
+ # Dialogue Graph Skill
+ 
+ ## Plan and verify (use once per task)
+ 
+-1. Prefer the provided domain library over bespoke schemas: build the artifact with `dialogue_graph.Graph/Node/Edge`, validate with `Graph.validate()`, and serialize with `to_dict()`/`to_json()`.
++1. Prefer the provided domain library over bespoke schemas: build with `dialogue_graph.Graph/Node/Edge`, validate with `Graph.validate()`, and serialize with `to_dict()`/`to_json()`.
+ 2. Classify what the input describes before building: identify node IDs, node types (line vs choice), and whether a terminal target (e.g., `End`) is explicit in the input or a special convention.
+-3. Normalize presentation artifacts early (e.g., numbering prefixes on choices) so graph labels match expected schema.
+-4. Run `graph.validate()` before writing final output; if it reports errors, treat them as the source of truth and fix the graph, not the validator.
++3. Normalize presentation artifacts early (e.g., numbering prefixes on choices) so labels match expected schema.
++4. Preserve the script faithfully: build the full node/edge set from the input as written; treat reachability/missing-target issues as diagnostics unless the task explicitly asks you to transform/prune.
++5. Run `graph.validate()` before writing final output; if it reports errors, treat them as the source of truth and fix the graph, not the validator.
+ 
+ ## Use the provided `dialogue_graph` types (avoid schema drift)
+ 
+-Use the library end-to-end so its serialization and validation semantics match hidden tests.
++Use the library end-to-end so its serialization and validation semantics match hidden tests. Avoid writing parallel schemas, custom validators, or handcrafted JSON.
+ 
+ ```python
+ from dialogue_graph import Graph, Node, Edge
+@@ -24,12 +25,12 @@
+ g.add_node(Node(id="n2", type="choice"))
+ g.add_edge(Edge(source="n1", target="n2"))
+ errors = g.validate()
+-assert not errors, "fix graph until validate() returns []"
++assert not errors, "inspect errors and adjust graph, then re-validate"
+ ```
+ 
+-Decision rule: if you find yourself manually assembling JSON/dicts for nodes/edges, stop and switch to `Node`/`Edge` + `Graph.to_dict()`.
++Decision rule: if you are about to assemble dicts/JSON for nodes or edges, stop and switch to `Node`/`Edge` + `Graph.to_dict()`.
+ 
+-Read references/use-library-end-to-end.md when you are about to write a custom parser/validator/serializer for dialogue graphs. Skip when the task explicitly requires a different schema than `dialogue_graph` exports.
++Read references/use-library-end-to-end.md when you are about to write a custom parser/validator/serializer for dialogue graphs or change semantics based on a small snippet test. Skip when the task explicitly requires a different schema than `dialogue_graph` exports.
+ 
+ ## Normalize choice edge labels
+ 
+@@ -48,9 +49,30 @@
+ 
+ Read references/normalize-choice-labels.md when the input choices are numbered or bulleted and edges require `text`. Skip when the input already provides clean labels without numbering.
+ 
++## Preserve the full script (no pruning by default)
++
++Pruning unreachable nodes/edges is a semantic transformation that can fail validators expecting a faithful parse.
++
++```python
++# After parsing, keep all parsed nodes/edges.
++# If you need reachability info, compute it separately.
++seen = set()
++stack = [start_id]
++while stack:
++    cur = stack.pop()
++    if cur in seen:
++        continue
++    seen.add(cur)
++    stack.extend(adj.get(cur, ()))
++```
++
++Decision rule: only prune when the task explicitly asks for a reachable subgraph; otherwise report unreachable IDs (or leave them) and keep the full graph.
++
++Read references/preserve-script-no-pruning.md when you are tempted to delete nodes/edges to “fix” validation or to match reachability. Skip when the required output is explicitly a reachable subgraph.
++
+ ## Terminal handling (do not fabricate nodes by default)
+ 
+-Terminal targets may be a special convention (implicit sink) or an explicit node in the input. Do not create missing nodes just to satisfy your own checks; follow the library/spec convention.
++Terminal targets may be a special convention (implicit sink) or an explicit node in the input. Do not create missing nodes just to satisfy homegrown checks; follow the library/spec convention.
+ 
+ ```python
+ TERMINAL_IDS = {"End", "END", "end"}
+@@ -60,15 +82,16 @@
+ 
+ # When you see an edge to a missing target:
+ # - if it is terminal by convention, allow it without creating a node
+-# - otherwise, treat it as a parse/input error
++# - otherwise, treat it as a parse/input error (do not create placeholders)
+ ```
+ 
+-Decision rule: if `Graph.validate()` complains about a missing terminal node, add the terminal node explicitly; if it allows terminal references, keep it implicit.
++Decision rule: if `Graph.validate()` complains about a missing terminal node, add the terminal node explicitly with whatever type/fields the library requires; if it allows terminal references, keep it implicit.
+ 
+ Read references/terminal-conventions.md when edges point to a terminal like `End` or when validation reports a missing target for a terminal. Skip when all edge targets are explicit nodes in the input.
+ 
+ ## Common Pitfalls
+ 
+ - Reimplementing node/edge schemas or JSON serialization instead of using the provided library, causing subtle field/normalization mismatches that pass eyeballing but fail hidden validators.
++- "Fixing" missing edge targets by fabricating placeholder nodes (except for a spec-approved terminal convention like `End`).
++- Pruning unreachable nodes/edges to satisfy a local check when the expected output is a faithful parse of the full script.
+ - Leaving choice numbering (e.g., `1.`) in edge labels when the expected schema treats numbering as non-semantic.
+-- Fabricating missing nodes (especially terminals) to satisfy homegrown validation instead of following the library/spec’s terminal convention.
+--- before/references/preserve-script-no-pruning.md
++++ after/references/preserve-script-no-pruning.md
+@@ -0,0 +1,60 @@
++# Preserve the full script (no pruning by default)
++
++When parsing dialogue scripts into a graph, validators often expect a **faithful representation** of the entire input: every declared node/section and every declared transition. Removing “unreachable” nodes/edges is a semantic transformation and can fail hidden tests that check for presence/counts.
++
++Read this when you are tempted to prune nodes/edges to satisfy reachability, to match a traversal, or to “clean up” the graph.
++
++## Procedure: compute reachability without altering the graph
++
++### 1) Build the full graph first
++- Parse all nodes/edges from the script.
++- Do not delete anything based on reachability at parse time.
++
++### 2) Compute reachable IDs from the entrypoint
++Pick a start ID according to the task spec (often the first declared node/section).
++
++```python
++from collections import defaultdict, deque
++
++def reachable_from(start_id: str, edges: list[tuple[str, str]]) -> set[str]:
++    adj: dict[str, list[str]] = defaultdict(list)
++    for s, t in edges:
++        adj[s].append(t)
++
++    seen: set[str] = set()
++    q = deque([start_id])
++    while q:
++        cur = q.popleft()
++        if cur in seen:
++            continue
++        seen.add(cur)
++        for nxt in adj.get(cur, []):
++            if nxt not in seen:
++                q.append(nxt)
++    return seen
++
++# Branching use:
++# - If the spec wants a diagnostic, compute unreachable and report.
++# - If the spec wants a subgraph, filter nodes/edges AFTER computing reachability.
++```
++
++### 3) Runtime branch: diagnostic vs transformation
++
++**Branch A — The task wants a faithful parse (common):**
++- Keep all nodes/edges.
++- Optionally return/report a list of unreachable IDs as an error or warning.
++
++**Branch B — The task explicitly asks for a reachable subgraph:**
++- Filter nodes/edges to only those whose IDs are reachable.
++- Preserve edge order/labels as required by the spec.
++
++### 4) Verification (with corrective action)
++
++After building the artifact:
++1. Verify **node/edge counts** match what you parsed from the script (before any reachability filtering).
++2. If a check fails because nodes/edges went missing:
++   - Undo pruning/filtering logic.
++   - Re-run reachability as a **separate** diagnostic step.
++
++If the task truly requires pruning but the resulting subgraph fails validation:
++- Re-check that you selected the correct entrypoint and that you are filtering both nodes and edges consistently (edges must not reference filtered-out nodes).

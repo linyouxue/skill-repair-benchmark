@@ -1,0 +1,204 @@
+--- before/academic-pdf-redaction/SKILL.md
++++ after/academic-pdf-redaction/SKILL.md
+@@ -11,12 +11,12 @@
+ 
+ 1. **PRESERVE References content** — do not remove self-citations wholesale, but still redact globally-disallowed identifiers (see scope policy below)
+ 2. **ONLY redact specific text matches** — never redact whole pages/regions unless explicitly instructed
+-3. **VERIFY output** — confirm the PDF is not corrupted and re-scan for leaks until clean
++3. **VERIFY output** — do not declare done until a full leak-category re-scan passes
+ 
+ ## Workflow: Inventory → Redact → Re-scan (loop)
+ 
+ 1. Extract/search text across **all pages** before any redaction; do not rely on a hand-curated list.
+-2. Build a leak inventory using **detectors** (regex for emails, URLs, arXiv IDs/URLs, grant/award IDs, venue strings) and record matches as they appear (surface forms).
++2. Build a leak inventory using detectors and record matches as they appear (surface forms).
+ 3. Expand inventory to include common surface-form variants (protocol-relative URLs, punctuation-suffixed tokens, line breaks/hyphenation).
+ 4. Apply redactions using a scope policy (next section), then save.
+ 5. Re-open the output and re-run the same detectors; repeat redact→save until detectors return empty (or remaining hits are explicitly allowed).
+@@ -48,7 +48,9 @@
+     page.apply_redactions()
+ ```
+ 
+-Decision rule: if a detector finds a hit but `search_for` finds no rectangles, treat it as a surface-form mismatch (spacing/line break/punctuation) and re-enumerate variants before proceeding.
++Decision rule: if a detector finds a hit but `search_for` finds no rectangles, treat it as a surface-form/layout mismatch and switch to a word-level / bbox-derived redaction method.
++
++Read references/word-level-redaction.md when a hit is present in extracted text but `page.search_for()` returns no rectangles. Skip when `search_for()` returns rectangles for all hits.
+ 
+ ## Operation: Clear metadata + clean save + re-check
+ 
+@@ -77,6 +79,16 @@
+ 
+ ## Post-write verification
+ 
++Before declaring completion, re-scan the written PDF across **all pages** for each leak category the task implies (not just emails/arXiv/metadata):
++- author names or fragments (including superscripts/footnote markers)
++- affiliations/institutions
++- correspondence/contact blocks
++- venue / acceptance / workshop strings
++- acknowledgements and funding agencies, plus grant/award identifiers
++- emails, URLs, and arXiv IDs/URLs
++
++Read references/holistic-verification.md when the task requires “redact all information that could reveal authorship” (or equivalent) and you must prove the output is clean. Skip when the caller provides a fixed set of allowed remaining hits and a checker.
++
+ ```python
+ import fitz
+ 
+@@ -98,7 +110,8 @@
+ 
+ ## Common Pitfalls
+ 
++- Declaring done after checking only a subset of leak classes (e.g., emails/arXiv/metadata) instead of a full-category scan that includes affiliations, venues, funding, and author fragments.
+ - Relying on a fixed string list instead of a full-document detector scan (misses later-page or variant-format leaks).
+ - Treating “preserve references” as “stop all redactions at References” even when globally-disallowed identifiers must be removed everywhere.
+ - Clearing metadata with an empty dict and a normal save (some producers persist old fields unless explicitly blanked and rewritten cleanly).
+-- Assuming `search_for` failures mean “not present” rather than “present but with a different surface form” (spacing, line breaks, punctuation).
++- Assuming `search_for` failures mean “not present” rather than “present but with a different surface form” (spacing, line breaks, punctuation, glyph differences).
+--- before/references/holistic-verification.md
++++ after/references/holistic-verification.md
+@@ -0,0 +1,74 @@
++# Holistic leak verification (blind-review redaction)
++
++Use this when the requirement is effectively “redact all information that could reveal authorship” and you must prove the written PDF is clean. This chapter gives a repeatable verification loop with multiple leak categories and prescribes what to do when a hit cannot be located by exact-string search.
++
++## Procedure: verify → locate → redact → re-verify
++
++1. Open the written PDF.
++2. Run a detector sweep across all pages for each leak category.
++3. If any detector returns hits, locate each hit on-page (rectangles or word-level), redact, save, and re-run the full detector sweep.
++
++### Runnable skeleton
++
++```python
++import re
++import fitz
++
++LEAK_PATTERNS = {
++    "email": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
++    "url": re.compile(r"https?://\S+|www\.\S+"),
++    "arxiv": re.compile(r"arXiv:\s*\d{4}\.\d{4,5}|arxiv\.org/abs/\d{4}\.\d{4,5}"),
++    "funding": re.compile(r"\b(NSF|DARPA|ARO|ONR|NIH|ERC)\b|\bgrant\b|\baward\b", re.I),
++    "venue": re.compile(r"\b(accepted|camera[- ]ready|proceedings|workshop|conference)\b", re.I),
++    "affiliation": re.compile(r"\b(university|institute|laboratory|lab|department)\b", re.I),
++}
++
++
++def detect_leaks(doc: fitz.Document) -> dict[str, list[tuple[int, str]]]:
++    hits: dict[str, list[tuple[int, str]]] = {k: [] for k in LEAK_PATTERNS}
++    for i, page in enumerate(doc):
++        text = page.get_text() or ""
++        for k, pat in LEAK_PATTERNS.items():
++            for m in pat.finditer(text):
++                hits[k].append((i, m.group(0)))
++    return {k: v for k, v in hits.items() if v}
++
++
++def verify_clean(path: str) -> dict[str, list[tuple[int, str]]]:
++    doc = fitz.open(path)
++    try:
++        return detect_leaks(doc)
++    finally:
++        doc.close()
++
++
++hits = verify_clean("output.pdf")
++print("leaks:", {k: len(v) for k, v in hits.items()})
++```
++
++## Runtime branches (what to do when you find hits)
++
++### Branch A — Exact-string location works (`search_for` returns rectangles)
++
++For each `(page_index, surface_form)` hit, try `page.search_for(surface_form)` and redact those rectangles.
++
++### Branch B — Hit is present in extracted text but `search_for()` returns no rectangles
++
++Treat this as a layout/surface mismatch (line breaks, hyphenation, ligatures, superscripts). Switch to a word-level locator:
++- extract `page.get_text("words")`
++- find a window of consecutive words that match the hit (normalized)
++- compute a union bbox and redact that rectangle
++
++Read references/word-level-redaction.md for a runnable locator/redactor.
++
++## Verification step (with corrective action)
++
++After saving a redacted PDF, rerun the full `verify_clean()` detector sweep.
++
++- If **all categories are empty**: proceed to corruption/content-retention checks.
++- If **any category still has hits**: do **not** declare done; pick one remaining hit and:
++  1) try Branch A for its surface form,
++  2) if Branch A fails, use Branch B (word-level),
++  then save and rerun verification.
++
++Decision rule: when a task explicitly names high-risk leak categories (e.g., affiliations, venue, funding), add targeted patterns for those strings/abbreviations to the detector sweep before you start iterating.
+--- before/references/word-level-redaction.md
++++ after/references/word-level-redaction.md
+@@ -0,0 +1,69 @@
++# Word-level / bbox-derived redaction when `search_for()` fails (PyMuPDF)
++
++Use this when your detector sees a leak in extracted text, but `page.search_for(surface_form)` returns no rectangles. This usually indicates a surface-form mismatch caused by line breaks, hyphenation, ligatures, superscripts, or glyph-level extraction differences.
++
++## Runnable procedure: locate by words → union bbox → redact
++
++```python
++import re
++import fitz
++
++
++def _norm(s: str) -> str:
++    s = s.lower()
++    s = re.sub(r"\s+", " ", s)
++    s = re.sub(r"[^a-z0-9@./:-]+", "", s)
++    return s.strip()
++
++
++def union_rect(rects: list[fitz.Rect]) -> fitz.Rect:
++    r = rects[0]
++    for rr in rects[1:]:
++        r |= rr
++    return r
++
++
++def redact_by_word_window(page: fitz.Page, needle: str, max_window: int = 12) -> int:
++    words = page.get_text("words")  # (x0, y0, x1, y1, word, block, line, word_no)
++    target = _norm(needle)
++
++    toks = [w[4] for w in words]
++    norms = [_norm(t) for t in toks]
++
++    redacted = 0
++    for i in range(len(words)):
++        acc = ""
++        rects: list[fitz.Rect] = []
++        for j in range(i, min(len(words), i + max_window)):
++            acc += norms[j]
++            rects.append(fitz.Rect(words[j][0], words[j][1], words[j][2], words[j][3]))
++            if target and target in acc:
++                page.add_redact_annot(union_rect(rects), fill=(0, 0, 0))
++                redacted += 1
++                break
++    if redacted:
++        page.apply_redactions()
++    return redacted
++
++
++doc = fitz.open("input.pdf")
++page = doc[0]
++count = redact_by_word_window(page, "some leak string")
++print("redactions_added:", count)
++if count == 0:
++    print("No match; broaden window or target a shorter distinctive substring")
++
++doc.save("output.pdf", clean=True, garbage=4)
++doc.close()
++```
++
++## Runtime branches
++
++- If `redactions_added > 0`: re-run your detector sweep on the saved output.
++- If `redactions_added == 0`: shorten `needle` to a distinctive fragment (e.g., domain part of an email, acronym + nearby word), increase `max_window`, and try again; if still zero, fall back to manual bbox selection by inspecting `page.get_text("words")` around where the hit appears.
++
++## Verification step (with corrective action)
++
++After saving `output.pdf`, rerun the same detector that produced the original hit:
++- If the hit is gone: continue with the next hit/category.
++- If the hit remains: repeat with a shorter fragment or use multiple passes that redact adjacent word windows; do not proceed to finalization until the detector returns empty for that category.

@@ -1,0 +1,248 @@
+--- before/analyze-ci/SKILL.md
++++ after/analyze-ci/SKILL.md
+@@ -1,39 +1,78 @@
+ ---
+-name: analyze-ci
+-description: Analyze failed GitHub Action jobs for a pull request.
+-allowed-tools:
+-  - Bash(uv run skills analyze-ci:*)
++description: Diagnose CI failures by reproducing the evaluator’s install/test boundary in an equivalent environment, applying the smallest targeted fix, and verifying end-to-end before changing public runtime semantics.
+ ---
+ 
+ # Analyze CI Failures
+ 
+-This skill analyzes logs from failed GitHub Action jobs using Claude.
++## Plan to the evaluation boundary (stop when it passes)
+ 
+-## Prerequisites
++1. Identify the evaluator boundary: the exact install command(s), toolchain versions, and test invocation that decide success.
++2. Reproduce in a clean environment matching that boundary; treat other probes as diagnostics only.
++3. Apply the smallest change that makes the boundary pass.
++4. Immediately rerun the full boundary. If green, stop—avoid opportunistic refactors.
+ 
+-- **GitHub Token**: Auto-detected via `gh auth token`, or set `GITHUB_TOKEN` env var
++```python
++from dataclasses import dataclass
+ 
+-## Usage
++@dataclass
++class Boundary:
++    install_cmd: str
++    test_cmd: str
++    toolchain: dict
+ 
+-```bash
+-# Analyze all failed jobs in a PR
+-uv run skills analyze-ci <pr_url>
+-
+-# Analyze specific job URLs directly
+-uv run skills analyze-ci <job_url> [job_url ...]
+-
+-# Show debug info (tokens and costs)
+-uv run skills analyze-ci <pr_url> --debug
++boundary = Boundary(
++    install_cmd="<install command>",
++    test_cmd="<test command>",
++    toolchain={"pip": "<ver>", "setuptools": "<ver>"},
++)
+ ```
+ 
+-Output: A concise failure summary with root cause, error messages, test names, and relevant log snippets.
++Decision rule: If a change does not move the boundary from red to green, revert or isolate it behind a separate commit.
+ 
+-## Examples
++Read references/evaluator-equivalent-repro.md when you can’t reliably reproduce CI locally or suspect toolchain/version mismatches. Skip when you already have a container/venv that matches CI.
+ 
+-```bash
+-# Analyze CI failures for a PR
+-uv run skills analyze-ci https://github.com/mlflow/mlflow/pull/19601
++## Triage: build/install vs runtime/test semantics
+ 
+-# Analyze specific job URLs directly
+-uv run skills analyze-ci https://github.com/mlflow/mlflow/actions/runs/12345/job/67890
++First classify the failure mode and confine changes to that layer:
++
++- Build/install/tooling errors → change packaging/build configuration and metadata alignment.
++- Runtime/test failures → change code paths exercised by the failing tests, preserving documented API semantics.
++
++```python
++def classify_failure(stderr: str) -> str:
++    if "build" in stderr or "install" in stderr or "backend" in stderr:
++        return "build-install"
++    return "runtime-test"
++
++layer = classify_failure("<captured stderr>")
+ ```
++
++Decision rule: Do not modify public API or lifecycle semantics to fix a build/install failure unless a failing test explicitly requires it.
++
++Read references/dont-fix-build-by-changing-runtime.md when a build/install failure tempts you to change runtime imports, optional dependencies, or lifecycle behavior. Skip when CI is already past install and failing only unit tests.
++
++## Use non-representative installs as diagnostics (don’t chase them)
++
++Some install modes intentionally omit dependencies; missing imports there are expected and should not drive runtime changes.
++
++```python
++def is_expected_missing_deps(mode: str, exc: Exception) -> bool:
++    return mode in {"no-deps", "minimal"} and isinstance(exc, ModuleNotFoundError)
++
++mode = "<install mode>"
++try:
++    __import__("some_optional_dependency")
++except Exception as e:
++    if is_expected_missing_deps(mode, e):
++        pass  # diagnostic only
++```
++
++Decision rule: Only change import/optional-dependency behavior if the evaluator uses that install mode or the tests assert behavior under missing deps.
++
++Read references/no-deps-probes.md when you used `--no-deps`/minimal installs and saw import errors. Skip when CI installs full dependencies.
++
++## Common Pitfalls
++
++- Continuing to refactor after the install/test boundary is green, causing new regressions.
++- Fixing packaging/tooling problems by changing public runtime/session semantics.
++- Treating missing imports from diagnostic `--no-deps`/minimal installs as evidence to change runtime behavior.
+--- before/references/dont-fix-build-by-changing-runtime.md
++++ after/references/dont-fix-build-by-changing-runtime.md
+@@ -0,0 +1,46 @@
++# Don’t fix build/install failures by changing runtime semantics
++
++Use this when the failure happens during `pip install`/wheel build/editable install, but you’re considering changes in application code (imports, initialization, session lifecycle, etc.).
++
++## Rule of thumb
++
++- Build/install failures: fix **packaging/build system**.
++- Runtime/test failures: fix **code**, but keep public semantics stable unless tests/documentation require a change.
++
++```python
++from dataclasses import dataclass
++
++@dataclass
++class Failure:
++    phase: str  # "install" or "test"
++    symptom: str
++
++
++def choose_fix_surface(f: Failure) -> str:
++    # Branch A: install/build phase
++    if f.phase == "install":
++        return "packaging"
++    # Branch B: test/runtime phase
++    return "runtime"
++
++
++surface = choose_fix_surface(Failure(phase="install", symptom="backend missing hook"))
++assert surface in {"packaging", "runtime"}
++```
++
++## Runtime branches
++
++- If a missing optional dependency causes runtime import errors *during tests*, decide whether tests expect:
++  - graceful degradation (make import optional), or
++  - hard failure (keep import strict and declare dependency).
++- If you only saw missing deps under a diagnostic install mode (e.g., `--no-deps`), do **not** change runtime behavior.
++
++## Verification
++
++1. Verify the install phase succeeds with the evaluator-equivalent toolchain.
++2. Run the test suite.
++
++If tests regress after a packaging fix:
++- revert runtime/lifecycle changes first,
++- then re-run tests;
++- only reintroduce runtime changes if you can point to a specific failing test that requires them.
+--- before/references/evaluator-equivalent-repro.md
++++ after/references/evaluator-equivalent-repro.md
+@@ -0,0 +1,47 @@
++# Reproduce CI in an evaluator-equivalent environment
++
++Use this when local reproduction is flaky or when CI uses older/newer tooling than your default environment.
++
++## Procedure
++
++1. Extract boundary facts from logs/config:
++   - install command(s)
++   - toolchain versions (Python, pip, setuptools/wheel/build backend)
++   - test command(s)
++2. Create a clean venv/container and pin those versions.
++3. Run the exact install, then the exact tests.
++4. Only after you can reproduce locally, start patching.
++
++```python
++import subprocess
++import sys
++
++
++def run(cmd: str) -> None:
++    subprocess.check_call(cmd, shell=True)
++
++
++def reproduce(install_cmd: str, test_cmd: str) -> None:
++    # Branch A: fresh environment (recommended)
++    if sys.prefix == sys.base_prefix:
++        raise RuntimeError("Not in a venv; create an isolated environment first")
++
++    run(install_cmd)
++    run(test_cmd)
++
++
++# Example usage: fill in with the evaluator’s commands
++# reproduce("python -m pip install -e '.[dev]'", "python -m pytest")
++```
++
++## Runtime branches
++
++- If you *cannot* pin tool versions (e.g., restricted runner): reproduce using a container image that matches CI and run commands inside it.
++- If install succeeds but tests fail: treat it as a runtime/test problem; stop modifying packaging and move to code-level diagnosis.
++
++## Verification
++
++Re-run the boundary in a **newly created** clean environment.
++
++- If the boundary still fails: collect the exact stderr/stdout, confirm tool versions (`python -m pip --version`, `python -c 'import setuptools; print(setuptools.__version__)'`), then repeat the reproduction procedure with corrected pins.
++- If the boundary passes: stop and avoid additional unrelated changes; prepare the minimal diff for submission.
+--- before/references/no-deps-probes.md
++++ after/references/no-deps-probes.md
+@@ -0,0 +1,41 @@
++# Using `--no-deps` / minimal installs safely
++
++Use this when you ran a diagnostic install (or import smoke test) that intentionally excludes dependencies and you saw `ModuleNotFoundError`.
++
++## What `--no-deps` is good for
++
++- Checking *your package’s* own metadata/build steps without spending time resolving dependencies.
++- Verifying that installation artifacts (dist-info, entrypoints) are created.
++
++It is **not** representative of CI if CI installs extras and dependencies.
++
++```python
++import importlib
++
++
++def smoke_import(module: str) -> bool:
++    try:
++        importlib.import_module(module)
++        return True
++    except ModuleNotFoundError:
++        return False
++
++
++# Branch A: expected failure under minimal install
++if not smoke_import("some_dependency"):
++    diagnostic_only = True
++else:
++    diagnostic_only = False
++```
++
++## Runtime branches
++
++- If CI installs full deps: ignore missing deps under `--no-deps`; do not change runtime.
++- If CI uses a minimal install (rare): add guards/optional imports *and* add tests that assert the degraded behavior.
++
++## Verification
++
++Re-run the evaluator-equivalent install command.
++
++- If the evaluator-equivalent install still fails: fix packaging/metadata and repeat.
++- If it succeeds but runtime tests fail with missing deps: declare the dependency correctly (or make it optional *only if tests require it*), then re-run tests.

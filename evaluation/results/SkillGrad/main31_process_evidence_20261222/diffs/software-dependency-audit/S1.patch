@@ -1,0 +1,561 @@
+--- before/references/severity-cvss-consistency.md
++++ after/references/severity-cvss-consistency.md
+@@ -0,0 +1,123 @@
++# Severity/CVSS consistency for vulnerability reports
++
++Use this chapter when you must emit both a severity label and a numeric CVSS score in the same output row. The goal is to avoid combining values that come from different sources or incompatible mappings.
++
++## Procedure: select score + derive severity (or keep provenance)
++
++### 1) Extract a CVSS score with provenance
++
++Prefer CVSS v3/v3.1 when present. Keep `(score, version, source)` together.
++
++```python
++def pick_cvss_v3(cvss_block, source_priority=("nvd", "ghsa", "redhat")):
++    """Return dict with score/version/source, or None."""
++    if not isinstance(cvss_block, dict):
++        return None
++
++    for src in source_priority:
++        entry = cvss_block.get(src)
++        if not isinstance(entry, dict):
++            continue
++        score = entry.get("V3Score")
++        if isinstance(score, (int, float)):
++            return {"score": float(score), "version": "v3", "source": src}
++
++    return None
++```
++
++### 2) Branch: decide how to emit Severity
++
++- **Branch A (recommended)**: compute severity from the chosen numeric score.
++- **Branch B**: emit severity from the same advisory source that supplied the score and include provenance columns.
++
++```python
++def cvss_v3_severity(score):
++    if score is None:
++        return "UNKNOWN"
++    if score >= 9.0:
++        return "CRITICAL"
++    if score >= 7.0:
++        return "HIGH"
++    if score >= 4.0:
++        return "MEDIUM"
++    if score > 0.0:
++        return "LOW"
++    return "NONE"
++
++
++def build_score_and_severity(vuln, *, mode="derive", source_priority=("nvd", "ghsa", "redhat")):
++    cvss_info = pick_cvss_v3(vuln.get("CVSS"), source_priority=source_priority)
++
++    if cvss_info is None:
++        # Runtime branch: no numeric CVSS available.
++        # Keep the scanner label (if any) but mark provenance missing.
++        return {
++            "score": "N/A",
++            "severity": vuln.get("Severity") or "UNKNOWN",
++            "cvss_source": None,
++            "cvss_version": None,
++        }
++
++    if mode == "derive":
++        return {
++            "score": cvss_info["score"],
++            "severity": cvss_v3_severity(cvss_info["score"]),
++            "cvss_source": cvss_info["source"],
++            "cvss_version": cvss_info["version"],
++        }
++
++    # mode == "source": keep the chosen score but do not use an unrelated label.
++    # If your scanner output does not provide per-source severity, you still
++    # need a rule; deriving from score is usually the only consistent option.
++    return {
++        "score": cvss_info["score"],
++        "severity": cvss_v3_severity(cvss_info["score"]),
++        "cvss_source": cvss_info["source"],
++        "cvss_version": cvss_info["version"],
++    }
++```
++
++## Verification: block inconsistent rows
++
++Run a consistency check over rows before finalizing the CSV.
++
++```python
++def find_inconsistent(rows):
++    bad = []
++    for r in rows:
++        sev = (r.get("Severity") or "").upper()
++        score = r.get("CVSS_Score")
++        if not isinstance(score, (int, float)):
++            continue
++
++        # Runtime branch: mismatch heuristics based on standard CVSS v3 ranges.
++        if sev == "CRITICAL" and score < 9.0:
++            bad.append((r, "CRITICAL but score < 9"))
++        if sev == "HIGH" and score >= 9.0:
++            bad.append((r, "HIGH but score >= 9"))
++
++    return bad
++
++
++def verify_or_fix(rows):
++    bad = find_inconsistent(rows)
++    if not bad:
++        return rows
++
++    # Corrective action: re-build Severity from CVSS for all rows that have a numeric score.
++    for r, _reason in bad:
++        score = r.get("CVSS_Score")
++        if isinstance(score, (int, float)):
++            r["Severity"] = cvss_v3_severity(score)
++
++    # Re-verify; if still inconsistent, escalate by attaching provenance columns
++    # and/or failing the run so you can inspect the source selection.
++    still_bad = find_inconsistent(rows)
++    assert not still_bad, f"Severity/CVSS mismatches remain: {still_bad[:3]}"
++    return rows
++```
++
++If the assertion fails:
++1. Print a few offending rows including `CVE_ID`/package and any CVSS metadata.
++2. Confirm your CVSS source selection is stable (single priority order) and that you didn’t parse a v2 score as v3.
++3. If the scanner’s top-level severity must be preserved for policy reasons, add explicit provenance columns and stop deriving from numeric CVSS; otherwise, keep `mode="derive"`.
+--- before/vulnerability-csv-reporting/SKILL.md
++++ after/vulnerability-csv-reporting/SKILL.md
+@@ -1,380 +1,84 @@
+ ---
+ name: vulnerability-csv-reporting
+-description: Generate structured CSV security audit reports from vulnerability data with proper filtering and formatting. This skill covers CSV schema design for security reports, using Python csv.DictWriter, severity-based filtering, and field mapping from JSON to tabular format.
++description: Generate structured CSV security audit reports from vulnerability data with correct filtering, coupled severity/CVSS logic, and consistent field mapping.
+ ---
+ 
+ # Vulnerability CSV Report Generation
+ 
+ This skill provides guidance on generating structured CSV reports from vulnerability scan data—a common format for security audits and compliance reporting.
+ 
+-## Overview
++## Plan and verify the report shape
+ 
+-CSV (Comma-Separated Values) is a widely-used format for security reports because it's:
+-- **Human-readable**: Can be opened in Excel, Google Sheets
+-- **Machine-parseable**: Easy to process programmatically
+-- **Universal**: Supported by all data analysis tools
+-- **Lightweight**: Smaller than JSON/XML formats
++1. Decide whether your report’s **Severity** is scanner-provided, or **derived from CVSS**; do not mix sources without an explicit reconciliation rule.
++2. Choose a single **CVSS source priority** (e.g., NVD → GHSA → vendor) and keep the chosen `source/version/score` together as a unit.
++3. Define the schema first (headers and types), then implement mapping.
++4. After writing, run a sanity pass that checks internal consistency (e.g., severity label vs numeric score) and fail fast if mismatched.
+ 
+-## When to Use CSV Reports
++## CSV generation with DictWriter
+ 
+-### Ideal Use Cases
+-- Compliance audits requiring tabular data
+-- Executive summaries for non-technical stakeholders
+-- Integration with ticketing systems (Jira, ServiceNow)
+-- Automated vulnerability tracking pipelines
+-- Data analysis in spreadsheet tools
+-
+-### Limitations
+-- No hierarchical data (flat structure only)
+-- Limited support for nested information
+-- No standard for binary data
+-
+-**Alternative formats**: JSON (for APIs), PDF (for formal reports), HTML (for dashboards)
+-
+-## CSV Schema Design for Security Reports
+-
+-### Essential Fields
+-
+-A well-designed vulnerability report CSV should include:
+-
+-| Field | Type | Description | Example |
+-|-------|------|-------------|---------|
+-| **Package** | String | Vulnerable package name | `express` |
+-| **Version** | String | Installed version | `4.17.1` |
+-| **CVE_ID** | String | Vulnerability identifier | `CVE-2022-24999` |
+-| **Severity** | Enum | Risk level | `CRITICAL`, `HIGH` |
+-| **CVSS_Score** | Float/String | Numeric severity score | `9.8` or `N/A` |
+-| **Fixed_Version** | String | Patched version | `4.18.0` or `N/A` |
+-| **Title** | String | Brief description | `XSS in Express.js` |
+-| **Url** | String | Reference link | `https://nvd.nist.gov/...` |
+-
+-### Design Principles
+-
+-1. **Use descriptive column names**: `Package` not `pkg`, `CVE_ID` not `id`
+-2. **Handle missing data**: Use `N/A` for unavailable fields, not empty strings
+-3. **Consistent data types**: Ensure all rows have same format
+-4. **Include metadata**: Consider adding scan date, target, tool version
+-
+-## Python CSV Generation with DictWriter
+-
+-### Why DictWriter?
+-
+-Python's `csv.DictWriter` is ideal for structured reports:
+-- **Type-safe**: Column names defined upfront
+-- **Readable**: Use dictionary keys instead of indices
+-- **Maintainable**: Easy to add/remove columns
+-- **Automatic header generation**: No manual header writing
+-
+-### Basic Usage
++Use `csv.DictWriter` with an explicit header order.
+ 
+ ```python
+ import csv
+ 
+-# Define schema
+-headers = ["Package", "Version", "CVE_ID", "Severity", "CVSS_Score", 
+-           "Fixed_Version", "Title", "Url"]
+-
+-# Prepare data
+-vulnerabilities = [
+-    {
+-        "Package": "minimist",
+-        "Version": "1.2.5",
+-        "CVE_ID": "CVE-2021-44906",
+-        "Severity": "CRITICAL",
+-        "CVSS_Score": 9.8,
+-        "Fixed_Version": "1.2.6",
+-        "Title": "Prototype Pollution",
+-        "Url": "https://avd.aquasec.com/nvd/cve-2021-44906"
+-    }
+-]
+-
+-# Write CSV
+-with open('security_audit.csv', 'w', newline='', encoding='utf-8') as f:
+-    writer = csv.DictWriter(f, fieldnames=headers)
+-    writer.writeheader()  # Write column names
+-    writer.writerows(vulnerabilities)  # Write all rows
++def write_csv(path, rows, headers):
++    with open(path, "w", newline="", encoding="utf-8") as f:
++        w = csv.DictWriter(f, fieldnames=headers)
++        w.writeheader()
++        w.writerows(rows)
+ ```
+ 
+-**Important parameters**:
+-- `newline=''`: Prevents extra blank lines on Windows
+-- `encoding='utf-8'`: Handles special characters in descriptions
++## Coupling Severity with the selected CVSS score
+ 
+-## Severity-Based Filtering
++When you emit both `Severity` and `CVSS_Score`, treat them as a coupled pair.
+ 
+-### Why Filter by Severity?
+-
+-Security teams prioritize based on risk. Filtering ensures reports focus on critical issues:
+-
+-| Severity | Action Required | Typical SLA |
+-|----------|----------------|-------------|
+-| **CRITICAL** | Immediate patch | 24 hours |
+-| **HIGH** | Urgent patch | 7 days |
+-| **MEDIUM** | Scheduled patch | 30 days |
+-| **LOW** | Optional patch | 90 days |
+-
+-### Implementation
++- Option A (recommended): compute `Severity` from the chosen numeric CVSS (standard v3 ranges).
++- Option B: if you must emit a source-provided severity, take it from the **same advisory source** that supplied the numeric score and record provenance columns.
+ 
+ ```python
+-def filter_high_severity(vulnerabilities, min_severity=['HIGH', 'CRITICAL']):
+-    """
+-    Filter vulnerabilities by severity level.
+-    
+-    Args:
+-        vulnerabilities: List of vulnerability dictionaries
+-        min_severity: List of severity levels to include
+-        
+-    Returns:
+-        Filtered list containing only specified severity levels
+-    """
+-    filtered = []
+-    for vuln in vulnerabilities:
+-        if vuln.get('Severity') in min_severity:
+-            filtered.append(vuln)
+-    return filtered
+-
+-# Usage
+-all_vulns = [...]  # From scanner
+-critical_vulns = filter_high_severity(all_vulns, ['CRITICAL', 'HIGH'])
++def cvss_v3_severity(score):
++    if score is None:
++        return "UNKNOWN"
++    if score >= 9.0:
++        return "CRITICAL"
++    if score >= 7.0:
++        return "HIGH"
++    if score >= 4.0:
++        return "MEDIUM"
++    if score > 0.0:
++        return "LOW"
++    return "NONE"
+ ```
+ 
+-## Field Mapping from JSON to CSV
++Read references/severity-cvss-consistency.md when the output includes both a severity label and a numeric CVSS score.
++Skip when the report contains only one of them (severity-only or score-only).
+ 
+-### Extracting Fields from Scanner Output
++## Field mapping from JSON to CSV
++
++Map nested scanner output into a flat record per vulnerability.
+ 
+ ```python
+ import json
+ 
+-def parse_trivy_json_to_csv_records(json_file):
+-    """
+-    Parse Trivy JSON output and extract CSV-ready records.
+-    
+-    Returns list of dictionaries, one per vulnerability.
+-    """
+-    with open(json_file, 'r', encoding='utf-8') as f:
+-        data = json.load(f)
+-    
+-    records = []
+-    
+-    if 'Results' in data:
+-        for result in data['Results']:
+-            target = result.get('Target', 'Unknown')
+-            
+-            for vuln in result.get('Vulnerabilities', []):
+-                # Map JSON fields to CSV fields
+-                record = {
+-                    "Package": vuln.get('PkgName'),
+-                    "Version": vuln.get('InstalledVersion'),
+-                    "CVE_ID": vuln.get('VulnerabilityID'),
+-                    "Severity": vuln.get('Severity', 'UNKNOWN'),
+-                    "CVSS_Score": extract_cvss_score(vuln),
+-                    "Fixed_Version": vuln.get('FixedVersion', 'N/A'),
+-                    "Title": vuln.get('Title', 'No description'),
+-                    "Url": vuln.get('PrimaryURL', '')
+-                }
+-                records.append(record)
+-    
+-    return records
++def iter_findings(report_path):
++    data = json.load(open(report_path, "r", encoding="utf-8"))
++    for result in data.get("Results", []):
++        for vuln in result.get("Vulnerabilities", []) or []:
++            yield vuln
+ 
+-def extract_cvss_score(vuln):
+-    """Extract CVSS score (from cvss-score-extraction skill)."""
+-    cvss = vuln.get('CVSS', {})
+-    for source in ['nvd', 'ghsa', 'redhat']:
+-        if source in cvss:
+-            score = cvss[source].get('V3Score')
+-            if score is not None:
+-                return score
+-    return 'N/A'
++
++def to_row(vuln, score_info):
++    return {
++        "Package": vuln.get("PkgName") or "Unknown",
++        "Version": vuln.get("InstalledVersion") or "N/A",
++        "CVE_ID": vuln.get("VulnerabilityID") or "N/A",
++        "CVSS_Score": score_info.get("score") if score_info else "N/A",
++        "Severity": score_info.get("severity") if score_info else (vuln.get("Severity") or "UNKNOWN"),
++    }
+ ```
+ 
+-## Complete Vulnerability CSV Report Generator
++## Common Pitfalls
+ 
+-```python
+-import json
+-import csv
+-import sys
+-
+-def generate_vulnerability_csv_report(
+-    json_input, 
+-    csv_output, 
+-    severity_filter=['HIGH', 'CRITICAL']
+-):
+-    """
+-    Generate filtered CSV security report from Trivy JSON output.
+-    
+-    Args:
+-        json_input: Path to Trivy JSON report
+-        csv_output: Path for output CSV file
+-        severity_filter: List of severity levels to include
+-    """
+-    # Read JSON
+-    try:
+-        with open(json_input, 'r', encoding='utf-8') as f:
+-            data = json.load(f)
+-    except FileNotFoundError:
+-        print(f"[!] Error: Could not find {json_input}")
+-        sys.exit(1)
+-    
+-    # Extract and filter vulnerabilities
+-    vulnerabilities = []
+-    
+-    if 'Results' in data:
+-        for result in data['Results']:
+-            for vuln in result.get('Vulnerabilities', []):
+-                severity = vuln.get('Severity', 'UNKNOWN')
+-                
+-                # Apply severity filter
+-                if severity in severity_filter:
+-                    vulnerabilities.append({
+-                        "Package": vuln.get('PkgName'),
+-                        "Version": vuln.get('InstalledVersion'),
+-                        "CVE_ID": vuln.get('VulnerabilityID'),
+-                        "Severity": severity,
+-                        "CVSS_Score": get_cvss_score(vuln),
+-                        "Fixed_Version": vuln.get('FixedVersion', 'N/A'),
+-                        "Title": vuln.get('Title', 'No description'),
+-                        "Url": vuln.get('PrimaryURL', '')
+-                    })
+-    
+-    # Write CSV
+-    if vulnerabilities:
+-        headers = ["Package", "Version", "CVE_ID", "Severity", 
+-                   "CVSS_Score", "Fixed_Version", "Title", "Url"]
+-        
+-        with open(csv_output, 'w', newline='', encoding='utf-8') as f:
+-            writer = csv.DictWriter(f, fieldnames=headers)
+-            writer.writeheader()
+-            writer.writerows(vulnerabilities)
+-        
+-        print(f"\n[SUCCESS] Found {len(vulnerabilities)} "
+-              f"{'/'.join(severity_filter)} vulnerabilities")
+-        print(f"[SUCCESS] Report saved to: {csv_output}")
+-    else:
+-        print(f"\n[SUCCESS] No {'/'.join(severity_filter)} vulnerabilities found")
+-
+-def get_cvss_score(vuln_data):
+-    """Extract CVSS score with source priority."""
+-    cvss = vuln_data.get('CVSS', {})
+-    for source in ['nvd', 'ghsa', 'redhat']:
+-        if source in cvss:
+-            score = cvss[source].get('V3Score')
+-            if score is not None:
+-                return score
+-    return 'N/A'
+-
+-# Usage
+-if __name__ == "__main__":
+-    generate_vulnerability_csv_report(
+-        json_input='trivy_report.json',
+-        csv_output='security_audit.csv',
+-        severity_filter=['CRITICAL', 'HIGH']
+-    )
+-```
+-
+-## Advanced Patterns
+-
+-### Pattern 1: Adding Metadata Row
+-
+-```python
+-import csv
+-from datetime import datetime
+-
+-# Add metadata as first row
+-metadata = {
+-    "Package": f"Scan Date: {datetime.now().isoformat()}",
+-    "Version": "Tool: Trivy v0.40.0",
+-    "CVE_ID": "Target: package-lock.json",
+-    "Severity": "", "CVSS_Score": "", "Fixed_Version": "", 
+-    "Title": "", "Url": ""
+-}
+-
+-with open('report.csv', 'w', newline='') as f:
+-    writer = csv.DictWriter(f, fieldnames=headers)
+-    writer.writeheader()
+-    writer.writerow(metadata)  # Metadata row
+-    writer.writerow({})  # Blank separator
+-    writer.writerows(vulnerabilities)  # Actual data
+-```
+-
+-### Pattern 2: Multi-Target Reports
+-
+-```python
+-def generate_multi_target_report(json_input, csv_output):
+-    """Include target/file name in each row."""
+-    with open(json_input, 'r') as f:
+-        data = json.load(f)
+-    
+-    vulnerabilities = []
+-    
+-    for result in data.get('Results', []):
+-        target = result.get('Target', 'Unknown')
+-        
+-        for vuln in result.get('Vulnerabilities', []):
+-            record = {
+-                "Target": target,  # Add target column
+-                "Package": vuln.get('PkgName'),
+-                # ... other fields
+-            }
+-            vulnerabilities.append(record)
+-    
+-    headers = ["Target", "Package", "Version", ...]  # Target first
+-    # Write CSV as before
+-```
+-
+-### Pattern 3: Summary Statistics
+-
+-```python
+-def print_report_summary(vulnerabilities):
+-    """Print summary before writing CSV."""
+-    from collections import Counter
+-    
+-    severity_counts = Counter(v['Severity'] for v in vulnerabilities)
+-    
+-    print("\nVulnerability Summary:")
+-    print(f"  CRITICAL: {severity_counts.get('CRITICAL', 0)}")
+-    print(f"  HIGH:     {severity_counts.get('HIGH', 0)}")
+-    print(f"  Total:    {len(vulnerabilities)}")
+-```
+-
+-## Error Handling
+-
+-### Handling Missing or Malformed Data
+-
+-```python
+-def safe_get_field(vuln, field, default='N/A'):
+-    """Safely extract field with default fallback."""
+-    value = vuln.get(field, default)
+-    # Ensure value is not None
+-    return value if value is not None else default
+-
+-# Usage in field mapping
+-record = {
+-    "Package": safe_get_field(vuln, 'PkgName', 'Unknown'),
+-    "Fixed_Version": safe_get_field(vuln, 'FixedVersion', 'N/A'),
+-    # ...
+-}
+-```
+-
+-## Best Practices
+-
+-1. **Always write headers**: Makes CSV self-documenting
+-2. **Use UTF-8 encoding**: Handles international characters
+-3. **Set newline=''**: Prevents blank lines on Windows
+-4. **Validate data**: Check for None/null values before writing
+-5. **Add timestamp**: Include scan date for tracking
+-6. **Document schema**: Maintain a data dictionary
+-7. **Test with edge cases**: Empty results, missing fields
+-
+-## Dependencies
+-
+-### Python Modules
+-- `csv` (standard library)
+-- `json` (standard library)
+-
+-### Input Format
+-- Requires structured vulnerability data (typically JSON from scanners)
+-
+-## References
+-
+-- [Python CSV Documentation](https://docs.python.org/3/library/csv.html)
+-- [RFC 4180 - CSV Format Specification](https://tools.ietf.org/html/rfc4180)
+-- [NIST Vulnerability Database](https://nvd.nist.gov/)
++- Mixing a scanner’s top-level `Severity` label with a CVSS score extracted from a different advisory source, producing internally inconsistent rows.
++- Filtering rows by severity label before you’ve decided whether severity is derived from CVSS (you can drop items that should be included).
++- Writing CSV without a post-write sanity check (bad rows look “well-formed” but fail evaluation).

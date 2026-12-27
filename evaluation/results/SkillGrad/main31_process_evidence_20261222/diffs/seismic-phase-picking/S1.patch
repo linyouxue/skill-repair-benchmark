@@ -1,0 +1,298 @@
+--- before/references/seisbench-phasenet-picking.md
++++ after/references/seisbench-phasenet-picking.md
+@@ -0,0 +1,128 @@
++# SeisBench PhaseNet picking: aligned picks, thresholds, and index sanity checks
++
++Use this chapter when you need to export PhaseNet (or similar SeisBench picker) outputs as sample indices and the evaluation is sensitive to systematic timing errors.
++
++## Goal
++
++- Produce P/S picks that are time-aligned to the *original* waveform traces.
++- Avoid two recurrent failure modes:
++  1) mis-mapping `annotate()` indices back to the original trace because of model windowing/blinding/cropping;
++  2) forcing exactly one pick per phase via a global argmax, which inflates false positives.
++
++## Procedure (prefer classify)
++
++### Branch A — You can use `classify()` (recommended)
++
++- Use `model.classify(stream, P_threshold=..., S_threshold=...)`.
++- Convert each returned pick’s `peak_time` to an index in the target trace.
++- Allow zero, one, or multiple picks per phase depending on what `classify()` returns.
++
++```python
++import numpy as np
++import seisbench.models as sbm
++
++model = sbm.PhaseNet.from_pretrained("...")
++model.eval()
++
++out = model.classify(stream, P_threshold=0.3, S_threshold=0.3)
++
++# Map trace id -> trace for index conversion
++tr_by_id = {tr.id: tr for tr in stream}
++rows = []
++for pick in getattr(out, "picks", []):
++    tr = tr_by_id.get(pick.trace_id)
++    if tr is None:
++        continue
++    sr = float(tr.stats.sampling_rate)
++    idx = int(round(float(pick.peak_time - tr.stats.starttime) * sr))
++    rows.append((pick.trace_id, pick.phase, idx, float(pick.peak_value)))
++
++# Example post-filter: keep only plausible indices in-bounds
++rows = [r for r in rows if r[2] >= 0 and r[2] < tr_by_id[r[0]].stats.npts]
++```
++
++### Branch B — You must use `annotate()` (only with explicit alignment work)
++
++You must treat `annotate()` as producing a *different time series* than the input. Do not assume it has identical `npts` or `starttime`.
++
++Steps:
++1. Inspect per-trace alignment metadata (`starttime`, `delta`, `npts`) for both input and annotation.
++2. Detect peaks with a threshold (not global argmax).
++3. Convert annotation peak *times* (not indices) to original indices.
++4. If you observe systematic clustering of indices, stop and switch to Branch A.
++
++```python
++import numpy as np
++
++ann = model.annotate(stream)
++
++# Simple local-max finder (generic, avoids global argmax)
++def local_maxima(x):
++    x = np.asarray(x)
++    return np.where((x[1:-1] > x[:-2]) & (x[1:-1] >= x[2:]))[0] + 1
++
++# Example: process each annotation trace independently
++for ann_tr in ann:
++    # Find its paired original trace by id
++    orig_tr = next((t for t in stream if t.id == ann_tr.id), None)
++    if orig_tr is None:
++        continue
++
++    # Alignment check: if these differ, you are in a remapped time base
++    if (ann_tr.stats.starttime != orig_tr.stats.starttime) or (ann_tr.stats.npts != orig_tr.stats.npts):
++        # You may still proceed, but only via time conversion.
++        pass
++
++    sr = float(orig_tr.stats.sampling_rate)
++    peaks = local_maxima(ann_tr.data)
++
++    threshold = 0.3
++    peaks = [i for i in peaks if ann_tr.data[i] >= threshold]
++
++    # Convert each annotation peak index -> annotation peak time -> original index
++    for i in peaks:
++        peak_time = ann_tr.stats.starttime + i * ann_tr.stats.delta
++        idx = int(round(float(peak_time - orig_tr.stats.starttime) * sr))
++        # use idx if 0 <= idx < orig_tr.stats.npts
++```
++
++## Verification and corrective action
++
++### Verify 1 — Per-trace alignment metadata
++
++Check a few traces:
++- `ann_tr.stats.starttime` should not be blindly assumed equal to `orig_tr.stats.starttime`.
++- `ann_tr.stats.npts` may be shorter due to edge blinding/cropping.
++
++If you see differences and you are relying on direct index reuse (e.g., `idx = argmax(ann_tr)`), **stop** and switch to Branch A, or redo Branch B using time conversion plus the sanity checks below.
++
++### Verify 2 — Dataset-level index distribution sanity check
++
++Compute a coarse histogram of exported indices across many files.
++
++```python
++import numpy as np
++
++pick_indices = np.asarray([idx for (_id, _ph, idx, _pv) in rows], dtype=int)
++
++# Coarse check: are they all near the same place?
++q05, q50, q95 = np.quantile(pick_indices, [0.05, 0.5, 0.95])
++print("index quantiles:", q05, q50, q95)
++
++# A very narrow spread relative to typical trace length is suspicious.
++spread = int(q95 - q05)
++print("spread:", spread)
++```
++
++If indices cluster into a narrow band across many traces (small `spread`):
++1. assume an alignment/mapping bug first (not “the model is confident there”);
++2. switch to Branch A (`classify()`), or re-check `annotate()` alignment and peak-finding (threshold + local maxima);
++3. re-export and re-run this check before writing the final CSV.
++
++### Verify 3 — In-bounds and ordering checks
++
++- Ensure each exported index is within `[0, npts)`.
++- If you enforce “S after P”, enforce it *after* time/index conversion and only when both picks exist.
++
++If you get many out-of-bounds indices or frequent S<P violations:
++- treat it as a mapping error or mis-paired traces (wrong `trace_id`), not a threshold tuning issue.
+--- before/seisbench-model-api/SKILL.md
++++ after/seisbench-model-api/SKILL.md
+@@ -1,94 +1,55 @@
+ ---
+ name: seisbench-model-api
+-description: An overview of the core model API of SeisBench, a Python framework for training and applying machine learning algorithms to seismic data. It is useful for annotating waveforms using pretrained SOTA ML models, for tasks like phase picking, earthquake detection, waveform denoising and depth estimation. For any waveform, you can manipulate it into an obspy stream object and it will work seamlessly with seisbench models.
++description: Use SeisBench waveforms models via ObsPy Streams, preferring classify() outputs for time-aligned picks and using annotate() only with explicit alignment and sanity checks.
+ ---
+ 
+ # SeisBench Model API
+ 
+-## Installing SeisBench
+-The recommended way is installation through pip. Simply run:
+-```
+-pip install seisbench
+-```
++## Quick workflow (avoid systematic pick bugs)
+ 
+-## Overview
++1. Prefer `model.classify(stream, ...)` when you need discrete picks (times/labels); treat `annotate()` outputs as intermediate characteristic functions.
++2. Before exporting indices, confirm what time base you are in (original trace vs annotation trace) by checking `stats.starttime`, `stats.delta`, and `stats.npts`.
++3. Sanity-check outputs across many files: pick indices should not suspiciously cluster to a narrow band; if they do, suspect a mapping/alignment bug before tuning thresholds.
+ 
+-SeisBench offers the abstract class `WaveformModel` that every SeisBench model should subclass. This class offers two core functions, `annotate` and `classify`. Both of the functions are automatically generated based on configurations and submethods implemented in the specific model.
++## Annotate vs classify
+ 
+-The `SeisBenchModel` bridges the gap between the pytorch interface of the models and the obspy interface common in seismology. It automatically assembles obspy streams into pytorch tensors and reassembles the results into streams. It also takes care of batch processing. Computations can be run on GPU by simply moving the model to GPU.
+-
+-The `annotate` function takes an obspy stream object as input and returns annotations as stream again. For example, for picking models the output would be the characteristic functions, i.e., the pick probabilities over time.
+-
+-```python
+-stream = obspy.read("my_waveforms.mseed")
+-annotations = model.annotate(stream)  # Returns obspy stream object with annotations
+-```
+-
+-The `classify` function also takes an obspy stream as input, but in contrast to the `annotate` function returns discrete results. The structure of these results might be model dependent. For example, a pure picking model will return a list of picks, while a picking and detection model might return a list of picks and a list of detections.
+-
+-```python
+-stream = obspy.read("my_waveforms.mseed")
+-outputs = model.classify(stream)  # Returns a list of picks
+-print(outputs)
+-```
+-
+-Both `annotate` and `classify` can be supplied with waveforms from multiple stations at once and will automatically handle the correct grouping of the traces. For details on how to build your own model with SeisBench, check the documentation of `WaveformModel`. For details on how to apply models, check out the Examples.
+-
+-## Loading Pretrained Models
+-
+-For annotating waveforms in a meaningful way, trained model weights are required. SeisBench offers a range of pretrained model weights through a common interface. Model weights are downloaded on the first use and cached locally afterwards. For some model weights, multiple versions are available. For details on accessing these, check the documentation at `from_pretrained`.
++Use `annotate()` to obtain per-sample probabilities/characteristic functions; use `classify()` to obtain discrete objects (e.g., picks/detections) in the model’s intended reference frame.
+ 
+ ```python
+ import seisbench.models as sbm
+ 
+-sbm.PhaseNet.list_pretrained()                  # Get available models
+-model = sbm.PhaseNet.from_pretrained("original")  # Load the original model weights released by PhaseNet authors
++model = sbm.WaveformModel.from_pretrained("...")
++model.eval()
++
++ann = model.annotate(stream)
++out = model.classify(stream, **thresholds)
++
++print(type(ann), len(ann))
++print(type(out), getattr(out, "picks", None))
+ ```
+ 
+-Pretrained models can not only be used for annotating data, but also offer a great starting point for transfer learning.
++Decision rule: If you ultimately need arrival times/indices for a CSV, start from `classify()` unless you have a tested, model-specific alignment procedure for `annotate()`.
+ 
+-## Speeding Up Model Application
++Read references/seisbench-phasenet-picking.md when using PhaseNet (or similar pickers) and you plan to convert model outputs into sample indices.
++Skip when you only need the raw probability traces for visualization.
+ 
+-When applying models to large datasets, run time is often a major concern. Here are a few tips to make your model run faster:
++## Converting pick times to sample indices (generic)
+ 
+-- **Run on GPU.** Execution on GPU is usually faster, even though exact speed-ups vary between models. However, we note that running on GPU is not necessarily the most economic option. For example, in cloud applications it might be cheaper (and equally fast) to pay for a handful of CPU machines to annotate a large dataset than for a GPU machine.
++Convert timestamps to indices using the *same* trace’s `starttime` and `sampling_rate` that define the target index space.
+ 
+-- **Use a large `batch_size`.** This parameter can be passed as an optional argument to all models. Especially on GPUs, larger batch sizes lead to faster annotations. As long as the batch fits into (GPU) memory, it might be worth increasing the batch size.
++```python
++def time_to_index(peak_time, tr):
++    sr = float(tr.stats.sampling_rate)
++    dt = float(peak_time - tr.stats.starttime)
++    return int(round(dt * sr))
+ 
+-- **Compile your model (torch 2.0+).** If you are using torch in version 2.0 or newer, compile your model. It's as simple as running `model = torch.compile(model)`. The compilation will take some time but if you are annotating large amounts of waveforms, it should pay off quickly. Note that there are many options for compile that might influence the performance gains considerably.
++# later: pick_idx = time_to_index(pick.peak_time, original_trace)
++```
+ 
+-- **Use asyncio interface.** Load data in parallel while executing the model using the asyncio interface, i.e., `annotate_asyncio` and `classify_asyncio`. This is usually substantially faster because data loading is IO-bound while the actual annotation is compute-bound.
++Decision rule: If `peak_time` is not in the same reference as `original_trace.stats.starttime`, do not convert; instead, first fix/validate the time base (see L3).
+ 
+-- **Manual resampling.** While SeisBench can automatically resample the waveforms, it can be faster to do the resampling manually beforehand. SeisBench uses obspy routines for resampling, which (as of 2023) are not parallelised. Check the required sampling rate with `model.sampling_rate`. Alternative routines are available, e.g., in the Pyrocko library.
++## Common pitfalls
+ 
+-## Models Integrated into SeisBench
+-
+-You don't have to build models from scratch if you don't want to. SeisBench integrates the following notable models from the literature for you to use. Again, as they inherit from the common SeisBench model interface, all these deep learning models are constructed through PyTorch. Where possible, the original trained weights are imported and made available. These can be accessed via the `from_pretrained` method.
+-
+-| Integrated Model | Task |
+-|------------------|------|
+-| `BasicPhaseAE` | Phase Picking |
+-| `CRED` | Earthquake Detection |
+-| `DPP` | Phase Picking |
+-| `DepthPhaseNet` | Depth estimation from depth phases |
+-| `DepthPhaseTEAM` | Depth estimation from depth phases |
+-| `DeepDenoiser` | Denoising |
+-| `SeisDAE` | Denoising |
+-| `EQTransformer` | Earthquake Detection/Phase Picking |
+-| `GPD` | Phase Picking |
+-| `LFEDetect` | Phase Picking (Low-frequency earthquakes) |
+-| `OBSTransformer` | Earthquake Detection/Phase Picking |
+-| `PhaseNet` | Phase Picking |
+-| `PhaseNetLight` | Phase Picking |
+-| `PickBlue` | Earthquake Detection/Phase Picking |
+-| `Skynet` | Phase Picking |
+-| `VariableLengthPhaseNet` | Phase Picking |
+-
+-Currently integrated models are capable of earthquake detection and phase picking, waveform denoising, depth estimation, and low-frequency earthquake phase picking. Furthermore, with SeisBench you can build ML models to perform general seismic tasks such as magnitude and source parameter estimation, hypocentre determination etc.
+-
+-## Best Practices
+-- If the waveform data happen to be extremely small in scale (`<=1e-10`), there might be risk of numerical instability. It is acceptable to increase the value first (by multiplying a large number like `1e10`) before normalization or passing to the model.
+-
+-- Although the seisbench model API will normalize the waveform for you, it is still highly suggested to apply normalization yourself. Since seisbench's normalization scheme uses an epsilon `(waveform - mean(waveform)) / (std(waveform) + epsilon)`, for extremely small values (such as `<=1e-10`), their normalization can destroy the signals in the waveform.
+-
+-- The seisbench model API can process a stream of waveform data of arbitrary length. Hence, it is not necessary to segment the data yourself. In addition, you should not assume a stream of waveform can only contain one P-wave and one S-wave. It is the best to treat the stream like what it is: a stream of continuous data.
++- Treating `annotate()` output indices as 1:1 with the original waveform samples without verifying `starttime`/`npts` alignment.
++- Using global `argmax` and emitting exactly one pick per phase per file regardless of confidence; this inflates false positives.
++- Skipping dataset-level sanity checks (e.g., clustered indices) before writing final CSV outputs.
+--- before/seismic-picker-selection/SKILL.md
++++ after/seismic-picker-selection/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: seismic-picker-selection
+-description: This is a summary the advantages and disadvantages of earthquake event detection and phase picking methods, shared by leading seismology researchers at the 2025 Earthquake Catalog Workshop. Use it when you have a seismic phase picking task at hand.
++description: Choose a seismic detection/picking method by trading off sensitivity, false positives, and operational constraints, and prefer thresholded/optional picks over forced argmax outputs.
+ ---
+ 
+ 
+@@ -20,8 +20,26 @@
+ - **Generalizability**: Ability to find arbitrary earthquake signals
+ - **Sensitivity**: Ability to find small earthquakes
+ 
++**Key insight:** Each method has strengths and weaknesses. Purpose and resources should guide your choice.
+ 
+-**Key insight:** Each method has strengths and weaknesses. Purpose and resources should guide your choice.
++## Using deep-learning pickers responsibly (output-shape sanity)
++
++Deep-learning pickers often provide both:
++- *continuous* characteristic functions/probabilities (per-sample), and
++- *discrete* pick objects (times, phase labels, confidence) derived with model-specific post-processing.
++
++Prefer workflows that (a) allow “no pick” when confidence is low and (b) validate time/index alignment before exporting indices.
++
++```python
++# Pseudocode: thresholded picks, not forced argmax
++picks = [pk for pk in picks if pk.confidence >= threshold]
++if not picks:
++    emit_no_pick()
++else:
++    emit_picks(picks)
++```
++
++Decision rule: If your pipeline always emits exactly one P and one S per waveform, expect inflated false positives unless the evaluation explicitly guarantees one event per file.
+ 
+ ## STA/LTA (Short-Term Average / Long-Term Average)
+ 

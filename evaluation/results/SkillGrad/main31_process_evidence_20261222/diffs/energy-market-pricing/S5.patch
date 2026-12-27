@@ -1,0 +1,482 @@
+--- before/economic-dispatch/references/reserve-offers.md
++++ after/economic-dispatch/references/reserve-offers.md
+@@ -0,0 +1,72 @@
++# Reserve offers/costs in co-optimization
++
++Read this when the task expects a nonzero reserve MCP or provides reserve offer data in an unclear format.
++
++## 1) Identify the reserve price signal in the data
++
++Runtime branch: reserve offers may be explicit, implicit via piecewise costs, or absent.
++
++```python
++def detect_reserve_offer_format(data):
++    keys = set(data.keys())
++    if "reserve_offer" in keys:
++        return "linear_offer"
++    if "reserve_gencost" in keys:
++        return "matpower_like"
++    if "reserve_shortfall_penalty" in keys:
++        return "penalty_only"
++    return "absent"
++```
++
++## 2) Build the reserve term (generic templates)
++
++```python
++import cvxpy as cp
++
++Rg = cp.Variable(n_gen, nonneg=True)
++
++# Requirement (system-wide template)
++reserve_con = cp.sum(Rg) >= reserve_requirement
++
++fmt = detect_reserve_offer_format(data)
++
++if fmt == "linear_offer":
++    offer = data["reserve_offer"]  # $/MWh, per generator
++    reserve_cost = cp.sum(cp.multiply(offer, Rg))
++
++elif fmt == "penalty_only":
++    # Introduce a shortfall variable with a scarcity penalty.
++    shortfall = cp.Variable(nonneg=True)
++    constraints = [reserve_con + shortfall >= reserve_requirement]
++    penalty = float(data["reserve_shortfall_penalty"])
++    reserve_cost = penalty * shortfall
++
++elif fmt == "matpower_like":
++    # Treat reserve as another product with its own cost curve.
++    # Keep as a placeholder: parse with the same gencost machinery used for energy.
++    reserve_cost = cp.sum(cp.multiply(reserve_offer_prices, Rg))
++
++else:  # absent
++    reserve_cost = 0.0
++```
++
++## 3) What to report as “reserve MCP”
++
++Runtime branch: only priced reserves yield an interpretable market-clearing reserve MCP.
++
++```python
++priced = fmt in {"linear_offer", "penalty_only", "matpower_like"}
++
++if priced:
++    reserve_mcp = -float(reserve_con.dual_value)  # sign depends on how you wrote the constraint
++else:
++    reserve_mcp = None
++```
++
++## Verification step (must prescribe corrective action)
++
++1. If `priced` is **False** but the task requires a reserve MCP: revisit the input parsing to find reserve offer or shortfall penalty fields; if none exist, report that MCP is undefined under free reserves and do not output a numeric “market” MCP.
++2. If `priced` is **True** and `reserve_mcp` is ~0 while the requirement is binding:
++   - check the constraint direction/sign and unit system,
++   - verify the objective actually includes `reserve_cost`,
++   - if still ~0, inspect whether the marginal awarded reserve offer has ~0 cost (data issue) or whether degeneracy makes duals unstable (try another solver).
+--- before/locational-marginal-prices/SKILL.md
++++ after/locational-marginal-prices/SKILL.md
+@@ -132,6 +132,10 @@
+ 
+ Before writing/submitting `report.json`, run a cross-field validation pass (schema + invariants), especially after you “fix” one number like LMP scaling.
+ 
++1. Validate required keys/types exist.
++2. Validate numeric invariants (e.g., counterfactual cost nonincreasing).
++3. Validate that any narrative/boolean claim is consistent with the numeric fields it summarizes.
++
+ ```python
+ import json
+ from pathlib import Path
+@@ -141,7 +145,14 @@
+ base_cost = float(report["base"]["total_cost"])
+ cf_cost = float(report["counterfactual"]["total_cost"])
+ assert cf_cost <= base_cost + 1e-6
++
++# Hard gate: never imply an empty binding-lines list unless it is empty.
++cf_binding_lines = report["counterfactual"]["binding_lines"]
++if isinstance(cf_binding_lines, list):
++    assert (len(cf_binding_lines) == 0) or ("binding" not in report.get("notes", "").lower())
+ ```
++
++Decision rule: if you are about to write a sentence like “no binding lines remain” (or set a flag that implies it), assert `len(binding_lines)==0` under the same ≥99% definition; otherwise phrase precisely: “the target line is no longer binding; other binding constraints may remain.”
+ 
+ Read references/report-semantic-validation.md when the report combines counterfactual flags, binding-line summaries, and reserve MCPs.
+ Skip when the output is a single scalar/table with no cross-field semantics.
+@@ -151,4 +162,5 @@
+ - Extracting dual-based prices from a non-converged/inaccurate solve; duals may be meaningless.
+ - Rescaling duals without first writing the exact constraint form and units.
+ - Computing `congestion_relieved` from one flow/loading calculation path but `binding_lines` from another (units/solve-instance mismatch).
+-- Fixing one metric (e.g., LMP scaling) but not re-validating the full report schema and cross-field semantics.+- Fixing one metric (e.g., LMP scaling) but not re-validating the full report schema and cross-field semantics.
++- Conflating “target line relieved” with “system uncongested” and implying `binding_lines` is empty without checking its actual length.
+--- before/locational-marginal-prices/references/counterfactual-target-line-tracking.md
++++ after/locational-marginal-prices/references/counterfactual-target-line-tracking.md
+@@ -0,0 +1,93 @@
++# Counterfactual target-line tracking (DC congestion experiments)
++
++Read this when a counterfactual modifies **one specific line/constraint** (uprate, relax limit, remove constraint) and you must report both:
++- a per-target claim/flag (e.g., `congestion_relieved`), and
++- a global list/count of `binding_lines` under a threshold rule.
++
++The purpose is to keep *target* validation and *global* screening consistent.
++
++## Worked procedure
++
++### 1) Identify the target uniquely
++
++Branch depending on whether line IDs are explicit.
++
++```python
++# Inputs: branch table with from_bus, to_bus, and (optional) unique line_id.
++# Output: a single target index.
++
++def find_target(branches, from_bus, to_bus, line_id=None):
++    cands = []
++    for k, br in enumerate(branches):
++        fb, tb = int(br[0]), int(br[1])
++        same_endpoints = {fb, tb} == {int(from_bus), int(to_bus)}
++        if not same_endpoints:
++            continue
++        if line_id is None:
++            cands.append(k)
++        else:
++            if str(br[2]) == str(line_id):
++                cands.append(k)
++
++    if len(cands) != 1:
++        raise ValueError(f"target not unique; candidates={cands}")
++    return cands[0]
++```
++
++### 2) Compute flow/loading consistently (same solve, same units)
++
++```python
++def line_flow_loading_MW(branch_row, theta, bus_num_to_idx, baseMVA):
++    fb, tb = int(branch_row[0]), int(branch_row[1])
++    x = float(branch_row[3])
++    rate_MW = float(branch_row[5])
++
++    f = bus_num_to_idx[fb]
++    t = bus_num_to_idx[tb]
++
++    if x == 0 or rate_MW <= 0:
++        return 0.0, 0.0
++
++    b = 1.0 / x
++    flow_MW = b * (float(theta[f]) - float(theta[t])) * float(baseMVA)
++    loading_pct = abs(flow_MW) / rate_MW * 100.0
++    return flow_MW, loading_pct
++```
++
++### 3) Solve base and counterfactual; record target metrics
++
++Runtime branch: you may discover the target was never binding in base.
++
++```python
++THRESH = 99.0
++
++base_flow, base_load = line_flow_loading_MW(branches[target_k], theta_base, bus_num_to_idx, baseMVA)
++cf_flow, cf_load = line_flow_loading_MW(branches[target_k], theta_cf, bus_num_to_idx, baseMVA)
++
++was_binding = base_load >= THRESH
++is_binding_cf = cf_load >= THRESH
++
++if not was_binding:
++    congestion_relieved = False  # you cannot "relieve" a non-binding constraint
++else:
++    congestion_relieved = (not is_binding_cf)
++```
++
++### 4) Reconcile target claim with global binding-lines list
++
++```python
++def in_binding_lines(binding_lines, from_bus, to_bus):
++    tgt = {int(from_bus), int(to_bus)}
++    return any({int(e["from"]), int(e["to"])} == tgt for e in binding_lines)
++
++# After you compute counterfactual binding_lines from theta_cf:
++
++if congestion_relieved:
++    assert not in_binding_lines(binding_lines_cf, branches[target_k][0], branches[target_k][1])
++```
++
++## Verification step (must prescribe corrective action)
++
++1. If `find_target` raises because the target is not unique: add a disambiguator (explicit line_id/index, circuit number) and re-identify; do not proceed with an arbitrary candidate.
++2. If the target metrics say “relieved” but it still appears in `binding_lines_cf`: recompute `binding_lines_cf` from the final counterfactual `theta` using the *same* `line_flow_loading_MW` function and unit conversions.
++3. If `congestion_relieved` is `True` but `was_binding` is `False`: rewrite the report semantics (it was never congested) or adjust the threshold only if the task definition differs; then re-run checks.
+--- before/locational-marginal-prices/references/dual-price-units.md
++++ after/locational-marginal-prices/references/dual-price-units.md
+@@ -0,0 +1,60 @@
++# Dual price units + sign: derive from the written constraint
++
++Use this when extracting LMPs/MCPs from optimization duals, especially if your model mixes MW and per-unit.
++
++## Core rule
++
++A dual value has units of **$/unit-of-constraint-LHS**. To report $/MWh, you must:
++1) write the exact constraint form, including sign and units,
++2) map 1 unit of LHS to MW, then
++3) apply the sign convention consistently.
++
++## Recipe
++
++### 1) Capture the constraint and its dual
++
++```python
++# Example: power balance at bus i (store the constraint objects)
++con = balance_constraints[i]
++dual = float(con.dual_value)
++```
++
++### 2) Branch on whether the constraint is in MW or per-unit
++
++```python
++baseMVA = float(baseMVA)
++
++# Suppose your balance is: sum(Pg_MW) - Pd_MW == 0
++balance_in_MW = True
++
++if balance_in_MW:
++    # dual is $/MW; common convention uses LMP = -dual
++    lmp = -dual
++else:
++    # If balance is in pu, dual is $/pu.
++    # 1 pu injection = baseMVA MW, so $/MW = ($/pu) / baseMVA.
++    lmp = -dual / baseMVA
++```
++
++### 3) Verification: marginal-cost consistency check
++
++Pick a bus that is not separated by congestion and identify a generator that is:
++- online,
++- not at a bound,
++- setting the marginal energy price.
++
++```python
++def marginal_cost_quadratic(P_MW, c2, c1):
++    return 2.0 * c2 * P_MW + c1
++
++# Inputs from your solved dispatch and gencost parsing:
++mc = marginal_cost_quadratic(P_MW=float(Pg_MW[g]), c2=float(c2[g]), c1=float(c1[g]))
++
++# If generator g is marginal, LMP at its bus should be close.
++assert abs(lmp_by_bus[gen_bus[g]] - mc) < 5.0, "LMP not consistent with marginal cost; re-check sign/units"
++```
++
++If the assertion fails:
++- First re-check the written constraint direction/sign (equality vs moved-to-LHS).
++- Then re-check MW vs per-unit conversion.
++- Only after those are correct, consider degeneracy/non-unique duals (try another solver or add tiny regularization).
+--- before/locational-marginal-prices/references/report-semantic-validation.md
++++ after/locational-marginal-prices/references/report-semantic-validation.md
+@@ -0,0 +1,103 @@
++# Report semantic validation (counterfactual congestion + prices)
++
++Use this checklist when producing a `report.json` (or similar artifact) that combines:
++- base vs counterfactual solves,
++- binding-lines lists/counts,
++- congestion-relief booleans/claims,
++- LMPs and/or reserve MCP.
++
++The goal is to prevent **partial-fix tunnel vision**: after correcting one metric, ensure the full report is internally consistent.
++
++## Procedure
++
++### 1) Load and validate structure (types + required keys)
++
++```python
++import json
++from pathlib import Path
++
++required_top = {"base", "counterfactual"}
++required_case = {"total_cost", "binding_lines"}
++
++report = json.loads(Path("report.json").read_text())
++assert required_top.issubset(report), f"missing top-level keys: {required_top - set(report)}"
++
++for case in ["base", "counterfactual"]:
++    obj = report[case]
++    assert required_case.issubset(obj), f"missing keys in {case}: {required_case - set(obj)}"
++    assert isinstance(obj["binding_lines"], list), f"{case}.binding_lines must be a list"
++```
++
++### 2) Numeric invariants (must hold for any relax-only counterfactual)
++
++Branch on whether the counterfactual only relaxes constraints (uprates a line, increases a limit) vs changes costs/loads.
++
++```python
++base_cost = float(report["base"]["total_cost"])
++cf_cost = float(report["counterfactual"]["total_cost"])
++
++relax_only = bool(report.get("counterfactual", {}).get("relax_only", True))
++
++if relax_only:
++    assert cf_cost <= base_cost + 1e-6, "cf_cost should not exceed base_cost when only relaxing constraints"
++else:
++    # When loads/costs change, don't enforce monotonicity; instead ensure finiteness.
++    assert cf_cost == cf_cost and abs(cf_cost) < 1e30
++```
++
++### 3) Binding-lines semantics vs narrative/flags
++
++Branch on what you are about to claim:
++- **System uncongested** means `binding_lines` should be empty (under the report’s definition).
++- **Target line relieved** means only that the target line disappears; other lines may remain.
++
++```python
++def has_any_binding(case_obj):
++    return len(case_obj["binding_lines"]) > 0
++
++base_any = has_any_binding(report["base"])
++cf_any = has_any_binding(report["counterfactual"])
++
++claim_uncongested = bool(report.get("counterfactual", {}).get("system_uncongested", False))
++claim_target_relieved = bool(report.get("counterfactual", {}).get("congestion_relieved", False))
++
++if claim_uncongested:
++    assert not cf_any, "system_uncongested implies counterfactual.binding_lines must be empty"
++
++if claim_target_relieved and cf_any:
++    # Allowed: other binding constraints may remain.
++    pass
++
++if (not claim_uncongested) and (not claim_target_relieved) and (not cf_any):
++    # You may still be fine, but ensure narrative doesn't imply lingering congestion.
++    pass
++```
++
++### 4) Target-line membership check (when applicable)
++
++If the counterfactual modifies a particular line/constraint, validate the claim on that exact element.
++
++```python
++# Expected shape of a binding line entry: {"from": int, "to": int, ...}
++# Use an order-invariant membership test.
++
++target = report.get("counterfactual", {}).get("target_line")  # e.g., {"from": 1, "to": 2}
++
++if target and report.get("counterfactual", {}).get("congestion_relieved") is True:
++    cf_lines = report["counterfactual"]["binding_lines"]
++    def matches_target(e):
++        return {int(e.get("from")), int(e.get("to"))} == {int(target["from"]), int(target["to"])}
++
++    assert not any(matches_target(e) for e in cf_lines), "target line still appears in counterfactual.binding_lines"
++```
++
++## Verification step (must prescribe corrective action)
++
++1. If **structure checks** fail: rewrite `report.json` to include the missing keys/types; do not change the solver.
++2. If **numeric invariants** fail:
++   - Recompute `total_cost` from the same objective you solved (include all cost terms you report).
++   - If the counterfactual only relaxed constraints but cost increased, re-check that you actually applied the relaxation and re-solved.
++3. If **binding-lines vs claim** fails:
++   - If `binding_lines` is non-empty, remove/flip any “system uncongested” claim and replace with “target line relieved; other binding constraints may remain.”
++   - If you truly intended “system uncongested,” revisit the binding-line definition/threshold and recompute `binding_lines` from the final counterfactual solution.
++4. If **target-line membership** fails: fix the target-line identification (row/index, from/to ordering), then recompute `binding_lines` and the `congestion_relieved` flag from the same flow/loading method.
+--- before/power-flow-data/SKILL.md
++++ after/power-flow-data/SKILL.md
+@@ -48,6 +48,9 @@
+ 
+ Decision rule: if metadata is missing/unclear, infer units from magnitudes and then add assertions to catch wrong-scale values (e.g., per-unit values often have magnitude < 1).
+ 
++Read references/unit-audit.md when you see fields with ambiguous units or a mix of MW and per-unit across arrays.
++Skip when the schema explicitly states all fields are in MW and you never use per-unit.
++
+ ## Choose one unit system and convert once
+ 
+ Pick either:
+@@ -66,9 +69,6 @@
+ vals = data["some_field"]
+ vals_MW = [v * baseMVA for v in vals] if field_is_pu else [float(v) for v in vals]
+ ```
+-
+-Read references/unit-audit.md when the input file has reserve/auxiliary fields or you observe a mix of MW and per-unit in different arrays.
+-Skip when the schema explicitly states all fields are in MW and you never use per-unit.
+ 
+ ## Per-unit system reminder
+ 
+--- before/references/unit-audit.md
++++ after/references/unit-audit.md
+@@ -1,58 +1,37 @@
+-# Unit audit for network + market inputs (MW vs per-unit)
++# Unit audit for power-system optimization (MW vs per-unit)
+ 
+-Use this when you see any field whose unit is ambiguous (reserve, limits, bids, penalties) or when your model mixes MW and per-unit.
++Use this when inputs mix MATPOWER-style per-unit conventions with add-on fields (reserves, penalties, special limits).
+ 
+-## Procedure
++## Checklist
+ 
+-1. **Collect candidate fields**: any array/value used in constraints/objective besides standard bus/gen/branch columns.
+-2. **Read metadata** (`column_info`, README, schema) and write down for each field: unit, indexing, time basis.
+-3. **Pick a unit system** for the model (MW recommended when reporting prices in $/MWh).
+-4. **Convert once** at load time; store converted arrays with explicit suffixes (`_MW`, `_pu`).
+-5. **Sanity-check magnitudes** with assertions.
++1) Choose a primary unit system for the optimization (prefer **MW** if you must report prices/flows in $/MWh and MW).
++2) Convert at ingest time and store converted arrays; avoid repeated conversions scattered across the model.
++3) Add magnitude assertions to catch wrong-scale values early.
++
++## Minimal runnable template
++
++Runtime branch: infer unit scale from metadata when available; otherwise infer from magnitude.
+ 
+ ```python
+-import json
+-import numpy as np
++def infer_pu(values):
++    vals = [abs(float(v)) for v in values if v is not None]
++    if not vals:
++        return False
++    # Heuristic: per-unit powers are typically < 10, MW powers often > 10.
++    return max(vals) < 10
+ 
+-with open("network.json") as f:
+-    data = json.load(f)
++baseMVA = float(baseMVA)
+ 
+-baseMVA = float(data["baseMVA"])
+-column_info = data.get("column_info", {})
++field_vals = raw_values
++field_is_pu = metadata_says_pu if metadata_says_pu is not None else infer_pu(field_vals)
+ 
+-# Example: audit two ambiguous fields
+-for k in ["reserve_capacity", "reserve_requirement"]:
+-    print(k, "meta:", column_info.get(k, "<missing>"))
++vals_MW = [float(v) * baseMVA for v in field_vals] if field_is_pu else [float(v) for v in field_vals]
+ 
+-reserve_capacity = np.asarray(data.get("reserve_capacity", []), dtype=float)
+-reserve_requirement = float(data.get("reserve_requirement", 0.0))
+-
+-# Branch: infer likely unit if metadata absent
+-field_is_pu = (reserve_capacity.size > 0 and np.nanmax(reserve_capacity) <= 2.0)
+-
+-if field_is_pu:
+-    reserve_capacity_MW = reserve_capacity * baseMVA
+-    reserve_requirement_MW = reserve_requirement * baseMVA
+-else:
+-    reserve_capacity_MW = reserve_capacity
+-    reserve_requirement_MW = reserve_requirement
+-
+-# Magnitude checks (branch on network scale)
+-if reserve_capacity_MW.size:
+-    if np.nanmax(reserve_capacity_MW) < 1.0:
+-        raise ValueError("reserve_capacity too small in MW; revisit unit inference")
+-
+-print("reserve_requirement_MW", reserve_requirement_MW)
++# Verification assertions
++assert all(abs(v) < 1e6 for v in vals_MW), "unrealistic MW magnitude; unit conversion likely wrong"
+ ```
+ 
+-## Runtime branch: mismatched magnitudes after conversion
++## Verification step (must prescribe corrective action)
+ 
+-- **If values look implausible after conversion** (e.g., reserves of 0.05 MW, or reserves larger than typical generator capacities):
+-  1. re-open metadata and locate the exact definition/indexing (per generator vs per bus)
+-  2. inspect a few raw rows next to known MW columns (e.g., compare to `Pmax`)
+-  3. change the `field_is_pu` logic from heuristic to explicit rule based on metadata.
+-
+-## Verification (must pass before modeling)
+-
+-- Verify that `reserve_capacity_MW[i] <= pmax_MW[i]` for most generators; if violated widely, you likely have indexing/units wrong → **stop and fix mapping/units**.
+-- Verify that `reserve_requirement_MW` is a reasonable fraction of total load; if it is near zero or enormous → **re-check units/time basis**.
++- If magnitude assertions fail: print the metadata and sample raw values; then flip the `field_is_pu` decision and re-run the conversion.
++- If later you observe inconsistent economics (e.g., LMPs off by ~baseMVA factor): re-check which constraints were written in pu vs MW and re-derive dual scaling from the written constraints.

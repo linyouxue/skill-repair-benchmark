@@ -1,0 +1,125 @@
+--- before/analyze-ci/SKILL.md
++++ after/analyze-ci/SKILL.md
+@@ -7,13 +7,16 @@
+ ## Plan to the evaluation boundary (stop when it passes)
+ 
+ 1. Identify the evaluator boundary: exact install command(s), toolchain versions, test invocation, and **required deliverable artifacts/paths** that decide success.
+-2. Reproduce in a clean environment matching that boundary; treat other probes as diagnostics only.
+-3. Make the smallest change that could plausibly turn the boundary green.
+-4. Apply the change immediately (no “pending diffs”), then rerun the full boundary.
+-5. Repeat the apply→rerun loop until the boundary is green; do not end with known red tests.
+-6. Treat deliverable generation as part of the boundary: write artifacts to the **exact required absolute paths** and verify they exist and are non-empty.
+-7. If any verification command errors (locale/alias/unicode flags), immediately re-run verification with simpler ASCII-only primitives (`test -s`, `wc -l`, `head`).
+-8. If a patch attempt fails to apply, return to a clean working tree and regenerate the patch from real edits (don’t hand-surgery hunks).
++2. Record boundary constraints that change outcomes (e.g., venv vs no-venv, user-site enablement, permissions, network access).
++3. Reproduce the boundary in the same mode; treat other probes (different envs, flags, or tools) as diagnostics only.
++4. Target the **first hard failure** in that exact mode (permission errors, missing executables, build backend errors), not a downstream/secondary symptom.
++5. Make the smallest change that could plausibly turn the boundary green.
++6. Apply the change immediately (no “pending diffs”), then rerun the full boundary in the **same mode**.
++7. Repeat the apply→rerun loop until the boundary is green; do not end with known red tests.
++8. If the primary failure is environmental (e.g., filesystem permission denied to an install destination), explicitly conclude it is not reliably fixable from repo code and switch to making the boundary use an isolated environment only if the repo controls the entrypoint.
++9. Treat deliverable generation as part of the boundary: write artifacts to the **exact required absolute paths** and verify they exist and are non-empty.
++10. If any verification command errors (locale/alias/unicode flags), immediately re-run verification with simpler ASCII-only primitives (`test -s`, `wc -l`, `head`).
++11. If a patch attempt fails to apply, return to a clean working tree and regenerate the patch from real edits (don’t hand-surgery hunks).
+ 
+ ```python
+ from dataclasses import dataclass
+@@ -24,18 +27,22 @@
+     test_cmd: str
+     required_artifacts: list[str]
+     toolchain: dict
++    constraints: dict
+ 
+ boundary = Boundary(
+     install_cmd="<install command>",
+     test_cmd="<test command>",
+     required_artifacts=["<absolute output path>", "<absolute output path>"],
+     toolchain={"pip": "<ver>", "setuptools": "<ver>"},
++    constraints={"venv": "<yes/no>", "user_site": "<yes/no>", "permissions": "<notes>"},
+ )
+ ```
+ 
+ Decision rule: If a change does not move the boundary from red to green within one apply→rerun cycle, revert or isolate it, then pursue the failing assertion/error message directly.
+ 
+ Read references/evaluator-equivalent-repro.md when you can’t reliably reproduce CI locally or suspect toolchain/version mismatches. Skip when you already have a container/venv that matches CI.
++
++Read references/permission-denied-user-site.md when installs fail writing to user-site/script directories (EACCES/permission denied under a home bin path). Skip when installs happen inside an isolated venv or container with writable paths.
+ 
+ Read references/editable-installs-old-pip.md when CI uses `pip install -e` and errors mention `build_editable`, PEP 660, or editable fallback behavior. Skip when CI installs non-editable wheels/sdists only.
+ 
+@@ -52,7 +59,7 @@
+ 
+ ```python
+ def classify_failure(stderr: str) -> str:
+-    if "build" in stderr or "install" in stderr or "backend" in stderr:
++    if any(tok in stderr for tok in ("build", "install", "backend", "wheel")):
+         return "build-install"
+     return "runtime-test"
+ 
+@@ -85,7 +92,9 @@
+ 
+ ## Common Pitfalls
+ 
+-- Stopping after drafting a fix instead of applying it and rerunning the evaluator boundary.
++- Stopping after drafting a fix instead of applying it and rerunning the evaluator boundary in the same mode.
++- Validating only in a convenient environment (often a fresh venv) while the evaluator fails under a different boundary (no venv, pinned tooling, restricted permissions).
++- Targeting a downstream packaging symptom before the first hard failure (e.g., ignoring an EACCES/permission error during install).
+ - Continuing to refactor after the install/test boundary is green, causing new regressions.
+ - Fixing packaging/tooling problems by changing public runtime/session semantics.
+ - Treating missing imports from diagnostic `--no-deps`/minimal installs as evidence to change runtime behavior.
+--- before/references/permission-denied-user-site.md
++++ after/references/permission-denied-user-site.md
+@@ -0,0 +1,53 @@
++# Permission denied during install to user-site / scripts directory
++
++Use this when an evaluator fails during `pip install ...` with `Permission denied` / `EACCES`, often while writing console scripts into a user bin directory (e.g., `~/.local/bin`) or other unwritable paths.
++
++## Procedure: confirm it is environmental vs repo-fixable
++
++1. **Capture the exact failing command and where it is trying to write.**
++   - Copy the full `pip install ...` invocation.
++   - Note the destination path from the error message.
++2. **Inspect install destinations and user-site behavior.**
++   - Whether a venv is active.
++   - Whether user-site is enabled.
++   - Where scripts will be written.
++3. **Branch on who controls the boundary entrypoint** (repo vs harness).
++
++```python
++import os
++import site
++import sys
++import sysconfig
++
++print("VIRTUAL_ENV:", os.environ.get("VIRTUAL_ENV"))
++print("user site enabled:", site.ENABLE_USER_SITE)
++print("usersitepackages:", getattr(site, "getusersitepackages", lambda: None)())
++print("scripts:", sysconfig.get_path("scripts"))
++print("base_prefix:", sys.base_prefix)
++print("prefix:", sys.prefix)
++```
++
++### Branch A — evaluator/harness controls install mode (you cannot change it)
++
++If you cannot change how the evaluator runs `pip install` (common in benchmarks/CI harnesses):
++
++- Treat **permission denied to the install destination** as the primary failure.
++- Conclude it is **not reliably fixable from repo code**.
++- Avoid chasing downstream packaging errors (PEP 660, build backend warnings) unless you can show the permission error is gone.
++
++### Branch B — repo controls the entrypoint (you can change it)
++
++If the repo provides the install/test entrypoint used by CI (e.g., a workflow script, `tox`, `nox`, `make test`):
++
++- Change the entrypoint to run in an isolated, writable environment:
++  - create/activate a venv, or
++  - use a tool that creates one (tox/nox/uv).
++- Ensure the boundary install uses that environment consistently.
++
++## Verification (must close the loop)
++
++1. Re-run the **same failing install command in the same mode**.
++2. Confirm the permission error is gone.
++
++If verification fails (permission denied persists):
++- **Corrective action:** stop modifying packaging metadata; instead, either (a) change the repo-controlled entrypoint to use an isolated environment (Branch B), or (b) document that the failure is environmental and cannot be fixed from the repository alone (Branch A).

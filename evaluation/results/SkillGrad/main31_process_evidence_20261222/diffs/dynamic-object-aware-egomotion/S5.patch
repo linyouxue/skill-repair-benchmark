@@ -1,0 +1,235 @@
+--- before/egomotion-estimation/references/motion-sign-convention-check.md
++++ after/egomotion-estimation/references/motion-sign-convention-check.md
+@@ -0,0 +1,99 @@
++# Motion sign-convention check (warp + residual + label mapping)
++
++Use this when you have a directionful camera-motion label set (Pan Left/Right, Tilt Up/Down, Roll Left/Right) derived from an estimated transform or optical flow and you need to ensure you did not invert semantics.
++
++## Goal
++Empirically validate:
++1) which direction your estimated transform maps (`prev→curr` vs `curr→prev`), and
++2) how image-motion direction maps to camera-motion labels for your pipeline.
++
++## Minimal runnable routine (with runtime branches)
++
++```python
++import numpy as np
++import cv2
++
++def to_gray(img_bgr):
++    return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
++
++def warp_with_2x3(gray, M_2x3):
++    H, W = gray.shape[:2]
++    return cv2.warpAffine(gray, M_2x3, (W, H), flags=cv2.INTER_LINEAR, borderValue=0)
++
++def robust_affine(prev_gray, curr_gray, max_corners=800):
++    p0 = cv2.goodFeaturesToTrack(prev_gray, max_corners, 0.01, 10)
++    if p0 is None or len(p0) < 20:
++        return None, None, "too_few_features"
++    p1, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, p0, None)
++    good0 = p0[st.reshape(-1) == 1]
++    good1 = p1[st.reshape(-1) == 1]
++    if len(good0) < 20:
++        return None, None, "too_few_tracks"
++    M, inl = cv2.estimateAffinePartial2D(good0, good1, method=cv2.RANSAC, ransacReprojThreshold=3.0)
++    if M is None:
++        return None, None, "ransac_failed"
++    return M, inl, "ok"
++
++def residual_l1(a, b, valid=None):
++    d = np.abs(a.astype(np.int16) - b.astype(np.int16))
++    if valid is None:
++        return float(np.mean(d))
++    v = d[valid]
++    return float(np.mean(v)) if v.size else float("inf")
++
++# Inputs: load two consecutive frames from your sampled set
++# prev_bgr, curr_bgr = ...
++prev_gray = to_gray(prev_bgr)
++curr_gray = to_gray(curr_bgr)
++
++M, inl, status = robust_affine(prev_gray, curr_gray)
++if status != "ok":
++    # Branch A: transform estimation unreliable → do not emit directionful labels
++    labels = ["Stay"]
++    print("Affine estimation failed:", status, "→ fallback labels:", labels)
++else:
++    # Branch B: test both warp directions and pick the one that reduces residual
++    warped_prev = warp_with_2x3(prev_gray, M)
++    M_inv = cv2.invertAffineTransform(M)
++    warped_curr = warp_with_2x3(curr_gray, M_inv)
++
++    # valid masks to ignore border fill
++    H, W = prev_gray.shape[:2]
++    ones = np.ones((H, W), np.uint8)
++    valid_prev_to_curr = warp_with_2x3(ones, M) > 0
++    valid_curr_to_prev = warp_with_2x3(ones, M_inv) > 0
++
++    r_prev_to_curr = residual_l1(curr_gray, warped_prev, valid_prev_to_curr)
++    r_curr_to_prev = residual_l1(prev_gray, warped_curr, valid_curr_to_prev)
++
++    direction = "prev_to_curr" if r_prev_to_curr <= r_curr_to_prev else "curr_to_prev"
++    print("residual(prev→curr):", r_prev_to_curr, "residual(curr→prev):", r_curr_to_prev)
++    print("chosen_direction:", direction)
++
++    dx = float(M[0, 2]); dy = float(M[1, 2])
++    # IMPORTANT: dx,dy are in the coordinate mapping you estimated (prev→curr for estimateAffinePartial2D above).
++    # If you instead choose curr→prev as your operational direction, negate by using M_inv.
++    if direction == "curr_to_prev":
++        dx = float(M_inv[0, 2]); dy = float(M_inv[1, 2])
++
++    # Example mapping: image shifts right (dx>0) typically corresponds to camera panning left,
++    # but treat this as a hypothesis until you confirm visually on a few clips.
++    pan_label = "Pan Left" if dx > 0 else "Pan Right"
++    tilt_label = "Tilt Up" if dy > 0 else "Tilt Down"
++    labels = [pan_label, tilt_label]
++    print("dx,dy used:", dx, dy, "→ provisional:", labels)
++```
++
++## Verification + corrective action
++
++Verification checklist on 3–5 randomly sampled transitions:
++- Residual after the chosen warp direction should be **lower** than the unwarped residual.
++- The chosen direction should be **consistent** across pairs (not flipping randomly).
++- The provisional label should match what you observe by quickly saving a side-by-side diagnostic:
++  - draw an arrow of the median LK flow vector on the image, or
++  - write one debug PNG with `curr` and `warp(prev)` difference heatmap.
++
++Corrective action if verification fails:
++- If the residual does not improve: increase feature count / LK window, switch to homography, or treat the clip as unreliable and emit conservative labels (e.g., Stay) for those frames.
++- If residual improves but labels look inverted: keep the chosen warp direction, but **flip the mapping rule** (Pan Left ↔ Pan Right and/or Tilt Up ↔ Tilt Down), then re-run the same 3–5 transition check.
++- If direction choice flips across time: apply temporal smoothing to transform parameters or compute motion from a longer baseline (e.g., compare against a sliding reference frame).
+--- before/output-validation/SKILL.md
++++ after/output-validation/SKILL.md
+@@ -8,6 +8,7 @@
+ 2) Parse and validate keys/structures (types, ranges).
+ 3) Validate **coverage** (no gaps/overlaps) under the domain’s bounds.
+ 4) Validate cross-artifact consistency (e.g., instruction intervals cover the same count as NPZ frames).
++5) Run a **semantic spot-check** on a small sample: verify outputs mean what the evaluator expects (not just valid files).
+ 
+ ```python
+ max_valid = (sample_count - 1) if index_domain == "sampled" else (total_frames - 1)
+@@ -50,7 +51,17 @@
+ assert indptr.shape[0] == H + 1 and indptr[-1] == indices.size
+ ```
+ 
++## Semantic spot-check (required when evaluation is opaque)
++Do this after passing format/coverage checks and before final write-out.
++
++- Dynamic masks: confirm they highlight coherent objects, not borders/global swaths.
++- Egomotion: confirm label directions match the measured motion under your chosen warp direction.
++
++Read references/semantic-spot-check.md when you produce masks or directionful motion labels and you cannot directly evaluate against ground truth.
++Skip when the output is purely structural (e.g., just re-encoding given labels).
++
+ ## Common Pitfalls
++- Treating format/coverage validation as sufficient even when the evaluator checks *semantics*.
+ - Checking only `start<=end` but not checking that `end` is within the valid index domain (sampled vs video).
+ - Coverage checks that ignore overlaps (set-based) or ignore gaps (only max/min checks).
+ - Validating one artifact in isolation and missing cross-artifact mismatches (intervals vs NPZ frame count).
+--- before/references/semantic-spot-check.md
++++ after/references/semantic-spot-check.md
+@@ -0,0 +1,102 @@
++# Semantic spot-check for masks + motion labels
++
++Use this after format/coverage checks pass but before you finalize deliverables, especially when the evaluator is hidden and can fail you on meaning.
++
++## What to sample
++Pick a small set of sampled indices (e.g., 5–10) including early/middle/late. If you already have intervals, sample near interval boundaries too.
++
++## 1) Dynamic-mask semantics
++
++### Diagnostics to compute (fast)
++- `mask_frac = nnz / (H*W)` per sampled frame.
++- Connected-component stats: count, top-1/top-3 component area fractions.
++- Spatial concentration: fraction of mask pixels within a border band (often indicates warp fill/parallax residuals).
++
++```python
++import numpy as np
++import cv2
++
++def mask_metrics(mask_bool):
++    H, W = mask_bool.shape
++    nnz = int(mask_bool.sum())
++    frac = nnz / float(H * W)
++    m = (mask_bool.astype(np.uint8) * 255)
++    n, cc, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
++    areas = stats[1:, cv2.CC_STAT_AREA] if n > 1 else np.array([], dtype=np.int64)
++    areas = np.sort(areas)[::-1]
++    top = (areas[:3] / float(H * W)).tolist() if areas.size else []
++
++    b = max(2, min(H, W) // 20)  # ~5% border band
++    border = np.zeros((H, W), bool)
++    border[:b, :] = True; border[-b:, :] = True; border[:, :b] = True; border[:, -b:] = True
++    border_frac = float(mask_bool[border].sum()) / (nnz + 1e-9)
++    return {"mask_frac": frac, "cc_count": int(areas.size), "top_area_fracs": top, "border_frac": border_frac}
++
++# Branch: too much foreground suggests global residuals
++m = mask_metrics(mask_bool)
++if m["mask_frac"] > 0.15 or m["border_frac"] > 0.5:
++    print("FAIL(mask semantics): suspicious global/border residuals", m)
++else:
++    print("OK(mask semantics):", m)
++```
++
++### Optional qualitative overlay (recommended)
++Overlay the mask on the RGB frame and save a few PNGs.
++
++```python
++def overlay(frame_bgr, mask_bool, color=(0, 0, 255), alpha=0.5):
++    out = frame_bgr.copy()
++    out[mask_bool] = (alpha * np.array(color) + (1 - alpha) * out[mask_bool]).astype(np.uint8)
++    return out
++
++# cv2.imwrite("debug_mask_i.png", overlay(frame_bgr, mask_bool))
++```
++
++## 2) Egomotion label semantics
++
++### Warp-residual sanity check
++For each sampled transition, check that your chosen global motion (affine/homography) actually stabilizes the frame.
++
++```python
++import numpy as np
++import cv2
++
++def mean_abs_diff(a, b, valid=None):
++    d = np.abs(a.astype(np.int16) - b.astype(np.int16))
++    if valid is None:
++        return float(np.mean(d))
++    v = d[valid]
++    return float(np.mean(v)) if v.size else float("inf")
++
++# Inputs: prev_gray, curr_gray, and a warp function producing warped_prev and valid
++before = mean_abs_diff(curr_gray, prev_gray)
++after = mean_abs_diff(curr_gray, warped_prev, valid)
++
++if not (after < before):
++    print("FAIL(motion model): warp did not reduce residual", {"before": before, "after": after})
++else:
++    print("OK(motion model):", {"before": before, "after": after})
++```
++
++### Runtime branch: label flicker / implausible combos
++If labels change too often or co-occur implausibly, treat it as a sign your thresholds/model are wrong.
++
++```python
++# labels_per_sample: list[list[str]]
++changes = sum(labels_per_sample[i] != labels_per_sample[i-1] for i in range(1, len(labels_per_sample)))
++if changes / max(1, len(labels_per_sample)-1) > 0.5:
++    print("FAIL(labels): excessive flicker → increase smoothing or thresholds")
++else:
++    print("OK(labels): flicker rate", changes)
++```
++
++## Verification + corrective action
++
++If mask checks fail:
++- Move from raw warp-difference thresholding to **dominant-motion outlier detection** (e.g., compute LK flow, fit a global model with RANSAC, mark outlier tracks, then rasterize), and/or tighten validity masking around borders.
++
++If egomotion checks fail:
++- If warp does not reduce residual: improve global model (homography, better features) or fallback to conservative labels.
++- If warp reduces residual but directions seem inverted: run `egomotion-estimation/references/motion-sign-convention-check.md` and flip the mapping rule or invert the transform, then re-check on the same samples.
++
++Always re-run this spot-check on the same sampled indices after changes before writing final outputs.

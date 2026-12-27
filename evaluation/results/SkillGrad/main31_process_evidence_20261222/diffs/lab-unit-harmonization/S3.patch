@@ -1,0 +1,136 @@
+--- before/lab-unit-harmonization/SKILL.md
++++ after/lab-unit-harmonization/SKILL.md
+@@ -9,9 +9,9 @@
+ 
+ 1. **Parse first, convert second**: normalize raw strings (scientific notation, decimal separators, whitespace) into floats before any unit logic.
+ 2. **Anchor to the reference**: for each feature, treat the reference dictionary as the source of truth for (a) *target output unit* and (b) *valid min/max range in that unit*.
+-3. **Use ranges as unit evidence**: values outside the target-unit range often indicate the value is in another unit; attempt conversions rather than dropping or clamping.
++3. **Use ranges as unit evidence (not as the gate)**: ranges help choose among conversion candidates, but do not rely solely on “convert only if out-of-range” when units can be numerically plausible under permissive ranges.
+ 4. **Keep reference ranges fixed**: treat the authoritative `(lo, hi)` as immutable; if many values are out-of-range, adjust conversion candidates (including trying inverse factors) or quarantine/flag, but do not broaden/shift the range to make values pass.
+-5. **Verify post-write**: after conversion + formatting, re-check that each feature’s values fall within the target-unit range (with a small tolerance only for boundary float noise).
++5. **Verify post-write**: run (a) a range re-check against the same authoritative ranges and (b) a unit-sanity audit using summary stats/typical values for the *target unit* (median/quantiles), not only broad min/max.
+ 
+ ## Parse Numeric Formats
+ 
+@@ -61,7 +61,7 @@
+ 
+ Decision rule: tolerance is only for float noise near boundaries; never use tolerance or range-widening to make clearly wrong-unit values appear valid.
+ 
+-Read references/range_unit_consistency_guardrail.md when a feature has a high `% out of range` under the authoritative target-unit range or you feel tempted to broaden/shift `(lo, hi)` to reduce row drops. Skip when most values are already in-range and you only need stable parsing/formatting.
++Read references/range_unit_consistency_guardrail.md when a feature’s `% out of range` is low but the *distribution/typicals* look like a different unit regime (or when you feel tempted to broaden/shift `(lo, hi)` or keep values unconverted because they are “in range”). Skip when the unit system is known to be consistent and range checks are only confirming.
+ 
+ ## Format Output (Stable Precision)
+ 
+@@ -75,6 +75,7 @@
+ ## Common Pitfalls
+ 
+ - **Making data “pass” by changing ranges**: widening/shifting a feature’s acceptable `(lo, hi)` can silently preserve the wrong unit system; keep ranges fixed and change conversion factors or quarantine.
++- **Range-check-only unit inference**: if target ranges are permissive or overlap with another unit’s magnitudes, “in range” does not imply “in target unit”; add a unit-sanity audit and explicit handling for known overlap cases.
+ - **One-direction conversion only**: some unit confusions require trying both multiply and divide (i.e., include inverse factors) to find the best fit.
+ - **Converting before parsing**: unit conversion on unparsed strings (scientific notation, decimal comma) can create false outliers and bad conversions.
+ - **Over-tolerance or clamping**: tolerance is for boundary float noise, not for rescuing clearly invalid values.
+--- before/lab-unit-harmonization/references/range_unit_consistency_guardrail.md
++++ after/lab-unit-harmonization/references/range_unit_consistency_guardrail.md
+@@ -1,15 +1,29 @@
+ # Range/unit consistency guardrail (prevent “making data pass”)
+ 
+-Use this procedure when range-based unit detection is producing many out-of-range values and you find yourself wanting to broaden/shift the acceptable min/max.
++Use this procedure when unit inference via range fit is producing wrong-unit outputs (including the subtle case where values are *in range* but still in the wrong unit) and you find yourself wanting to broaden/shift the acceptable min/max.
+ 
+ ## Goal
+ 
+-Keep *output unit*, *validation range*, and *conversion factors* internally consistent by anchoring to an authoritative feature dictionary.
++Keep *output unit*, *validation range*, and *conversion factors* internally consistent by anchoring to an authoritative feature dictionary and adding a post-conversion unit-sanity audit.
+ 
+ ## Procedure (with runtime branches)
+ 
+ ```python
+ import numpy as np
++
++def summarize(xs):
++    xs = np.asarray([x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))])
++    if xs.size == 0:
++        return {"n": 0, "min": None, "p25": None, "median": None, "p75": None, "max": None}
++    q25, q50, q75 = np.quantile(xs, [0.25, 0.5, 0.75])
++    return {
++        "n": int(xs.size),
++        "min": float(xs.min()),
++        "p25": float(q25),
++        "median": float(q50),
++        "p75": float(q75),
++        "max": float(xs.max()),
++    }
+ 
+ def summarize_out_of_range(xs, lo, hi):
+     xs = np.asarray([x for x in xs if x is not None and not (isinstance(x, float) and np.isnan(x))])
+@@ -27,9 +41,10 @@
+     lo, hi = target_range
+     base = summarize_out_of_range(values, lo, hi)
+ 
+-    # Branch A: already mostly in range → do not convert; investigate parsing/edge noise
++    # Branch A: already mostly in range → do not immediately assume correct unit
++    # (range overlap/permissive ranges exist); fall through to optional audit.
+     if base["n"] > 0 and base["pct_out"] <= 0.05:
+-        return {"action": "keep", "factor": None, "diagnostic": base}
++        return {"action": "audit_first", "factor": None, "diagnostic": base}
+ 
+     # Branch B: try factors; pick the one that yields best in-range fit
+     best = (base["pct_out"], None, base)
+@@ -44,26 +59,47 @@
+     if factor is None:
+         return {"action": "no_good_factor", "factor": None, "diagnostic": summ}
+     return {"action": "convert", "factor": factor, "diagnostic": summ}
++
++def unit_sanity_audit(values_in_target_unit, typical_range):
++    """typical_range is a tighter 'typical' band for the target unit (not min/max)."""
++    lo_t, hi_t = typical_range
++    s = summarize(values_in_target_unit)
++    if s["n"] == 0:
++        return {"ok": True, "reason": "empty", "summary": s}
++    # simple heuristic: median should land in a typical band
++    ok = (lo_t <= s["median"] <= hi_t)
++    return {"ok": bool(ok), "reason": "median_in_typical" if ok else "median_outside_typical", "summary": s}
+ ```
+ 
+ ### How to use it
+ 
+-1. For a single feature, collect its parsed numeric values (after format parsing).
+-2. Look up the **target-unit range** `(lo, hi)` from the authoritative reference for that feature.
+-3. Provide the list of plausible conversion factors for that feature (e.g., SI→US and any alternates).
++1. For a single feature, collect its parsed numeric values.
++2. Look up the **target output unit** and the **target-unit min/max range** `(lo, hi)` from the authoritative reference for that feature.
++3. Provide plausible `candidate_factors` (include inverses when direction is uncertain).
+ 4. Run `choose_conversion_by_fit`.
++
++### Runtime branches
++
++- If `action == "convert"`: apply `factor` and proceed to verification.
++- If `action == "audit_first"`: do a unit-sanity audit using a **tighter unit-specific typical range** (median/quantiles), then:
++  - If audit passes, keep values as-is.
++  - If audit fails, **force trying conversions anyway** (treat as an overlap/ambiguous-unit case) and re-run `choose_conversion_by_fit` on the same candidate factors; if still ambiguous, flag/quarantine.
++- If `action == "no_good_factor"`: do not change `(lo, hi)`; expand candidate factors (including inverse), re-check parsing, or quarantine.
+ 
+ ## Verification (and corrective action on failure)
+ 
+ After applying the chosen action/factor:
+ 
+-- Verify: recompute `% out of range` against the **same** authoritative `(lo, hi)`.
+-- If `% out of range` is still high (e.g., > 5–10%):
+-  1. **Do not change `(lo, hi)`**.
+-  2. Re-check the feature’s candidate factors (missing inverse? wrong direction? multiple alternates?).
+-  3. Re-check parsing (decimal comma / scientific notation) and missing/sentinel handling.
+-  4. If still unresolved, quarantine the feature (flag it) rather than emitting values that claim the target unit.
++1. Verify: recompute `% out of range` against the **same** authoritative `(lo, hi)`.
++2. Verify: run `unit_sanity_audit` against a tighter typical range for the target unit.
++
++If either verification fails:
++
++- **Do not change `(lo, hi)`**.
++- Add/adjust conversion candidates (missing inverse? wrong direction? alternate conventional units?).
++- Re-check parsing (decimal comma / scientific notation) and missing/sentinel handling.
++- If still unresolved, quarantine the feature (flag it) rather than emitting values that claim the target unit.
+ 
+ ## Common failure mode this prevents
+ 
+-If observed values cluster in a plausible range for a *different unit* and you “fix” it by redefining the target range, you can produce an internally inconsistent dataset: the column is claimed to be in the target unit system, but the numeric magnitudes remain in the source unit system.
++If observed values cluster in a plausible range for a *different unit* and you “fix” it by redefining the target range (or by skipping conversion because values are “in range”), you can produce an internally inconsistent dataset: the column is claimed to be in the target unit system, but the numeric magnitudes remain in the source unit system.

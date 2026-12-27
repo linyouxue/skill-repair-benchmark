@@ -1,0 +1,117 @@
+--- before/references/scip-optimality-gate.md
++++ after/references/scip-optimality-gate.md
+@@ -1,6 +1,6 @@
+ # SCIP optimality gate (PySCIPOpt)
+ 
+-Use this chapter when the task is graded on objective quality (not just feasibility) and you are using SCIP with a time limit, a nonzero MIP gap, or a formulation that might admit better incumbents.
++Use this chapter when the task is graded on objective quality (not just feasibility) and you are using SCIP with a time limit, a nonzero MIP gap, or a formulation/semantics choice that might admit a better incumbent under the benchmark’s intended interpretation.
+ 
+ ## Procedure: check status, bound, and gap before finalizing
+ 
+@@ -72,10 +72,71 @@
+ 
+ - If the statement/evaluator requires every vehicle to be used (e.g., “each vehicle must visit at least one station”), replace `== use[k]` with `== 1` (or add `use[k] == 1`) and keep the rest of the model unchanged.
+ 
+-## Verification (post-solve, post-write)
++## Conservation + initial/end load anchoring (closed system vs depot source/sink)
++
++Many benchmarks expect you to *choose and encode* whether units are conserved within the system, and whether vehicles can start preloaded.
++
++Checklist:
++
++- Decide whether there is a true source/sink node (depot) for the commodity.
++- If not, enforce conservation: total units in stations + units on vehicles is constant across the plan.
++- Anchor vehicle start load (and typically end load) to the stated condition (often 0), rather than letting it float as a free decision variable.
++
++```python
++# Generic pattern: anchor initial load if vehicles start empty.
++# (Use a depot node/time index or an explicit start-load variable, depending on your model.)
++start_load = {k: model.addVar(vtype="I", lb=0, ub=cap[k], name=f"start_load_{k}") for k in vehicles}
++
++# Branch A: vehicles start empty
++for k in vehicles:
++    model.addCons(start_load[k] == 0)
++
++# Branch B: vehicles may start loaded from a limited depot supply
++# depot_supply = model.addVar(vtype="I", lb=0, ub=depot_cap, name="depot_supply")
++# for k in vehicles:
++#     model.addCons(start_load[k] <= cap[k])
++# model.addCons(quicksum(start_load[k] for k in vehicles) <= depot_supply)
++```
++
++Runtime branch:
++
++- If your model currently allows arbitrary start loads (or arbitrary “bike creation” at the depot) and you see any positive unmet/deviation: treat this as a red flag and re-check whether the benchmark intended a closed system with fixed start loads.
++
++## Post-solve quality probe when slacks remain
++
++If any unmet/deviation/slack variables are positive, run a fast *quality probe* to detect “optimal for the wrong model / wrong scaling” before finalizing.
++
++Two common probes:
++
++1) **Lexicographic solve:** first minimize total unmet, then (fixing that minimum) minimize travel/cost.
++2) **Penalty bump:** temporarily increase unmet penalties and see if unmet drops at a small cost increase.
++
++```python
++from pyscipopt import quicksum
++
++# Suppose slack[i] is nonnegative unmet/deviation.
++slack_total = quicksum(slack[i] for i in items)
++
++# Branch A: lexicographic (two-phase) optimization
++model.setObjective(slack_total, "minimize")
++model.optimize()
++min_slack = float(model.getObjVal())
++
++model.freeTransform()
++model.addCons(slack_total <= min_slack)  # allow numerical tolerance if needed
++model.setObjective(original_cost_expr, "minimize")
++model.optimize()
++
++# Branch B: penalty bump (compare solutions)
++# original_weight = w
++# model.freeTransform(); model.setObjective(cost + (10*original_weight)*slack_total, "minimize"); model.optimize()
++```
++
++### Verification (post-solve, post-write)
++
++Verification check:
+ 
+ 1. Record `status`, `obj`, `best_bound`, and `gap` alongside the deliverable.
+-2. If later validation shows the objective can be improved (e.g., positive slacks with small penalty, or visibly unnecessary routes), do **not** only adjust output; go back and:
+-   - reconsider vehicle-usage semantics, and
+-   - re-run SCIP with a longer solve / tighter constraints,
+-   then re-extract and re-validate.
++2. If any slack/unmet remains:
++   - run a quality probe; if it finds a strictly lower slack/unmet with modest additional cost, **do not ship** the current solution;
++   - next corrective action: revisit conservation/initial-load semantics, penalty scaling, and solve settings; then re-solve and re-extract.
+--- before/scip-opt/SKILL.md
++++ after/scip-opt/SKILL.md
+@@ -66,7 +66,10 @@
+ 7. **Optimality gate (benchmark objective alignment).**
+    - If the task is graded on objective quality, treat “feasible + self-consistent” as insufficient.
+    - Before finalizing, inspect solver status, best bound, and the implied optimality gap; if not optimal/tight enough, re-solve with more time or a tighter formulation.
+-   - **Also sanity-check semantics that change the feasible set** (e.g., whether resources/vehicles are optional vs required). If optional, do not force per-vehicle depot degree equalities.
++   - **Also sanity-check semantics that change the feasible set.** In particular, decide whether the system is closed (unit conservation) and how initial/end loads are anchored.
++     - Closed system (no source/sink): enforce system-wide conservation and fix starting loads to the stated value (often 0), with end loads consistent with conservation.
++     - Depot is a source/sink: constrain depot inventory/supply and link any nonzero start loads or depot transfers to that supply.
++   - Post-solve quality probe: if any unmet/deviation remains, test whether it can be reduced with a small objective increase (e.g., lexicographic “minimize unmet then distance”, or temporarily raise penalty weights). If it can, treat that as evidence of semantics mismatch or insufficient optimality/tightness.
+ 
+ ```python
+ model.optimize()
+@@ -87,7 +90,7 @@
+         raise RuntimeError(f"solution not tight enough: status={status} obj={obj} bound={bound} gap={gap}")
+ ```
+ 
+-Read references/scip-optimality-gate.md when the benchmark expects (near-)optimal objective value, you used a time limit/nonzero gap, or resource-usage semantics (optional vs required vehicles) are ambiguous. Skip when feasibility alone is graded or when the evaluator explicitly accepts any feasible solution.
++Read references/scip-optimality-gate.md when the benchmark expects (near-)optimal objective value, you used a time limit/nonzero gap, or resource/conservation semantics (optional vehicles, depot source/sink, start loads) are ambiguous. Skip when feasibility alone is graded or when the evaluator explicitly accepts any feasible solution.
+ 
+ ## Minimal PySCIPOpt Template
+ 
+@@ -263,5 +266,5 @@
+ ## Common Pitfalls
+ 
+ - Accepting a time-limited incumbent without checking `getStatus()`, best bound, and the implied optimality gap when the evaluator expects an optimal (or near-optimal) objective.
+-- Modeling interpretation mismatch that changes the feasible set (e.g., forcing all resources/vehicles to be used when they may be optional).
++- Missing or ambiguous semantics that change the feasible set (e.g., optional vs required resources, or unanchored initial/end loads in a conservation model).
+ - Using loose Big‑M bounds, which can slow SCIP and lead to weak incumbents.

@@ -1,0 +1,195 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: xlsx
+-description: Create, edit, and validate .xlsx spreadsheets with formulas, formatting, and data analysis using pandas/openpyxl, then recalculate and re-open the saved file to confirm schema and invariants before declaring completion.
++description: Create, edit, and validate .xlsx spreadsheets with formulas, formatting, and data analysis using pandas/openpyxl, then re-open the saved file to confirm schema plus content-level sanity checks when values were heuristically extracted.
+ license: Proprietary. LICENSE.txt has complete terms
+ ---
+ 
+@@ -89,6 +89,8 @@
+ assert len(df) > 0
+ ```
+ 
++Decision rule: treat “schema passes” as a gate, not as proof of correctness—when values are produced by heuristics (OCR/parsing), add a lightweight semantic audit before finalizing.
++
+ Read references/postwrite_verify.md when the task has strict sheet-name/header/row-order requirements or the run involved multiple iterations where an earlier logic version could have been saved. Skip when you are only doing in-memory analysis with no file to deliver.
+ 
+ ## Reading and analyzing data
+@@ -111,6 +113,28 @@
+ # Write Excel
+ df.to_excel('output.xlsx', index=False)
+ ```
++
++## Operation: extract structured fields from noisy text (OCR/parsing)
++
++When filling spreadsheet cells from OCR/text parsing, avoid “first match / last number” heuristics; instead, collect candidates and rank/score them, then run an anomaly scan over the extracted columns before writing.
++
++```python
++import re
++
++lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
++
++candidates = []
++for i, ln in enumerate(lines):
++    if re.search(r"\b(total|amount|date)\b", ln, flags=re.I):
++        for m in re.finditer(r"\d[\d,]*\.?\d*", ln):
++            candidates.append({"line": i, "token": m.group(0), "pos": m.start()})
++
++best = sorted(candidates, key=lambda c: (c["line"], c["pos"]))[:1]
++```
++
++Decision rule: if there are multiple plausible candidates (or OCR is noisy), prefer scoring + an audit over committing to a single positional rule.
++
++Read references/ocr_field_selection.md when populating rows from OCR text/images (receipts, invoices, screenshots) and correctness depends on choosing the right date/amount among multiple candidates. Skip when values come from a machine-readable export (CSV/database) with unambiguous fields.
+ 
+ ## Excel File Workflows
+ 
+@@ -310,3 +334,4 @@
+ - Opening with `data_only=True` and then saving, which can permanently replace formulas with values.
+ - Hardcoding computed results in Python instead of writing formulas, which makes the workbook non-recalculable.
+ - Writing formulas but skipping recalc.py, leading to stale/blank computed values in the delivered file.
++- Passing post-write schema checks while silently extracting the wrong content (common when values come from OCR/parsing heuristics).
+--- before/xlsx/references/ocr_field_selection.md
++++ after/xlsx/references/ocr_field_selection.md
+@@ -0,0 +1,139 @@
++# OCR field selection for spreadsheet outputs (dates, totals, IDs)
++
++Use this when you must populate spreadsheet rows from OCR text and the document can contain multiple plausible candidates per field (e.g., several dates, subtotal/tax/total/change, IDs that look numeric).
++
++## Goal
++
++Avoid brittle “first regex match” or “last number on a line” heuristics by (1) generating multiple candidates, (2) scoring/ranking using local evidence (keyword proximity, money/date plausibility, negative patterns), and (3) running a post-extraction anomaly scan before writing the final workbook.
++
++## Procedure (branched)
++
++```python
++import re
++from dataclasses import dataclass
++from datetime import datetime
++
++@dataclass(frozen=True)
++class Candidate:
++    kind: str
++    value: str
++    line_idx: int
++    start: int
++    context: str
++
++money_re = re.compile(r"(?<!\w)(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?(?!\w)")
++date_res = [
++    re.compile(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b"),
++    re.compile(r"\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b"),
++]
++
++def normalize_lines(text: str) -> list[str]:
++    raw = [ln.strip() for ln in text.splitlines()]
++    return [re.sub(r"\s+", " ", ln) for ln in raw if ln.strip()]
++
++def collect_candidates(lines: list[str]) -> list[Candidate]:
++    out: list[Candidate] = []
++    for i, ln in enumerate(lines):
++        for dr in date_res:
++            for m in dr.finditer(ln):
++                out.append(Candidate("date", m.group(0), i, m.start(), ln))
++        for m in money_re.finditer(ln):
++            out.append(Candidate("money", m.group(0), i, m.start(), ln))
++    return out
++```
++
++### Branch A — multiple candidates exist (the common hard case)
++
++Score candidates rather than taking “first/last”:
++
++- Keyword proximity: reward candidates on lines containing (or near) target keywords.
++- Negative patterns: penalize candidates in lines that look like “subtotal”, “tax”, “change”, “items/qty”, “invoice no”, “auth”, “ref”.
++- Plausibility: for money-like totals, prefer decimal cents or currency markers; for dates, prefer a parseable date and penalize lines that look like “print time” / “timestamp”.
++- Position prior: treat position as a weak tie-breaker only (receipts vary; OCR line order is imperfect).
++
++```python
++import math
++
++def score_candidate(c: Candidate, lines: list[str], target: str) -> float:
++    ln = c.context.lower()
++    kw = {
++        "date": ["date", "invoice date", "txn", "purchase"],
++        "total": ["total", "grand total", "amount due", "balance due"],
++    }
++    neg = ["subtotal", "tax", "change", "qty", "items", "invoice", "ref", "auth"]
++
++    s = 0.0
++    if any(k in ln for k in kw.get(target, [])):
++        s += 5.0
++    if any(n in ln for n in neg):
++        s -= 4.0
++
++    # local proximity window (neighbor lines)
++    win = " ".join(lines[max(0, c.line_idx-1):min(len(lines), c.line_idx+2)]).lower()
++    if any(k in win for k in kw.get(target, [])):
++        s += 2.0
++
++    # plausibility
++    if c.kind == "money":
++        if re.search(r"\b(?:rm|myr|usd|eur|\$)\b", ln):
++            s += 1.5
++        if re.search(r"\.\d{2}$", c.value):
++            s += 1.0
++    if c.kind == "date":
++        s += 1.0 if _try_parse_date(c.value) else -5.0
++
++    # weak position prior (bottom-ish for totals; top-ish for dates)
++    pos = c.line_idx / max(1, len(lines)-1)
++    if target == "total":
++        s += 0.5 * pos
++    if target == "date":
++        s += 0.5 * (1.0 - pos)
++    return s
++
++def _try_parse_date(s: str) -> bool:
++    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%m-%d-%Y"):
++        try:
++            datetime.strptime(s, fmt)
++            return True
++        except ValueError:
++            pass
++    return False
++```
++
++Runtime branch: if the best-scoring total candidate is on a line with the keyword but no money token exists on that same line, scan forward across several subsequent non-empty lines for the first money-like token, then rescore using the keyword line as context.
++
++### Branch B — only one candidate exists (the easy case)
++
++Still validate plausibility:
++- Date parses and is within a reasonable year range.
++- Total looks like money (decimal/currency) and is not obviously an ID (very long digit run, no separators).
++
++## Post-extraction anomaly scan (required)
++
++Before writing the final workbook, run a lightweight scan across all extracted rows to catch “plausible but wrong” values.
++
++```python
++import pandas as pd
++
++def anomaly_flags(df: pd.DataFrame, date_col: str, total_col: str) -> pd.DataFrame:
++    out = df.copy()
++    out["date_missing"] = out[date_col].isna() | (out[date_col].astype(str).str.strip() == "")
++    out["total_missing"] = out[total_col].isna() | (out[total_col].astype(str).str.strip() == "")
++
++    s = out[total_col].astype(str)
++    out["total_has_decimal"] = s.str.contains(r"\.\d{2}$", regex=True)
++    out["total_is_long_digits"] = s.str.replace(r"\D", "", regex=True).str.len().ge(8)
++
++    flags = out[["date_missing", "total_missing", "total_has_decimal", "total_is_long_digits"]]
++    out["needs_review"] = flags.any(axis=1) | (~out["total_has_decimal"]) | (out["total_is_long_digits"])
++    return out
++```
++
++Runtime branch: if many rows are flagged, the issue is likely systemic (scoring rules or OCR preprocessing); adjust extraction logic and re-run end-to-end rather than patching individual rows.
++
++## Verification and corrective action
++
++- Verify: sample several flagged rows and print the OCR snippet (the line and its neighbors) used to select each value.
++- If a flagged row shows the chosen value is near a negative keyword (subtotal/tax/items/id): strengthen penalties or add a missing negative pattern, then re-run candidate selection.
++- If totals are consistently missing decimals/currency but the receipt uses integer currency: relax the “decimal” bonus but keep the negative patterns and keyword proximity rules; re-run and re-scan.
++- If verification still fails: expand the search window (more neighbor lines), and keep multiple top candidates per field for manual adjudication, then re-write the workbook and re-run `references/postwrite_verify.md`.

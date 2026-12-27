@@ -1,0 +1,133 @@
+--- before/analyze-ci/SKILL.md
++++ after/analyze-ci/SKILL.md
+@@ -1,16 +1,17 @@
+ ---
+-description: Diagnose CI failures by reproducing the evaluator’s install/test boundary in an equivalent environment, applying the smallest targeted fix, and verifying end-to-end before changing public runtime semantics.
++description: Diagnose CI failures by reproducing the evaluator’s install/test boundary, making minimal targeted edits, generating valid patches from real file changes, and iterating until the boundary is green.
+ ---
+ 
+ # Analyze CI Failures
+ 
+ ## Plan to the evaluation boundary (stop when it passes)
+ 
+-1. Identify the evaluator boundary: the exact install command(s), toolchain versions, and test invocation that decide success.
++1. Identify the evaluator boundary: exact install command(s), toolchain versions, and test invocation that decide success.
+ 2. Reproduce in a clean environment matching that boundary; treat other probes as diagnostics only.
+-3. Apply the smallest change that makes the boundary pass.
+-4. Immediately rerun the full boundary. If green, stop—avoid opportunistic refactors.
+-5. When the failure is an editable install issue (e.g., “missing build_editable hook”), re-run the *same* editable install command under the evaluator’s pip/setuptools before finalizing; prefer aligning the build backend + build-system requirements for PEP 660 over introducing a legacy `setup.py develop` fallback, and if you must rely on legacy fallback, validate it installs to a writable target (venv/user-site) in the evaluator-like environment.
++3. Make the smallest change that could plausibly turn the boundary green.
++4. Apply the change immediately (no “pending diffs”), then rerun the full boundary.
++5. Repeat the apply→rerun loop until the boundary is green; do not end with known red tests.
++6. If a patch attempt fails to apply, return to a clean working tree and regenerate the patch from real edits (don’t hand-surgery hunks).
+ 
+ ```python
+ from dataclasses import dataclass
+@@ -28,11 +29,13 @@
+ )
+ ```
+ 
+-Decision rule: If a change does not move the boundary from red to green, revert or isolate it behind a separate commit.
++Decision rule: If a change does not move the boundary from red to green within one apply→rerun cycle, revert or isolate it, then pursue the failing assertion/error message directly.
+ 
+ Read references/evaluator-equivalent-repro.md when you can’t reliably reproduce CI locally or suspect toolchain/version mismatches. Skip when you already have a container/venv that matches CI.
+ 
+ Read references/editable-installs-old-pip.md when CI uses `pip install -e` and errors mention `build_editable`, PEP 660, or editable fallback behavior. Skip when CI installs non-editable wheels/sdists only.
++
++Read references/generate-valid-patches.md when you see “corrupt patch”, hunk/header mismatches, or repeated apply failures. Skip when you always patch via `git apply` from `git diff` output.
+ 
+ ## Triage: build/install vs runtime/test semantics
+ 
+@@ -76,6 +79,7 @@
+ 
+ ## Common Pitfalls
+ 
++- Stopping after drafting a fix instead of applying it and rerunning the evaluator boundary.
+ - Continuing to refactor after the install/test boundary is green, causing new regressions.
+ - Fixing packaging/tooling problems by changing public runtime/session semantics.
+ - Treating missing imports from diagnostic `--no-deps`/minimal installs as evidence to change runtime behavior.
+--- before/references/generate-valid-patches.md
++++ after/references/generate-valid-patches.md
+@@ -0,0 +1,82 @@
++# Generate valid patches (avoid handcrafted corrupt diffs)
++
++Use this when patch application fails with errors like **"corrupt patch"**, **"hunk FAILED"**, or repeated header/line-count mismatches.
++
++## Goal
++
++Produce a patch from real file edits so the diff format is correct by construction, then verify the patch applies cleanly and reproduces the intended change.
++
++## Procedure (branched)
++
++1. **Return to a clean baseline** (so your patch represents only your intended change).
++2. **Edit files normally**, then let `git diff` generate the unified diff.
++3. **Verify apply** on a clean tree.
++
++### Branch A — You have a git repo and can commit/reset
++
++```python
++import subprocess
++from pathlib import Path
++
++def run(cmd: list[str]) -> str:
++    return subprocess.check_output(cmd, text=True).strip()
++
++# 1) Clean baseline
++run(["git", "reset", "--hard"])
++run(["git", "clean", "-fd"])
++
++# 2) Make edits in working tree (manual editor step)
++
++# 3) Produce patch from real edits
++patch_text = run(["git", "diff"])
++Path("change.patch").write_text(patch_text)
++
++# 4) Verify patch applies to clean tree
++run(["git", "reset", "--hard"])
++run(["git", "apply", "--check", "change.patch"])
++run(["git", "apply", "change.patch"])
++```
++
++### Branch B — No git history available (or you must avoid reset)
++
++```python
++import shutil
++import subprocess
++from pathlib import Path
++
++repo = Path(".").resolve()
++backup = Path(".backup_worktree")
++
++# 1) Snapshot
++if backup.exists():
++    shutil.rmtree(backup)
++shutil.copytree(repo, backup, dirs_exist_ok=True)
++
++# 2) Make edits in working tree (manual editor step)
++
++# 3) Generate a patch by diffing snapshot vs current
++patch = subprocess.check_output(
++    ["diff", "-u", "-r", str(backup), str(repo)],
++    text=True,
++)
++Path("change.patch").write_text(patch)
++
++# 4) Verification is different here: restore backup and ensure you can re-apply
++shutil.rmtree(repo / "<edit carefully: restore step depends on environment>", ignore_errors=True)
++```
++
++## Verification + corrective action
++
++- **Verify:** `git apply --check change.patch` (or equivalent) succeeds.
++  - If it fails, **do not** hand-edit hunk headers. Instead:
++    1) return to a clean baseline,
++    2) re-make the edits,
++    3) re-generate the patch from `git diff`.
++
++- **Verify:** After applying the patch, re-run the evaluator boundary (install + tests).
++  - If tests are still red, keep the patch method but change *content*: follow the first failing assertion/error and iterate.
++
++## Notes
++
++- Prefer `git diff` over composing unified diffs manually; most “corrupt patch” issues come from malformed hunk ranges, stray context lines, or missing trailing newlines.
++- Keep one patch = one coherent change set; regenerate rather than “patching the patch.”

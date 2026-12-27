@@ -1,0 +1,161 @@
+--- before/nlp-research-repo-package-installment/SKILL.md
++++ after/nlp-research-repo-package-installment/SKILL.md
+@@ -6,37 +6,56 @@
+ 
+ # NLP Research Repo Package Installment
+ 
+-When reproducing an NLP research repo, **always align the environment to the repo’s declared dependencies first**. Most failures come from **Python version mismatch** or installing packages without following `requirements.txt` / `environment.yml`.
++When reproducing an NLP research repo, **align the environment to the repo’s declared dependencies first**. Most failures come from **Python version mismatch** or installing packages without following `requirements.txt` / `environment.yml`.
+ 
+-## What to do (must run before any install)
++## Workflow: choose the environment and install path
+ 
+-1. **Read the repo dependency files**
+-- Prefer `environment.yml` / `environment.yaml` (often pins **Python** + channels + non-pip deps)
+-- Otherwise use `requirements.txt` (pip deps)
+-- If both exist, treat `environment.yml` as the base, `requirements.txt` as supplemental unless README says otherwise
++1. Read dependency specs in this order: `environment.yml`/`.yaml` → `requirements.txt` → `pyproject.toml`/`setup.cfg`.
++2. Prefer the repo’s lock/pin strategy (conda env file, constraints file, pinned requirements) over ad‑hoc upgrades.
++3. If multiple entrypoints exist (train script, notebook, package), identify which one the evaluator will run and match that environment.
++4. Before changing anything, log the current interpreter and packages so you can diff:
++   - `python -VV`, `python -m pip --version`, `python -m pip freeze`.
++5. If Python major/minor mismatches the repo’s declared range, create a fresh environment that matches (venv/uv/conda).
++6. Install in the smallest steps that preserve reproducibility: base deps → repo/package install → optional extras.
+ 
+-2. **Log the current environment (Python version is critical)**  
+-Write `/root/python_int.txt` containing:
+-- `python -VV` *(required; Python version is often the root cause)*
+-- `python -m pip --version`
+-- `python -m pip freeze`
++## Operation: create a matching Python environment (uv/venv)
+ 
+-3. **Compare & decide**
+-- If the repo expects a specific Python major/minor and the current Python does not match, it’s usually best to **set up a matching environment**  before installing dependencies.
+-        Example: set up a fresh Python 3.11 environment (Docker / Ubuntu) with uv
+-        # Install uv
+-        apt-get update
+-        apt-get install -y --no-install-recommends curl ca-certificates
+-        rm -rf /var/lib/apt/lists/*
+-        curl -LsSf https://astral.sh/uv/0.9.7/install.sh | sh
+-        export PATH="/root/.local/bin:$PATH"
++Use this when the repo pins Python or when dependency resolution is brittle.
+ 
+-        # Install Python + create a venv
+-        uv python install 3.11.8
+-        uv venv --python 3.11.8 /opt/py311
++```bash
++python -VV
++python -m venv .venv
++. .venv/bin/activate
++python -m pip install -U pip setuptools wheel
++python -m pip install -r requirements.txt
++```
+ 
+-        # Use the new Python for installs/runs
+-        /opt/py311/bin/python -VV
+-        /opt/py311/bin/python -m pip install -U pip setuptools wheel
++Decision rule: if installs fail with ABI/build errors (torch, tokenizers), switch to the repo’s intended Python version and/or a conda-based setup.
+ 
+-- Prefer installing from the repo’s dependency files (avoid random upgrades), then run a quick import/smoke test.
++## Operation: verify dependency semantics before implementing math-heavy code
++
++When re-implementing a paper’s objective inside a repo, ensure each hyperparameter’s *units/semantics* match the repo’s config usage (e.g., whether a margin term is stored as b3 vs b3/b2).
++
++```python
++import re
++from pathlib import Path
++
++key = "some_hparam_name"
++hits = []
++for p in Path(".").rglob("*.py"):
++    s = p.read_text(errors="ignore")
++    if re.search(rf"\b{re.escape(key)}\b", s):
++        hits.append(str(p))
++print("files mentioning key:", hits[:10])
++```
++
++Decision rule: if the same hyperparameter is combined with other scalars in multiple places (e.g., multiplied by b2 sometimes, not others), treat that as a semantic ambiguity and do a small numeric sanity-check.
++
++Read references/hparam_semantics_loss_scaling.md when implementing or modifying a loss/objective and a config parameter’s meaning could be b3 vs b3/b2 (or inside vs outside a scale factor). Skip when the repo already has a tested reference function you can call directly.
++
++## Common Pitfalls
++
++- Installing packages before checking Python version pins (leads to unfixable ABI conflicts).
++- Mixing conda and pip installs without understanding which packages must come from which solver.
++- Upgrading core libraries (torch/transformers) beyond the repo’s declared range to “fix” an import error.
++- Coding a loss from the paper without validating the repo’s hyperparameter semantics/units (margin terms placed inside vs outside scaling factors).
+--- before/references/hparam_semantics_loss_scaling.md
++++ after/references/hparam_semantics_loss_scaling.md
+@@ -0,0 +1,72 @@
++# Verify hyperparameter semantics and loss scaling (exercise)
++
++Use this procedure when implementing a loss/objective and the repo exposes hyperparameters whose names suggest a *ratio* or *scaled* quantity (e.g., `*_ratio`, `*_over_*`, `gamma_beta_ratio`). The goal is to decide, based on repo evidence, whether a term should be applied **inside** or **outside** a scaling factor.
++
++## 1) Locate how the hyperparameter is set (repo evidence)
++
++```python
++import re
++from pathlib import Path
++
++key = "gamma_beta_ratio"  # replace with the config key you are unsure about
++paths = list(Path(".").rglob("*"))
++
++mentions = []
++for p in paths:
++    if p.is_file() and p.suffix in {".py", ".yaml", ".yml", ".json", ".toml", ".md"}:
++        txt = p.read_text(errors="ignore")
++        if re.search(rf"\b{re.escape(key)}\b", txt):
++            mentions.append(p)
++
++print(f"found {len(mentions)} files mentioning {key}")
++for p in mentions[:15]:
++    print("-", p)
++```
++
++Runtime branch:
++- If the key is only mentioned in config files, inspect typical values and any surrounding comments/README guidance.
++- If the key is also mentioned in Python, inspect the exact expression where it is used (is it multiplied by `beta`? divided by it? used as-is?).
++
++## 2) Infer the units (gamma vs gamma/beta) from how values are chosen
++
++Heuristics that often disambiguate:
++- If `beta` is around 0.01–10 and the margin term is around the same order, the margin is likely in “logit units” (applied outside `beta`): `beta*Δ - gamma`.
++- If the margin term is small when `beta` is large (or vice-versa), it may be stored as a ratio (applied inside `beta`): `beta*(Δ - gamma_over_beta)`.
++
++## 3) Implement both candidate forms in a tiny numeric check
++
++```python
++import torch
++import torch.nn.functional as F
++
++def loss_form_a(delta_logp, beta, margin):
++    # margin interpreted as gamma (applied outside beta)
++    return -F.logsigmoid(beta * delta_logp - margin)
++
++def loss_form_b(delta_logp, beta, margin_over_beta):
++    # margin interpreted as gamma/beta (applied inside beta)
++    return -F.logsigmoid(beta * (delta_logp - margin_over_beta))
++
++beta = torch.tensor(2.0)
++delta = torch.tensor([0.0, 0.5, 1.0])
++margin = torch.tensor(0.3)
++
++print("A:", loss_form_a(delta, beta, margin))
++print("B:", loss_form_b(delta, beta, margin))
++```
++
++Runtime branch:
++- If the repo’s reference computation (or expected test numbers) matches A, keep A and document that the config stores `gamma`.
++- If it matches B, keep B and document that the config stores `gamma/beta`.
++- If neither matches, re-check whether the repo averages/sums token logprobs differently (sequence mean vs sum) before applying the margin.
++
++## 4) Verification (must prescribe next action)
++
++Verification step:
++1. Run the smallest available unit test / smoke script that prints the per-example loss values.
++2. Compare the produced numbers against the expected output (or a known-good reference function).
++
++If verification fails:
++- First, print intermediate scalars (`beta`, `margin`, `delta_logp`) and confirm they match the values assumed by the test.
++- Then, re-run step (1) to inspect *all* call sites of the hyperparameter and align to the dominant algebra used in the repo.
++- Only after semantic alignment, consider numeric differences from dtype/device reductions.

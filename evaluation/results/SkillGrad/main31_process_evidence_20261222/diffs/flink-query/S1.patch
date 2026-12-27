@@ -1,0 +1,244 @@
+--- before/references/SKILL.md
++++ after/references/SKILL.md
+@@ -0,0 +1,94 @@
++---
++description: Build correct and debuggable Flink DataStream event-time pipelines by choosing safe watermark/lateness strategies, managing state and timers under out-of-order data, and validating outputs with streaming invariants.
++---
++
++# Flink DataStream Event-Time Querying
++
++## Plan & Classify (before coding)
++
++1. **Decide if you can assume ordering.** Check the source and ingestion path for ordering guarantees; if you cannot prove timestamps are monotone per key/partition, treat input as out-of-order.
++2. **Pick your time semantics explicitly:** processing time vs event time; if event time, define watermark strategy + allowed lateness.
++3. **Write down what makes a result “final”.** For each key, define a closure condition (e.g., “no more events with eventTime ≤ T will arrive”). In Flink this is usually “watermark passed T (+ grace)”.
++4. **Choose the output mode:** continuous updates vs final-once emission; final-once requires a well-defined closure time.
++
++```python
++# Pseudocode for selecting event-time parameters
++ordered_input = False
++max_out_of_order = "duration"
++allowed_lateness = "duration"
++
++if ordered_input:
++    watermark_strategy = "monotone"
++else:
++    watermark_strategy = "bounded_out_of_orderness"
++
++emit_when = "watermark_passed(close_time)"
++```
++
++## Workflow: Streaming Invariant Sanity Checks
++
++After producing output, run 2–5 cheap checks that would quickly expose gross semantic bugs (impossible zeros, negative counts, monotonicity violations, etc.). If any check fails, debug before changing optimizations.
++
++```python
++# Generic invariant checks over produced (key, metric) results
++results = [("k1", 1), ("k2", 3)]
++
++# Must-never-happen rule example
++assert all(metric >= 0 for _, metric in results)
++
++# Detect suspicious mass at a boundary value
++boundary = 0
++boundary_rate = sum(1 for _, m in results if m == boundary) / max(len(results), 1)
++if boundary_rate > 0.1:
++    raise ValueError("Suspiciously many boundary values; re-check event-time completeness")
++```
++
++**Decision rule:** if the metric is derived from the presence of events, add at least one invariant that links “event exists” → “metric must be non-zero / non-null”.
++
++## Operation: Choose Watermarks for Out-of-Order Event Time
++
++- Use `forMonotonousTimestamps()` only when you can justify strict monotonic timestamps for the stream’s partitioning/keying.
++- Otherwise use bounded out-of-orderness, and align watermarking assumptions across streams you intend to join or co-process.
++
++```python
++# Pseudocode (API names differ between Java/PyFlink)
++wm = {
++  "strategy": "bounded_out_of_orderness",
++  "max_out_of_order": "duration",
++  "timestamp_assigner": "event_time_field"
++}
++
++if wm["strategy"] == "monotone":
++    pass  # safe only with proven ordering
++else:
++    pass  # tolerate late/out-of-order events
++```
++
++Read references/event_time_out_of_order_lateness.md when sources are not provably ordered or when using timers/state keyed by event time.
++Skip when using processing-time semantics only.
++
++## Operation: Emit Final Results with Timers Under Lateness
++
++When emitting “final” per-key results based on a terminal timestamp (or a window end), do not emit at the terminal time unless inputs are guaranteed complete at that time. Prefer emitting at `terminal_time + allowed_lateness` (or another justified grace) and keep state until the watermark passes that time.
++
++```python
++# Pseudocode for final emission timing
++terminal_time = "event_time"
++close_time = "terminal_time + allowed_lateness"
++
++register_event_time_timer(close_time)
++
++on_timer(close_time):
++    emit_final_result()
++    clear_state()
++```
++
++Read references/event_time_out_of_order_lateness.md when you need “emit once” correctness under out-of-order arrival.
++Skip when the sink tolerates updates/retractions and you use an update mode.
++
++## Common Pitfalls
++
++- Using monotonic watermarks (or assuming per-key ordering) without verifying ordering guarantees.
++- Dropping events because a “terminal” event was *processed* earlier (processing order) rather than because the watermark proves completeness (event-time order).
++- Registering timers at the terminal timestamp (or window end) so they can fire before late-but-valid events are incorporated.
++- Shipping results without invariants that would flag impossible boundary values (e.g., unexpected zeros) or internal consistency breaks.
+--- before/references/event_time_out_of_order_lateness.md
++++ after/references/event_time_out_of_order_lateness.md
+@@ -0,0 +1,144 @@
++# Event-time out-of-order + allowed lateness (Flink DataStream)
++
++## Trigger
++
++Use this chapter when you have **event-time** state/timers and inputs are **not provably ordered**, especially when a *terminal* event (e.g., job finish, session end) is used to decide when to emit a final per-key result.
++
++Skip when you use **processing time** only, or when your sink/query supports update/retraction semantics and you intentionally emit updates.
++
++---
++
++## Goal
++
++Avoid processing-order-dependent correctness bugs:
++- **Dropping** valid events just because a terminal event was processed earlier.
++- **Emitting too early** because a timer fires at the terminal timestamp before late events are incorporated.
++
++The core rule is: **Only finalize based on a closure condition proven by event time**, typically: `watermark > close_time`.
++
++---
++
++## Worked algorithm: terminal-event join with lateness
++
++### Inputs
++- Stream A: “detail” events contributing to a metric (may be out-of-order).
++- Stream B: terminal event per key with a `terminal_ts` (may be out-of-order).
++- Parameter: `allowed_lateness` (grace period for late events).
++
++### State per key
++- buffered detail events (or aggregated partials)
++- `terminal_ts` (optional)
++- `timer_registered_for` (optional)
++
++### Runnable model (Python simulation)
++
++This is a small simulation of the **logic** (not Flink runtime) that demonstrates the branches.
++
++```python
++from dataclasses import dataclass
++from typing import Dict, List, Optional, Tuple
++
++@dataclass
++class Event:
++    key: str
++    ts: int
++    kind: str  # "detail" or "terminal"
++    payload: int = 1
++
++class TerminalJoiner:
++    def __init__(self, allowed_lateness: int):
++        self.allowed_lateness = allowed_lateness
++        self.details: Dict[str, List[Event]] = {}
++        self.terminal_ts: Dict[str, Optional[int]] = {}
++        self.emitted: Dict[str, bool] = {}
++        self.timer_at: Dict[str, Optional[int]] = {}
++
++    def process(self, e: Event):
++        if self.emitted.get(e.key):
++            # Branch: event arrives after finalization
++            return ("late_after_emit", None)
++
++        if e.kind == "detail":
++            self.details.setdefault(e.key, []).append(e)
++            return ("buffered_detail", None)
++
++        # terminal event
++        self.terminal_ts[e.key] = e.ts
++        close_time = e.ts + self.allowed_lateness
++        self.timer_at[e.key] = close_time
++        return ("registered_timer", close_time)
++
++    def on_watermark(self, wm: int) -> List[Tuple[str, int]]:
++        out = []
++        for key, t in list(self.timer_at.items()):
++            if t is None or self.emitted.get(key):
++                continue
++            if wm > t:
++                # Branch: watermark proves completeness up to close_time
++                metric = sum(ev.payload for ev in self.details.get(key, []))
++                out.append((key, metric))
++                self.emitted[key] = True
++        return out
++
++# Demo: terminal seen first, detail arrives later but within lateness
++joiner = TerminalJoiner(allowed_lateness=5)
++stream = [
++    Event("k", 100, "terminal"),
++    Event("k", 98, "detail", 1),
++    Event("k", 99, "detail", 1),
++]
++
++for ev in stream:
++    joiner.process(ev)
++
++# watermark passes close_time (100+5)
++print(joiner.on_watermark(106))  # [('k', 2)]
++```
++
++### What to do in a real Flink job
++
++1. **Watermarks**
++   - Use bounded out-of-orderness for both streams unless you can prove monotonic timestamps.
++2. **Never drop detail events** just because you processed a terminal event earlier.
++   - If you need to exclude events truly after the terminal time, do it by **event time** at finalization (or with a separate rule proven by watermark).
++3. **Timer placement**
++   - Register an event-time timer at `terminal_ts + allowed_lateness`.
++4. **State lifetime**
++   - Keep per-key state until after emitting final; then clear.
++
++---
++
++## Runtime branch: handling post-final late events
++
++Even with allowed lateness, events can arrive after you emit. Choose a policy:
++
++- **Policy A (strict final):** send late-after-emit events to a side output / DLQ and alert.
++- **Policy B (corrective updates):** re-emit corrections if your sink supports updates.
++
++```python
++# Branching policy example
++policy = "side_output"  # or "update"
++late_kind, _ = joiner.process(Event("k", 97, "detail", 1))
++
++if late_kind == "late_after_emit" and policy == "side_output":
++    action = "send_to_dlq_and_alert"
++elif late_kind == "late_after_emit" and policy == "update":
++    action = "recompute_and_emit_correction"
++else:
++    action = "normal"
++
++print(action)
++```
++
++---
++
++## Verification step (required)
++
++After implementing in Flink:
++
++1. **Construct an adversarial test** where terminal events arrive before some detail events for the same key (in processing order), but with detail event-time ≤ terminal_ts.
++2. **Expected behavior:** those detail events must still be counted.
++3. **If verification fails:**
++   - First, remove any “after terminal drop” filters that depend on processing order.
++   - Then, move emission timers from `terminal_ts` to `terminal_ts + allowed_lateness`.
++   - Finally, switch watermarks from monotone to bounded out-of-orderness and rerun the test.

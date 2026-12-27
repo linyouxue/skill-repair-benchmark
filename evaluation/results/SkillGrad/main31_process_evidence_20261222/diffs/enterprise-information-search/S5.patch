@@ -1,0 +1,113 @@
+--- before/enterprise-artifact-search/SKILL.md
++++ after/enterprise-artifact-search/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: enterprise-artifact-search
+-description: Retrieve and cross-link enterprise artifacts (docs/chats/meetings/PRs/URLs) to extract entities with evidence, enforcing scope grounding, source-of-truth selection, contract-first planning, and compliant metadata reporting.
++description: Retrieve and cross-link enterprise artifacts to extract entities with evidence, using schema-first source-of-truth selection, scope grounding, provenance rules, and contract-compliant verification.
+ ---
+ 
+ # Enterprise Artifact Search Skill (Robust)
+@@ -12,8 +12,9 @@
+ 3. **Ground scope before extracting entities.** If the question is scoped (product/project/team/time window), collect at least two independent grounding signals before accepting any candidate artifact.
+ 4. **Prefer source-of-truth fields over inference.** Only infer roles (e.g., “reviewer”, “insights provider”) from behavior when explicit role/metadata fields are absent after a deliberate search.
+ 5. **Keep one source-of-truth set per deliverable.** Compute qualifying IDs once, then render the final answer directly from that set/list (stable de‑duplication allowed).
+-6. **Token accounting: satisfy hard numeric contracts.** If the output contract requires token counts, write numeric values (not placeholders); try runtime/trace counters first, else compute with a compatible tokenizer, and if neither is possible stop and surface that the contract cannot be satisfied.
+-7. **Run a final consistency check.** Ensure “matched IDs” equals “written IDs” unless you can cite an explicit exclusion rule.
++6. **Keyword rules are recall, not definition.** Start with inclusive search terms to find candidate evidence, then re-apply a definition aligned to the question (e.g., evaluative judgment vs. mere mention); do not let convenient tokens (“strengths/weaknesses”, “demo”, `endswith('/demo')`) silently become required unless the prompt explicitly requires them.
++7. **Token accounting: satisfy hard numeric contracts.** If the output contract requires token counts, write numeric values (not placeholders); try runtime/trace counters first, else compute with a compatible tokenizer, and if neither is possible stop and surface that the contract cannot be satisfied.
++8. **Reconcile sets before writing.** Right before producing the final artifact, compute the exact set/list you intend to output, then diff it against the qualifying set from evidence; any discrepancy must be explained by an explicit exclusion rule, otherwise fix the logic and re-render.
+ 
+ ## Search & Cross-link
+ 
+@@ -172,5 +173,6 @@
+ - **Heuristics before source-of-truth:** starting with regex/keyword extraction over chat text before enumerating structured fields and a linking key to the target artifact.
+ - **Role substitution:** treating attendance/participants as reviewers instead of locating reviewer/approver fields or attributed feedback.
+ - **Scope leakage:** accepting a similar artifact from another product/project because it appears first.
+-- **Assembly drift:** computing a qualifying set, then manually truncating/filtering during answer writing.
++- **Over-narrow definitions:** turning convenient tokens ("strengths/weaknesses", "demo", URL suffixes) into hard requirements that silently exclude qualifying evidence.
++- **Assembly drift:** computing a qualifying set, then writing the final answer from a different or stricter gate.
+ - **Contract-metadata violation:** outputting placeholders for required numeric fields (especially token counts) instead of retrieving or computing the required numbers.
+--- before/references/consistency-checks.md
++++ after/references/consistency-checks.md
+@@ -1,49 +1,48 @@
+-# Consistency checks for entity extraction + answer assembly
++# Consistency checks and reconciliation (prevent assembly drift)
+ 
+-Use this chapter when you computed entities from artifacts and need to ensure the final deliverable exactly reflects the computed criterion.
++Use this when you compute candidate/qualifying sets during exploration and need to ensure the final written artifact matches the intended definition.
+ 
+ ## Procedure
+ 
+-1. Keep `matched_ids` as the source of truth (stable order).
+-2. Write outputs directly from `matched_ids` (optionally de-duplicated).
+-3. Verify that `written_ids` equals `matched_ids` (or differs only by an explicit, documented exclusion rule).
++1. **Write down the definition you will score against** (one sentence): what counts as a match, and what evidence is required.
++2. **Build a `qualifying` set from evidence**, keeping a pointer for each item (artifact ID + location/snippet).
++3. **Build the `to_write` set from your final serialization logic** (what will actually be rendered).
++4. **Diff and branch**: if the diff is non-empty, you must either (a) broaden/narrow the logic to match the definition, or (b) state an explicit exclusion rule and apply it consistently.
++5. **Verify pointers**: every written item has at least one pointer; otherwise drop it or go find evidence.
+ 
+ ```python
++from dataclasses import dataclass
+ 
+-def stable_unique(seq):
+-    seen, out = set(), []
+-    for x in seq:
+-        if x not in seen:
+-            seen.add(x)
+-            out.append(x)
+-    return out
++@dataclass(frozen=True)
++class Pointer:
++    artifact_id: str
++    where: str  # e.g., "message_ts=...", "turn=...", "section=..."
+ 
+-def diff(matched, written):
+-    missing = [x for x in matched if x not in written]
+-    extra = [x for x in written if x not in matched]
++
++def reconcile_sets(qualifying: set, to_write: set):
++    missing = sorted(qualifying - to_write)
++    extra = sorted(to_write - qualifying)
+     return missing, extra
+ 
+-matched_ids = stable_unique(matched_ids)
+-written_ids = stable_unique(written_ids)
+ 
+-missing, extra = diff(matched_ids, written_ids)
+-if missing or extra:
+-    raise AssertionError({"missing": missing, "extra": extra})
++def verify_pointers(to_write, pointers_by_item: dict):
++    no_ptr = [x for x in to_write if not pointers_by_item.get(x)]
++    return no_ptr
+ ```
+ 
+-## Runtime branch: explicit exclusion rule
++## Runtime branch
+ 
+-If the task specifies a subset (e.g., “top 5”, “most recent”, “only engineers”):
+-- Encode the rule explicitly in code, then verify the rule against the question text.
++- **Branch A — missing items (`qualifying - to_write` non-empty):**
++  - Action: inspect the missing items; identify which filter/requirement dropped them; remove/relax any requirement not stated in the question; then regenerate `to_write` from the updated logic.
++- **Branch B — extra items (`to_write - qualifying` non-empty):**
++  - Action: either add evidence pointers (if they actually qualify) or tighten the qualifying definition/logic; do not leave unsupported extras.
++- **Branch C — no pointers for written items:**
++  - Action: for each item lacking a pointer, search for at least one supporting snippet tied via the correct linking key; if none exists, remove the item.
+ 
+-```python
+-# Branch: top-K requested
+-if top_k is not None:
+-    written_ids = matched_ids[:top_k]
+-```
++## Verification (with corrective next step)
+ 
+-## Verification
++After applying the chosen branch actions, re-run the diff until both are true:
++- `missing == []` and `extra == []`
++- `verify_pointers(to_write, pointers_by_item) == []`
+ 
+-If the assertion fails:
+-1) Re-open the question and confirm whether an exclusion/subsetting rule exists.
+-2) If none exists, **do not drop items**—rewrite the output directly from `matched_ids`.
++If either check still fails, **do not write the final artifact**. Go back to step (2) and rebuild `qualifying` from the evidence with a clearer definition (avoid narrow token gates), then repeat reconciliation.

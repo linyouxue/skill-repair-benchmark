@@ -1,0 +1,140 @@
+--- before/dialogue-graph/SKILL.md
++++ after/dialogue-graph/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: dialogue-graph
+-description: Build, validate, and serialize dialogue graphs with the provided dialogue_graph library while preserving the script faithfully and handling terminals, missing targets, and label normalization per validator behavior.
++description: Build, validate, and serialize dialogue graphs using the provided dialogue_graph library, preserving the script faithfully while following validator-driven conventions for terminals, missing targets, and label normalization.
+ ---
+ 
+ # Dialogue Graph Skill
+@@ -11,7 +11,7 @@
+ 2. Classify what the input describes before building: identify node IDs, node types (line vs choice), and whether a terminal target (e.g., `End`) is explicit in the input or a special convention.
+ 3. Normalize presentation artifacts early (e.g., numbering prefixes on choices) so labels match expected schema.
+ 4. Preserve the script faithfully: build the full node/edge set from the input as written; treat reachability/missing-target issues as diagnostics unless the task explicitly asks you to transform/prune.
+-5. Run `graph.validate()` before writing final output; if it reports errors, treat them as the source of truth and fix the graph, not the validator.
++5. Run `Graph.validate()` and a serialization round-trip check before writing final output; if either disagrees with your expectations, treat the library as the source of truth and adjust the graph (not the validator).
+ 
+ ## Use the provided `dialogue_graph` types (avoid schema drift)
+ 
+@@ -24,13 +24,15 @@
+ g.add_node(Node(id="n1", type="line", speaker="S", text="..."))
+ g.add_node(Node(id="n2", type="choice"))
+ g.add_edge(Edge(source="n1", target="n2"))
+-errors = g.validate()
+-assert not errors, "inspect errors and adjust graph, then re-validate"
++
++assert not g.validate(), "fix reported issues, then re-run validate()"
++payload = g.to_dict()
++assert Graph.from_dict(payload).to_dict() == payload, "schema drift: rebuild via library types"
+ ```
+ 
+-Decision rule: if you are about to assemble dicts/JSON for nodes or edges, stop and switch to `Node`/`Edge` + `Graph.to_dict()`.
++Decision rule: if you are about to assemble dicts/JSON for nodes or edges, stop and switch to `Node`/`Edge` + `Graph.to_dict()`; only derive other formats (e.g., DOT) from the library object or its `to_dict()` output.
+ 
+-Read references/use-library-end-to-end.md when you are about to write a custom parser/validator/serializer for dialogue graphs or change semantics based on a small snippet test. Skip when the task explicitly requires a different schema than `dialogue_graph` exports.
++Read references/use-library-end-to-end.md when you are about to write a custom parser/validator/serializer for dialogue graphs, generate DOT from a bespoke structure, or change semantics based on a small snippet test. Skip when the task explicitly requires a different schema than `dialogue_graph` exports.
+ 
+ ## Normalize choice edge labels
+ 
+@@ -91,7 +93,8 @@
+ 
+ ## Common Pitfalls
+ 
+-- Reimplementing node/edge schemas or JSON serialization instead of using the provided library, causing subtle field/normalization mismatches that pass eyeballing but fail hidden validators.
++- Reimplementing node/edge schemas, serialization, or validation instead of using the provided library end-to-end, causing subtle mismatches that pass eyeballing but fail hidden validators.
++- Generating other outputs (e.g., DOT) from a bespoke intermediate structure instead of from the library object or `Graph.to_dict()`.
+ - "Fixing" missing edge targets by fabricating placeholder nodes (except for a spec-approved terminal convention like `End`).
+ - Pruning unreachable nodes/edges to satisfy a local check when the expected output is a faithful parse of the full script.
+ - Leaving choice numbering (e.g., `1.`) in edge labels when the expected schema treats numbering as non-semantic.
+--- before/references/use-library-end-to-end.md
++++ after/references/use-library-end-to-end.md
+@@ -1,56 +1,50 @@
+-# Use `dialogue_graph` end-to-end (avoid schema drift)
++# Use the library end-to-end (avoid schema drift)
+ 
+-## When to read
++Use this procedure when you are tempted to hand-build JSON/dicts, write a custom validator, or otherwise “repair” the dialogue graph according to your own semantics.
+ 
+-Read this when you are about to implement a custom parser/validator/serializer for a dialogue graph, or when hidden validation likely depends on a precise schema/normalization.
+-
+-Skip when the task explicitly specifies an output schema that differs from `dialogue_graph.Graph.to_dict()`.
+-
+-## Procedure
+-
+-1. Build the graph using only `Graph`, `Node`, and `Edge` objects.
+-2. Run `Graph.validate()` after construction (and after any repair).
+-3. If validation errors reference missing nodes, normalization, or unsupported fields, fix the graph structure rather than editing the serialized JSON by hand.
+-4. Serialize using `to_dict()`/`to_json()`.
++## Procedure: library-first build → validate → serialize → round-trip
+ 
+ ```python
+ from dialogue_graph import Graph, Node, Edge
+ 
+-def build_graph(records):
++def build_graph() -> Graph:
+     g = Graph()
+-    for rec in records:
+-        g.add_node(Node(id=rec["id"], type=rec["type"], speaker=rec.get("speaker"), text=rec.get("text")))
+-    for rec in records:
+-        for nxt in rec.get("next", []):
+-            g.add_edge(Edge(source=rec["id"], target=nxt.get("target"), text=nxt.get("text")))
++    # Populate using library types only.
++    g.add_node(Node(id="n1", type="line", speaker="S", text="..."))
++    g.add_node(Node(id="n2", type="choice"))
++    g.add_edge(Edge(source="n1", target="n2", text="..."))
+     return g
+ 
+-g = build_graph([])
++
++g = build_graph()
+ errors = g.validate()
+ if errors:
+-    raise ValueError("Validation failed; fix graph then rerun: \n" + "\n".join(errors))
+-print(g.to_dict())
++    # Branch A: validator reports issues — use them to drive fixes.
++    raise ValueError(f"Graph.validate() errors: {errors}")
++
++payload = g.to_dict()
++# Branch B: serialization compatibility check.
++round_tripped = Graph.from_dict(payload).to_dict()
++if round_tripped != payload:
++    raise AssertionError("Round-trip changed payload: rebuild using only Node/Edge fields the library supports")
+ ```
+ 
+-## Runtime branch
++## Runtime branches (what to do next)
+ 
+-- If `validate()` reports **missing target node**:
+-  - If the target is intended to be a terminal convention, consult terminal handling rules first.
+-  - Otherwise, treat it as a parse bug: you likely skipped creating a node.
+-- If `validate()` reports **duplicate IDs**:
+-  - Choose a deterministic ID scheme (e.g., section-id plus counter) and rebuild nodes.
++- If `Graph.validate()` returns errors:
++  1. Fix the *graph structure* (missing required fields, illegal types, invalid references) rather than adding custom “repair” logic.
++  2. Re-run `validate()` after each fix.
++  3. If you are unsure how to model a construct (e.g., terminal handling), probe by adding the smallest change and re-validating.
+ 
+-## Verification (and corrective action)
++- If round-tripping changes the dict (`Graph.from_dict(to_dict())` not stable):
++  1. Stop hand-assembling dict-like structures anywhere in the pipeline.
++  2. Ensure every node/edge you intended to emit is created as a `Node`/`Edge` instance (not as a dict), and only uses fields the library actually defines.
++  3. Re-run the round-trip check until stable.
+ 
+-After serialization, re-load and re-validate:
++## Verification
+ 
+-```python
+-from dialogue_graph import Graph
++After you produce the final output for the task:
+ 
+-data = g.to_dict()
+-g2 = Graph.from_dict(data)
+-errors2 = g2.validate()
+-assert not errors2, "Round-trip changed semantics; rebuild using only library fields"
+-```
+-
+-If the assertion fails, stop editing output JSON directly; rebuild the graph from the original parsed input using only fields supported by `Node`/`Edge`.
++1. Re-load it via `Graph.from_dict(...)` (or `Graph.from_json(...)` if available).
++2. Re-run `validate()`.
++3. If either step fails, do **not** patch the output dict directly; instead, go back to your builder and change the construction to use library objects and the validator’s rules, then re-serialize.

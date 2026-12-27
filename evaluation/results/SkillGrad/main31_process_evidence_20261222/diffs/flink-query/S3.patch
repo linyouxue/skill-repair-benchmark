@@ -1,0 +1,393 @@
+--- before/references/SKILL.md
++++ after/references/SKILL.md
+@@ -9,7 +9,8 @@
+ 1. **Prove or reject ordering assumptions.** If you cannot justify monotone timestamps *per partition/key after `keyBy`*, treat input as out-of-order and design for lateness.
+ 2. **Write down time semantics:** processing time vs event time; for event time, specify watermark strategy *and* allowed lateness/grace.
+ 3. **Define what “final” means.** Prefer “watermark passed close_time” over “I saw a terminal record” or “timer at end time”.
+-4. **Pick output mode intentionally:** updates/retractions vs final-once; final-once requires a closure time that is robust to late events.
++4. **Translate domain rules into closure mechanisms.** If the spec says “ends after X of inactivity”, you need an event-time timer (or session window) to close the last session; “gap between consecutive records” logic alone cannot close the final session.
++5. **Pick output mode intentionally:** updates/retractions vs final-once; final-once requires a closure time that is robust to late events.
+ 
+ ```python
+ # Pseudocode for selecting event-time parameters
+@@ -66,6 +67,24 @@
+ Read references/event_time_out_of_order_lateness.md when sources are not provably ordered or when using timers/state keyed by event time.
+ Skip when using processing-time semantics only.
+ 
++## Operation: Implement Inactivity/Session Boundaries in Event Time
++
++When a metric depends on “session ends after X of inactivity” (no triggering events), implement closure in **event time** using an inactivity timer or session windows. A “gap between consecutive records” check can only close sessions when a later trigger arrives, so it will miss the final session.
++
++```python
++# Pseudocode for timer-driven inactivity closure
++on_trigger_event(event_time):
++    update_running_count()
++    register_event_time_timer("event_time + gap")
++
++on_timer(fire_time):
++    close_current_session()
++    reset_running_count()
++```
++
++Read references/event_time_inactivity_sessionization.md when the spec defines stages/sessions by an inactivity gap or you must close the final session without relying on a subsequent trigger.
++Skip when using fixed windows (tumbling/sliding) without inactivity semantics.
++
+ ## Operation: Emit Final Results with Timers Under Lateness
+ 
+ When emitting “final” per-key results based on an end timestamp, do not emit at the end timestamp unless inputs are guaranteed complete then. Prefer emitting at `end_time + allowed_lateness` and keep state until the watermark passes that close time.
+@@ -90,4 +109,5 @@
+ - Using monotonic watermarks (or assuming per-key ordering) without verifying ordering guarantees.
+ - Dropping events because a “terminal” event was processed earlier (processing order) rather than because the watermark proves completeness.
+ - Registering timers at the terminal timestamp (or window end) so they can fire before late-but-valid events are incorporated.
++- Implementing inactivity/session boundaries by comparing consecutive records (no inactivity timer / no session window), which misses the final session.
+ - Shipping results without invariants that would flag impossible boundary values or internal consistency breaks.
+--- before/references/event_time_inactivity_sessionization.md
++++ after/references/event_time_inactivity_sessionization.md
+@@ -0,0 +1,124 @@
++# Timer-Driven Inactivity Sessionization (Event Time)
++
++Use this when the problem definition says a session/stage **ends after a gap of inactivity** (no triggering events for X minutes). A pure “gap between consecutive events” check cannot close the final session because it only triggers when another event arrives.
++
++## Goal
++
++Maintain per-key session state driven by **event time + watermarks**:
++- On each triggering event: update counters and (re)schedule an inactivity timer at `last_event_time + gap`.
++- When the inactivity timer fires: close the session and reset.
++- On a terminal condition (if the domain has one): force-close any open session and emit.
++
++## Reference Algorithm (runnable Python model)
++
++```python
++from dataclasses import dataclass
++from typing import Dict, List, Optional, Tuple
++
++@dataclass
++class Event:
++    key: str
++    event_time: int   # seconds since epoch in this toy model
++    kind: str         # e.g., "TRIGGER" or "TERMINAL" or other
++
++@dataclass
++class State:
++    current_count: int = 0
++    max_count: int = 0
++    last_trigger_time: Optional[int] = None
++    inactivity_timer_time: Optional[int] = None
++
++
++def process_events(events: List[Event], gap_s: int) -> Dict[str, int]:
++    """Toy model of event-time inactivity sessionization.
++
++    Processing is in *arrival order* to simulate out-of-order input. "Watermark"
++    advances only up to (max_event_time_seen - allowed_out_of_order).
++    """
++    allowed_out_of_order_s = gap_s  # choose a bound; in Flink, this is your watermark delay
++    states: Dict[str, State] = {}
++    outputs: Dict[str, int] = {}
++
++    max_event_time_seen = -10**18
++    watermark = -10**18
++
++    def maybe_fire_inactivity_timers():
++        nonlocal watermark
++        # Fire timers whose timestamp is <= watermark
++        for k, st in list(states.items()):
++            if st.inactivity_timer_time is not None and st.inactivity_timer_time <= watermark:
++                # close current session
++                st.max_count = max(st.max_count, st.current_count)
++                st.current_count = 0
++                st.last_trigger_time = None
++                st.inactivity_timer_time = None
++
++    for e in events:
++        max_event_time_seen = max(max_event_time_seen, e.event_time)
++        watermark = max_event_time_seen - allowed_out_of_order_s
++        maybe_fire_inactivity_timers()
++
++        st = states.setdefault(e.key, State())
++
++        if e.kind == "TRIGGER":
++            # Update session
++            st.current_count += 1
++            st.last_trigger_time = e.event_time
++            # (Re)schedule inactivity timer at last_trigger_time + gap
++            st.inactivity_timer_time = e.event_time + gap_s
++
++        elif e.kind == "TERMINAL":
++            # Force-close on terminal
++            st.max_count = max(st.max_count, st.current_count)
++            outputs[e.key] = st.max_count
++            # Cleanup
++            states.pop(e.key, None)
++
++        else:
++            # Non-trigger events do not affect session boundaries.
++            pass
++
++    # End-of-stream: advance watermark to infinity to flush timers in this model
++    watermark = 10**18
++    maybe_fire_inactivity_timers()
++
++    # Note: without a terminal event, you would emit from a watermark-based close condition.
++    return outputs
++
++
++if __name__ == "__main__":
++    gap = 10
++    # Out-of-order arrival: trigger at t=5 arrives after trigger at t=12
++    sample = [
++        Event("jobA", 0, "TRIGGER"),
++        Event("jobA", 12, "TRIGGER"),
++        Event("jobA", 5, "TRIGGER"),
++        Event("jobA", 30, "TERMINAL"),
++    ]
++    print(process_events(sample, gap_s=gap))
++```
++
++## Runtime Branches (implementation choices)
++
++### Branch A — Use Flink Event-Time Session Windows
++
++Use this when the metric can be computed from trigger events alone and you can tolerate window updates/retractions under lateness.
++
++- Trigger: “I can express the problem as sessions over trigger events.”
++- Approach: `keyBy(key).window(EventTimeSessionWindows.withGap(gap)).allowedLateness(...).aggregate(...)`.
++
++### Branch B — Use a `KeyedProcessFunction` / `KeyedCoProcessFunction` with Timers
++
++Use this when you must combine multiple event kinds (e.g., triggers + terminal events) or need custom per-session state.
++
++- Trigger: “I need terminal-event gating, side outputs, or custom closure state.”
++- Approach: maintain `ValueState` for counters and `ValueState` for the scheduled timer timestamp; on each trigger, delete old timer (if present) and register new timer at `last_trigger + gap`.
++
++## Verification (must pass before finalizing)
++
++1. **Final-session closure check:** Construct a case where the last session has triggers but **no subsequent trigger** after the inactivity gap; verify the implementation still closes that session (via timer firing or forced close) and the metric is non-zero.
++2. **Out-of-order robustness check:** Randomly shuffle arrival order of events (keeping event_time values) and confirm output is stable under that shuffle.
++
++If verification fails:
++- If final-session closure fails: add/reschedule an event-time inactivity timer at `last_trigger_time + gap` and force-close on terminal.
++- If results vary under shuffle: replace monotonic watermarks with bounded out-of-orderness, stop using “previous processed record” to infer event-time gaps, and ensure timer rescheduling handles late trigger updates.
+--- before/references/event_time_out_of_order_lateness.md
++++ after/references/event_time_out_of_order_lateness.md
+@@ -1,157 +1,85 @@
+-# Event-time correctness under out-of-order arrival (watermarks, lateness, timers)
++# Event Time, Out-of-Order Arrival, and Lateness
+ 
+-Use this chapter when implementing Flink event-time pipelines where input can arrive out of timestamp order, you use timers/state, or you need “final once” outputs.
++Use this when implementing Flink (or similar stream processors) event-time logic with watermarks, timers, windows, and final-once emission under possible out-of-order arrival.
+ 
+-## 1) Choose a safe watermark + lateness policy
++## Core idea
+ 
+-**Goal:** define a completeness boundary: once the watermark passes a time `T`, you assume no more events with `eventTime <= T` will arrive (except “too-late” events you choose to drop or side-output).
++A record being *processed* is not evidence that event-time completeness is reached. **Only the watermark** (plus an explicit allowed lateness/grace) gives you a principled “we’ve seen everything up to time T” guarantee.
+ 
+-- Prefer **bounded out-of-orderness** when you cannot prove monotone timestamps per partition/key.
+-- Pick:
+-  - `maxOutOfOrder`: how far behind the newest observed event an event can arrive.
+-  - `allowedLateness`: extra grace after a logical close time when you still accept events and update state/results.
++## Runnable Model: why monotone watermarks break under out-of-order arrival
+ 
+ ```python
+-# Runnable Python model of event-time watermarking (for reasoning/tests)
+-# Watermark(t) = max_event_time_seen - max_out_of_order
+ from dataclasses import dataclass
+-from typing import Iterable, List, Tuple
++from typing import List, Tuple
+ 
+ @dataclass
+-class Event:
+-    key: str
+-    event_time: int
+-    kind: str
++class E:
++    t: int
++    v: int
+ 
+-def simulate_watermarks(events: Iterable[Event], max_out_of_order: int) -> List[Tuple[int, int]]:
+-    max_seen = None
++
++def run(events: List[E], bounded_delay: int) -> List[Tuple[int, int]]:
++    """Toy windowed sum that emits when watermark passes window_end.
++
++    Windows: [0,10), [10,20), ...
++    Watermark: max_t_seen - bounded_delay
++    """
++    max_t = -10**18
++    wm = -10**18
++    acc = {}
+     out = []
+-    for i, e in enumerate(events):
+-        max_seen = e.event_time if max_seen is None else max(max_seen, e.event_time)
+-        watermark = max_seen - max_out_of_order
+-        out.append((i, watermark))
++
++    def win_end(t: int) -> int:
++        return ((t // 10) + 1) * 10
++
++    def maybe_emit():
++        nonlocal out
++        for wend in sorted(list(acc.keys())):
++            if wend <= wm:
++                out.append((wend, acc.pop(wend)))
++
++    for e in events:
++        max_t = max(max_t, e.t)
++        wm = max_t - bounded_delay
++        wend = win_end(e.t)
++        acc[wend] = acc.get(wend, 0) + e.v
++        maybe_emit()
++
++    wm = 10**18
++    maybe_emit()
+     return out
+ 
+-# Branch: monotone vs bounded
+-stream = [Event("k", 10, "A"), Event("k", 7, "A"), Event("k", 12, "A")]
+-monotone = simulate_watermarks(stream, max_out_of_order=0)
+-bounded = simulate_watermarks(stream, max_out_of_order=5)
+-print("monotone:", monotone)
+-print("bounded:", bounded)
++
++if __name__ == "__main__":
++    in_order = [E(1, 1), E(2, 1), E(11, 1)]
++    out_of_order = [E(11, 1), E(1, 1), E(2, 1)]
++
++    print("bounded_delay=0 (monotone assumption)")
++    print(run(in_order, 0), run(out_of_order, 0))
++
++    print("bounded_delay=10")
++    print(run(in_order, 10), run(out_of_order, 10))
+ ```
+ 
+-**Verification:** If the monotone simulation advances the watermark past an earlier event time (e.g., watermark > 7 before the `event_time=7` record appears), then monotone watermarks are unsafe.
++## Runtime Branches (choose one)
+ 
+-**Corrective action on failure:** Increase `max_out_of_order` to cover observed disorder and/or stop relying on “final once” without allowed lateness; switch to update/retraction mode if the sink supports it.
++### Branch A — Ordering is provable
+ 
+-## 2) Finalization rule: emit when watermark passes close_time
++If you can prove monotone event times *per key after partitioning* (e.g., a source guarantee + stable keying), you may use monotone watermarks and simpler finalization.
+ 
+-**Goal:** avoid processing-order dependence (e.g., emitting at an end timestamp or when a terminal record is observed).
++### Branch B — Ordering is not provable (common)
+ 
+-Define:
+-- `end_time`: logical end for the metric (window end, finish timestamp, last-event+gap, etc.).
+-- `close_time = end_time + allowed_lateness`.
+-- Emit final output only when `watermark > close_time`.
++Use bounded out-of-orderness watermarks and define:
++- `max_out_of_order` (watermark delay)
++- `allowed_lateness` (window/session grace)
++- output mode: update vs final-once
+ 
+-```python
+-# Runnable Python model: final-once emission gated by watermark
+-from typing import Dict, Optional
++## Verification
+ 
+-def final_when_watermark_passes(
+-    events: List[Event],
+-    max_out_of_order: int,
+-    end_time_by_key: Dict[str, int],
+-    allowed_lateness: int,
+-) -> Dict[str, bool]:
+-    emitted: Dict[str, bool] = {k: False for k in end_time_by_key}
+-    max_seen: Optional[int] = None
++1. **Shuffle stability:** run the same input with a few different arrival orders; the output should be identical.
++2. **No processing-order drops:** ensure you never drop an event just because a “terminal” event was seen earlier in processing order.
+ 
+-    for e in events:
+-        max_seen = e.event_time if max_seen is None else max(max_seen, e.event_time)
+-        watermark = max_seen - max_out_of_order
+-
+-        # Branch: emit only when watermark proves completeness
+-        for k, end_time in end_time_by_key.items():
+-            close_time = end_time + allowed_lateness
+-            if (not emitted[k]) and (watermark > close_time):
+-                emitted[k] = True
+-
+-    return emitted
+-
+-stream = [Event("job1", 10, "SUBMIT"), Event("job1", 7, "SUBMIT"), Event("job1", 50, "FINISH")]
+-print(final_when_watermark_passes(stream, max_out_of_order=5, end_time_by_key={"job1": 50}, allowed_lateness=5))
+-```
+-
+-**Verification:** Ensure that emission does **not** become true until after an event with sufficiently large event time has been observed to push the watermark beyond `close_time`.
+-
+-**Corrective action on failure:** If emission flips early, you are using the wrong gating condition (e.g., end_time instead of close_time) or an unsafe watermark strategy; redesign to “emit when watermark passes” and hold state longer.
+-
+-## 3) Sessionization under out-of-order events (timer-based model)
+-
+-When defining sessions by inactivity gaps, a single “last processed timestamp” is not sufficient under out-of-order arrival.
+-
+-Maintain **max event time seen in the current open session** and close the session only when the watermark passes `session_end = max_event_time_seen + gap`.
+-
+-```python
+-# Runnable Python model of a keyed session with watermark-gated closure
+-from collections import defaultdict
+-
+-def sessionize_max_event_time(
+-    events: List[Event],
+-    gap: int,
+-    max_out_of_order: int,
+-) -> Dict[str, List[Tuple[int, int]]]:
+-    max_seen_global = None
+-    max_event_time_in_session = defaultdict(lambda: None)
+-    sessions = defaultdict(list)
+-
+-    for e in events:
+-        max_seen_global = e.event_time if max_seen_global is None else max(max_seen_global, e.event_time)
+-        watermark = max_seen_global - max_out_of_order
+-
+-        cur_max = max_event_time_in_session[e.key]
+-        max_event_time_in_session[e.key] = e.event_time if cur_max is None else max(cur_max, e.event_time)
+-
+-        # Branch: close when watermark passes computed session end
+-        end = max_event_time_in_session[e.key] + gap
+-        if watermark > end:
+-            sessions[e.key].append((end - gap, end))
+-            max_event_time_in_session[e.key] = None
+-
+-    return sessions
+-
+-stream = [
+-    Event("k", 10, "SUBMIT"),
+-    Event("k", 7, "SUBMIT"),   # out-of-order
+-    Event("k", 25, "SUBMIT"),
+-    Event("k", 40, "NOISE"),
+-]
+-print(sessionize_max_event_time(stream, gap=10, max_out_of_order=5))
+-```
+-
+-**Verification:** Reorder the first two events and confirm the set of closed sessions is unchanged (within the chosen lateness/out-of-order parameters).
+-
+-**Corrective action on failure:** If sessions differ under reordering, you are closing sessions based on processing order; redesign to (a) windowed session windows with allowed lateness, or (b) keep more state and gate closure on watermark > (max_event_time + gap).
+-
+-## 4) Don’t drop events based on a terminal record’s arrival
+-
+-A “FINISH observed” record is not proof that all earlier-time events have been seen.
+-
+-- Do not filter out events just because a terminal record arrived first.
+-- If you must enforce `eventTime <= finishTime`, enforce it as a **value constraint**, but still accept late arrivals until the watermark passes `finishTime + allowedLateness`.
+-
+-```python
+-# Runnable Python model of terminal-time constraint vs processing-order filtering
+-
+-def accept_event(e: Event, finish_time: int) -> bool:
+-    # Value constraint only (independent of arrival order)
+-    return e.event_time <= finish_time
+-
+-finish_time = 50
+-late_arriving_but_valid = Event("job1", 20, "SUBMIT")
+-print("accepted:", accept_event(late_arriving_but_valid, finish_time))
+-```
+-
+-**Verification:** If you can construct a valid event with `event_time <= finish_time` that would be dropped by your current logic due to arrival order, the logic is incorrect.
+-
+-**Corrective action on failure:** Remove processing-order terminal filters; hold state and delay final emission until `watermark > finish_time + allowedLateness`.
++If verification fails:
++- Replace monotone watermarking with bounded out-of-orderness.
++- Move “final” emission to `close_time = end_time + allowed_lateness` (or accept updates/retractions).
++- Keep per-key state until watermark passes close_time; do not clear state on seeing a terminal record in processing order.

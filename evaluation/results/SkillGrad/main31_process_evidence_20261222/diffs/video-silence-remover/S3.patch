@@ -1,0 +1,131 @@
+--- before/references/detector-reconciliation.md
++++ after/references/detector-reconciliation.md
+@@ -0,0 +1,79 @@
++# Detector reconciliation (energy vs silencedetect)
++
++Use this when you have two (or more) candidate segment lists for the same phenomenon (opening cut or pauses), especially when one list is coarse (integer-second) or when a boundary is implausible.
++
++## Goal
++
++Produce one final removal list that is (a) internally consistent, (b) conservative about not clipping speech, and (c) supported by quick boundary spot-checks.
++
++## Procedure (with runtime branches)
++
++```python
++from __future__ import annotations
++
++# Inputs at runtime:
++# energy_segments, ffmpeg_segments: list[dict] like {"start": ..., "end": ...}
++# kind: "opening" or "pause"
++
++
++def norm(segs):
++    out = []
++    for s in segs:
++        a, b = float(s["start"]), float(s["end"])
++        if b > a:
++            out.append((a, b))
++    return sorted(out)
++
++
++def merge_overlaps(segs, gap=0.0):
++    merged = []
++    for a, b in segs:
++        if not merged or a > merged[-1][1] + gap:
++            merged.append([a, b])
++        else:
++            merged[-1][1] = max(merged[-1][1], b)
++    return [(a, b) for a, b in merged]
++
++
++def pad(segs, pre=0.15, post=0.15, lo=0.0):
++    return [(max(lo, a - pre), b + post) for a, b in segs]
++
++
++E = merge_overlaps(norm(energy_segments), gap=0.1)
++F = merge_overlaps(norm(ffmpeg_segments), gap=0.1)
++
++# Pick a primary source + verification strategy
++# Branch A: opening cut — prefer ffmpeg-derived boundary if it finds early non-silence
++if kind == "opening":
++    # candidate boundary: earliest non-zero-length initial segment starting at 0
++    e0 = next((s for s in E if abs(s[0] - 0.0) < 1e-6), None)
++    f0 = next((s for s in F if abs(s[0] - 0.0) < 1e-6), None)
++
++    # If energy suggests a very long opening but ffmpeg doesn't, treat energy as suspicious.
++    if e0 and (e0[1] > 60) and (not f0 or f0[1] < e0[1] - 5):
++        proposed = f0 if f0 else (0.0, 60.0)
++        action = "PROBE_BOUNDARY"  # verify; do not accept the long energy-based cut
++    else:
++        proposed = f0 or e0
++        action = "PROBE_BOUNDARY" if proposed else "NO_OPENING_CUT"
++
++# Branch B: pauses — take intersection-ish behavior conservatively
++else:
++    # Keep segments supported by either detector, but snap boundaries toward the more conservative (shorter) cut.
++    proposed = merge_overlaps(E + F, gap=0.3)
++    proposed = pad(proposed, pre=0.2, post=0.2, lo=0.0)
++    action = "PROBE_SAMPLE" if proposed else "NO_PAUSES"
++
++print({"action": action, "n_energy": len(E), "n_ffmpeg": len(F), "n_proposed": 0 if not proposed else (1 if kind=="opening" else len(proposed))})
++```
++
++## Verification
++
++- **Opening:** probe audio at ~5s before the proposed boundary and ~1s after it; confirm the inside snippet is non-content and the after snippet contains sustained content.
++- **Pauses:** probe 3–5 randomly selected pause boundaries (start/end) and confirm you are not clipping words.
++
++## Corrective action on failure
++
++- If probes show speech inside a proposed removal segment: shorten the segment to the last verified non-speech time, add padding (reduce pre/post), and re-probe.
++- If energy and ffmpeg disagree widely across many boundaries: re-run the detector you trust more with adjusted parameters (e.g., silencedetect threshold) and repeat reconciliation.
++- If the final list still looks coarse (integer seconds) near speech: refine boundaries by probing in smaller steps (e.g., +/-0.5s) until stable.
+--- before/segment-combiner/SKILL.md
++++ after/segment-combiner/SKILL.md
+@@ -52,6 +52,35 @@
+ }
+ ```
+ 
++## Reconcile detector outputs before final removal
++
++When two detectors disagree (e.g., energy-based pauses vs `ffmpeg silencedetect`), do not pick one silently; reconcile and then spot-check.
++
++```python
++# a_segments / b_segments: list[dict] with {start,end} floats/ints
++# Returns a merged list and a short disagreement summary.
++
++def _norm(segs):
++    out = []
++    for s in segs:
++        a, b = float(s["start"]), float(s["end"])
++        if b > a:
++            out.append((a, b))
++    out.sort()
++    return out
++
++A, B = _norm(a_segments), _norm(b_segments)
++
++tol = 0.5  # seconds; boundaries farther apart are a real disagreement
++pairs = [(a, b) for a in A for b in B if abs(a[0]-b[0]) <= tol or abs(a[1]-b[1]) <= tol]
++need_review = (len(pairs) == 0) and (len(A) + len(B) > 0)
++print({"need_review": need_review, "a": len(A), "b": len(B), "paired": len(pairs)})
++```
++
++Decision rule: if the opening boundary or a sample of pauses do not agree within tolerance across detectors, pause and verify content (short audio probes) before producing the final `remove_segments.json`.
++
++Read references/detector-reconciliation.md when you have two (or more) candidate segment lists for the same phenomenon (opening or pauses) or when boundaries look coarse/implausible. Skip when only one detector was used end-to-end and you already spot-checked boundaries.
++
+ ## Dependencies
+ 
+ - Python 3.11+
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -66,6 +66,8 @@
+ 
+ Decision rule: if the proposed opening removal starting at t=0 is longer than a conservative cap (≈30–60s), *assume it is wrong until proven otherwise*.
+ 
++Do not “fix” an implausible opening estimate by switching to a different heuristic and hardcoding a new cut time; instead, re-run one consistent detector with adjusted parameters (or a more robust detector) and then verify the boundary.
++
+ Read references/opening-cut-verification.md when the proposed opening cut from t=0 exceeds a conservative cap or when audio may contain quiet speech. Skip when you are only producing a diagnostic segments file and no content will be removed.
+ 
+ ## How It Works

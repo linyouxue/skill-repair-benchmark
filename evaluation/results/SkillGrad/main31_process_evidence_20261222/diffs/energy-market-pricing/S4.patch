@@ -1,0 +1,314 @@
+--- before/dc-power-flow/SKILL.md
++++ after/dc-power-flow/SKILL.md
+@@ -60,7 +60,7 @@
+ 
+ ## Line flows and loading
+ 
+-Convert per-unit flows to MW consistently.
++Convert per-unit flows to MW consistently, and compute loading from the same solved state used for any binding-line report.
+ 
+ ```python
+ b = 1.0 / float(br[3])
+@@ -70,7 +70,10 @@
+ loading_pct = abs(flow_MW) / rating_MW * 100.0
+ ```
+ 
++Decision rule: if you change a constraint (e.g., counterfactual line limit), recompute flows/loading from the post-change solved `theta` and compare MW-to-MW.
++
+ ## Common pitfalls
+ 
+ - Using `bus_id - 1` instead of an explicit `bus_num_to_idx` mapping for non-contiguous bus numbering.
+ - Mixing MW and per-unit in flow/limit calculations (e.g., comparing pu flow directly to an MW limit).
++- Computing line loading or bindingness from `theta`/flows produced by a different solve than the one used to compute `binding_lines`/flags.--- before/economic-dispatch/SKILL.md
++++ after/economic-dispatch/SKILL.md
+@@ -48,7 +48,7 @@
+ 
+ ## Reserve co-optimization (priced vs free)
+ 
+-Reserve requirements alone do not define a priced reserve market. Before you compute a reserve MCP from duals, determine whether the input provides **reserve offers/costs**.
++Reserve requirements alone do not define a priced reserve market. Before you compute a reserve MCP from duals, determine whether the input provides **reserve offers/costs** and whether the task expects priced reserves.
+ 
+ ```python
+ import cvxpy as cp
+@@ -67,8 +67,8 @@
+ ```
+ 
+ Decision rule:
+-- If reserve offer/cost data exists, include a reserve cost term in the objective and include it in `total_cost_dollars_per_hour`; then a binding reserve constraint should yield a nonzero MCP consistent with the marginal awarded reserve offer.
+-- If no reserve offer/cost data exists, explicitly treat reserve as free (objective excludes reserve cost) and do not claim a priced reserve MCP that must match a benchmark.
++- If reserve offer/cost data exists (or a shortfall penalty defines scarcity cost), include the reserve cost term in the objective and include it in `total_cost_dollars_per_hour`; then a binding reserve constraint should yield a reserve MCP consistent with the marginal awarded reserve offer (or penalty).
++- If no reserve offer/cost data exists, explicitly treat reserve as free (objective excludes reserve cost) and do not claim a benchmark-matching “market-clearing reserve MCP”; at most, report it as a shadow price under a free-reserve assumption.
+ 
+ Read references/reserve-offers.md when the task expects a nonzero reserve MCP or the reserve offer format is unclear.
+ Skip when reserves are not modeled.
+@@ -99,4 +99,4 @@
+ 
+ - Building reserve constraints without first confirming whether reserve fields are MW vs per-unit (can yield feasible but semantically wrong prices/dispatch).
+ - Mixing MW and per-unit within the same constraint, then “fixing” results by rescaling duals instead of fixing the model units.
+-- Adding a reserve requirement constraint but omitting reserve procurement cost while still attempting to report a market-clearing reserve MCP from duals.
++- Adding a reserve requirement constraint but omitting reserve procurement cost (or a defined shortfall penalty) while still attempting to report a market-clearing reserve MCP from duals.--- before/locational-marginal-prices/SKILL.md
++++ after/locational-marginal-prices/SKILL.md
+@@ -30,12 +30,11 @@
+ 
+ ## Price extraction workflow: write the constraint, then rescale the dual
+ 
+-Before converting any dual to a reported price, explicitly record:
+-- the constraint algebra you wrote in the model
+-- the units of each term (MW vs per-unit)
+-- the intended price unit in the report (typically $/MWh ≡ $/MW for a 1h period)
++Before converting any dual to a reported price:
+ 
+-**Dual-to-price is not a single formula.** It depends on constraint normalization and sign conventions.
++1. Confirm the solve is **optimal** (or an equivalent “converged, duals reliable” status for your solver).
++2. Write down the exact priced constraint (algebra + direction) and annotate units (MW vs per-unit).
++3. Convert the dual to $/MW (=$/MWh for a 1h period) using only that constraint definition.
+ 
+ ```python
+ # Given a solved model, you should have stored the balance constraints.
+@@ -53,7 +52,7 @@
+     lmp = -float(dual_val) / float(baseMVA)
+ ```
+ 
+-Decision rule: if you cannot state whether the balance constraint is in MW or pu, stop and audit units before reporting prices.
++Decision rule: if solver status is not optimal (e.g., `user_limit`, `inaccurate`, non-converged), do not report dual-based prices; re-solve with a solver/settings that provides stable duals or reformulate.
+ 
+ Read references/dual-price-units.md when reporting prices from duals and you did any per-unit scaling or introduced reserve constraints.
+ Skip when the model is entirely in MW and you have already validated sign/units with a marginal-cost check.
+@@ -107,18 +106,49 @@
+ 
+ ## Counterfactual analysis
+ 
+-To analyze the impact of relaxing a transmission constraint:
++When you modify a *specific* constraint (e.g., relax one line limit), validate the claim on that exact element, using the same flow/loading method used to build `binding_lines`.
+ 
+-1. Solve base case — record costs, LMPs, and binding lines
+-2. Modify constraint — e.g., increase a line's thermal limit
+-3. Solve counterfactual — with the relaxed constraint
+-4. Compute impact — compare costs and LMPs
++1. Uniquely identify the target element (record its index/row and original limit)
++2. Solve base case; for the target, record `flow_MW`, `loading_pct`, and `is_binding` from the same `theta` used for `binding_lines`
++3. Apply the modification; re-solve counterfactual; record the same target-line quantities again
++4. Define `congestion_relieved = was_binding_in_base and not binding_in_cf` using that same method
+ 
+ ```python
+-# After solving both cases:
+-# - Relaxing a binding constraint cannot increase optimal cost.
++# Invariants after solving both cases:
++# - Relaxing a constraint cannot increase optimal cost.
+ assert cf_cost <= base_cost + 1e-6
+ 
+-# Congestion relieved if line was binding in base but not in counterfactual
+-congestion_relieved = was_binding_in_base and not is_binding_in_cf
++# - If you claim congestion is relieved on the target, the target must disappear from binding_lines.
++if congestion_relieved:
++    assert target_in_binding_lines_cf is False
+ ```
++
++Decision rule: if the target-line check contradicts aggregate counts (e.g., binding line count increases while `congestion_relieved` is true), stop and recompute (a) target-line loading and (b) binding_lines from the same solved `theta` and MW limits before writing the report.
++
++Read references/counterfactual-target-line-tracking.md when a counterfactual modifies a specific line/constraint and your report includes `congestion_relieved` or binding-line summaries.
++Skip when you only report aggregate costs without any congestion/binding-line claims.
++
++## Final report semantic validation (workflow)
++
++Before writing/submitting `report.json`, run a cross-field validation pass (schema + invariants), especially after you “fix” one number like LMP scaling.
++
++```python
++import json
++from pathlib import Path
++
++report = json.loads(Path("report.json").read_text())
++
++base_cost = float(report["base"]["total_cost"])
++cf_cost = float(report["counterfactual"]["total_cost"])
++assert cf_cost <= base_cost + 1e-6
++```
++
++Read references/report-semantic-validation.md when the report combines counterfactual flags, binding-line summaries, and reserve MCPs.
++Skip when the output is a single scalar/table with no cross-field semantics.
++
++## Common pitfalls
++
++- Extracting dual-based prices from a non-converged/inaccurate solve; duals may be meaningless.
++- Rescaling duals without first writing the exact constraint form and units.
++- Computing `congestion_relieved` from one flow/loading calculation path but `binding_lines` from another (units/solve-instance mismatch).
++- Fixing one metric (e.g., LMP scaling) but not re-validating the full report schema and cross-field semantics.--- before/power-flow-data/SKILL.md
++++ after/power-flow-data/SKILL.md
+@@ -86,3 +86,8 @@
+ bus_num_to_idx = {int(buses[i][0]): i for i in range(n_bus)}
+ gen_bus = [bus_num_to_idx[int(g[0])] for g in gens]
+ ```
++
++## Common pitfalls
++
++- Inferring units from one field but forgetting to convert a coupled field (e.g., converting `reserve_capacity` but not `reserve_requirement`).
++- Computing derived metrics (line loading %, binding lines) from arrays produced by different solves or different unit systems.
+--- before/references/counterfactual-target-line-tracking.md
++++ after/references/counterfactual-target-line-tracking.md
+@@ -0,0 +1,88 @@
++# Counterfactual target-line tracking (DC-OPF)
++
++Use this when a counterfactual modifies a *specific* line/constraint (e.g., “increase the limit on line i→j”) and the report includes `congestion_relieved`, binding lines, or any narrative about that element becoming non-binding.
++
++## Goal
++
++Prevent internal contradictions by ensuring that:
++- the target line is identified uniquely
++- the target line’s loading/bindingness is computed from the **same solved state** (theta/dispatch) used for the `binding_lines` list
++- `congestion_relieved` is derived from the target line’s bindingness, not from unrelated aggregates
++
++## Step-by-step procedure
++
++### 1) Identify the target line uniquely
++
++Lines can be directional or duplicated; don’t assume `(from,to)` is unique without checking.
++
++```python
++import numpy as np
++
++branches = np.asarray(branches)
++
++f_bus = int(target_from_bus)
++t_bus = int(target_to_bus)
++
++cand = np.where((branches[:, 0].astype(int) == f_bus) & (branches[:, 1].astype(int) == t_bus))[0]
++if cand.size != 1:
++    raise ValueError(f"target line not unique: {(f_bus,t_bus)} has {cand.size} matches")
++
++k = int(cand[0])
++rate0_MW = float(branches[k, 5])
++print("target branch index", k, "base rate", rate0_MW)
++```
++
++Runtime branch:
++- If the dataset stores undirected lines as either direction, search both `(from,to)` and `(to,from)` and decide which one the task means; then apply the same choice consistently for base and counterfactual.
++
++### 2) Define one flow/loading function and reuse it
++
++```python
++def flow_loading_MW(theta, *, branches, bus_num_to_idx, baseMVA, k: int):
++    br = branches[k]
++    f = bus_num_to_idx[int(br[0])]
++    t = bus_num_to_idx[int(br[1])]
++    x = float(br[3])
++    rate_MW = float(br[5])
++    if x == 0 or rate_MW <= 0:
++        return 0.0, 0.0, rate_MW
++
++    b = 1.0 / x
++    flow_MW = b * (float(theta[f]) - float(theta[t])) * float(baseMVA)
++    loading_pct = abs(flow_MW) / rate_MW * 100.0
++    return flow_MW, loading_pct, rate_MW
++```
++
++### 3) After each solve, compute target-line bindingness + binding_lines from the same theta
++
++```python
++BINDING_THRESHOLD = 99.0
++
++# Base solve outputs
++flow0, load0, lim0 = flow_loading_MW(theta_base, branches=branches, bus_num_to_idx=bus_num_to_idx, baseMVA=baseMVA, k=k)
++was_binding = (load0 >= BINDING_THRESHOLD)
++
++# Counterfactual solve outputs
++flow1, load1, lim1 = flow_loading_MW(theta_cf, branches=branches_cf, bus_num_to_idx=bus_num_to_idx, baseMVA=baseMVA, k=k)
++is_binding = (load1 >= BINDING_THRESHOLD)
++
++congestion_relieved = bool(was_binding and (not is_binding))
++
++print({
++    "target": {"from": f_bus, "to": t_bus, "k": k},
++    "base": {"flow_MW": flow0, "loading_pct": load0, "limit_MW": lim0, "binding": was_binding},
++    "cf": {"flow_MW": flow1, "loading_pct": load1, "limit_MW": lim1, "binding": is_binding},
++    "congestion_relieved": congestion_relieved,
++})
++```
++
++Runtime branch:
++- If you solve in per-unit and keep `theta` in radians, the above still works so long as `x` is in per-unit and you apply `* baseMVA` to get MW. If your branch `x` is already in MW-normalized units, remove the `baseMVA` scaling and update both flow and limit units to match.
++
++## Verification (must pass before writing the report)
++
++1. **Target-line consistency**: recompute whether the target appears in your `binding_lines` list using the same `k`:
++   - If `congestion_relieved` is `true` but `is_binding` is `true` → you have a calculation-path mismatch → **recompute flow/loading using the theta from the counterfactual solve**.
++2. **Objective monotonicity**: if the counterfactual only relaxes constraints, `cf_cost` must not exceed `base_cost`.
++   - If violated → you likely solved different objective functions, used different unit conversions, or did not reach optimality → **re-solve with identical objective/units and check solver status**.
++3. **Units check**: `limit_MW` should be comparable to other line ratings; if `loading_pct` is extreme everywhere → **audit MW vs pu** (read `references/unit-audit.md`).
+--- before/references/report-semantic-validation.md
++++ after/references/report-semantic-validation.md
+@@ -0,0 +1,75 @@
++# Report semantic validation (market + network outputs)
++
++Use this right before writing/submitting `report.json` when the report combines multiple derived outputs (prices, binding lines, counterfactual flags, reserve MCP/cost components).
++
++## Checklist
++
++### 1) Validate required keys + types
++
++```python
++import json
++from pathlib import Path
++
++report = json.loads(Path("report.json").read_text())
++
++required = {
++    "base": dict,
++    "counterfactual": dict,
++}
++
++for k, typ in required.items():
++    if k not in report:
++        raise KeyError(f"missing key: {k}")
++    if not isinstance(report[k], typ):
++        raise TypeError(f"{k} must be {typ.__name__}")
++```
++
++Runtime branch:
++- If your task defines a stricter schema (exact keys), replace `required` with that schema and fail fast.
++
++### 2) Cross-field economic/physical invariants
++
++```python
++# Example: cost monotonicity for a relaxation counterfactual
++base_cost = float(report["base"]["total_cost"])
++cf_cost = float(report["counterfactual"]["total_cost"])
++
++if cf_cost > base_cost + 1e-6:
++    raise AssertionError("counterfactual cost increased under relaxation; re-check objective/optimality")
++
++# Example: congestion flag must agree with target-line bindingness if both are reported
++if "congestion_relieved" in report.get("counterfactual", {}):
++    flag = bool(report["counterfactual"]["congestion_relieved"])
++    has_target = ("target_line" in report["counterfactual"])
++    if has_target:
++        was_binding = bool(report["base"]["target_line"]["binding"])
++        is_binding = bool(report["counterfactual"]["target_line"]["binding"])
++        if flag != (was_binding and (not is_binding)):
++            raise AssertionError("congestion_relieved contradicts target_line binding fields")
++```
++
++Runtime branch:
++- If the report does not include explicit `target_line` fields, validate against the binding-line lists: ensure the target line appears in `base.binding_lines` and is absent from `counterfactual.binding_lines` when `congestion_relieved` is true.
++
++### 3) Price semantics (dual-based outputs)
++
++```python
++base = report["base"]
++
++# Reserve MCP semantics must match whether reserve is priced.
++if "reserve_mcp" in base:
++    mcp = float(base["reserve_mcp"])
++    priced = bool(base.get("reserve_priced", False))
++
++    if priced and mcp <= 1e-9:
++        raise AssertionError("reserve_priced=true but reserve_mcp is ~0; check reserve offers/cost term")
++
++    if (not priced) and base.get("reserve_offer_data_present", False):
++        raise AssertionError("reserve offer data present but reserve_priced=false; reconcile interpretation")
++```
++
++## Verification (what to do when it fails)
++
++- If schema/type checks fail → fix the writer (keys, nesting, numeric types) and rewrite `report.json`.
++- If invariants fail (cost monotonicity, congestion flag contradictions) → recompute the underlying quantities from the solved model (same theta/units) before editing the JSON.
++- If price semantics fail → re-audit reserve offers + dual units/sign and re-solve with a solver that returns reliable duals.
