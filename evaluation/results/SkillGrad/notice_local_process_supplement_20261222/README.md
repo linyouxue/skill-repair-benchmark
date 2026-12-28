@@ -1,4 +1,4 @@
-# 通知要求的本机过程补档：GPT控制19条件、Opus旧14题
+# 通知要求的过程补档：GPT控制19条件、Opus原15题64轮
 
 > 上传完整性已复核：[全部文件下载校验与CI状态说明](UPLOAD_COMPLETION.md)。截图中的红叉不是漏传提示。
 
@@ -9,22 +9,22 @@
 | 范围 | 本次内容 | 入口 |
 | --- | --- | --- |
 | GPT-5.2控制实验已有成绩的19个Repair条件 | 51轮原始D/M/P、输入/候选、交接、实际留存的加载快照、ACP/LLM、training row、原始评分及选版对应 | [逐条件CSV](task_index.csv)、[逐轮CSV](round_index.csv) |
-| Opus原有15题中的本机14条完整修复链 | 62轮同类原件；原始S0/终态及留存分支按源路径保留 | [逐题索引](task_index.json)、[逐轮详细索引](round_index.json) |
+| Opus原有15题 | 64轮留存原始链：原14题62轮，加已补齐的Seismic S1/S2两轮；留存隔离尝试单独登记 | [原14题索引](task_index.json)、[原62轮](round_index.json)、[Seismic两轮](seismic_opus_s1_s2/rounds.json) |
 | 修改前后 | 113份本次从保全输入/候选计算的辅助diff；不冒充历史原始patch | [diffs](diffs/) |
 | 实际加载关系 | executor_request、输入/候选、handoff、留存inputs/skills逐文件对应，所有文件hash在manifest | [loaded_skill_index.json](loaded_skill_index.json) |
 | 终态附件 | 31份留存Verifier附件，涉及13个任务或条件；可能含输入/截图/诊断，不能一概当作Agent交付或全套终态文件 | [terminal_artifacts.json](terminal_artifacts.json) |
 | 小票统计 | 固定commit关联已有9份正式Excel、2份补评分报告及轨迹Release；补评分与原中断状态保持分开 | [jpg_existing_evidence_links.json](jpg_existing_evidence_links.json) |
 
-共索引**12,665条源文件路径**；其中**6,475条新增封存**，**6,190条引用GitHub已有完全相同的文件**。新增内容按摘要去重为4,637个对象，压缩归档753,939,835字节。相同文件不重复作为普通文件上传。
+原批次共索引**12,665条源文件路径**；其中**6,475条新增封存**，**6,190条引用GitHub已有完全相同的文件**。新增内容按摘要去重为4,637个对象，压缩归档753,939,835字节。相同文件不重复作为普通文件上传。
 
-`opus15/`包含15个原任务目录，其中Seismic只是本机少量基线材料，**不能说本包恢复了15条完整修复链**。表内14题/62轮均与正式终态核对。控制19是Repair条件数量，不和Control基线槽混算；也不代表新增19个实验结果。
+**当前Opus原15题的逐轮过程覆盖已为15题64轮**：原批次`opus15/`保存14题62轮，后续从原VM补入的Seismic S1/S2位于独立目录[seismic_opus_s1_s2/](seismic_opus_s1_s2/README.md)。不是仍在等待补交；原索引和原工件检查范围保留，Seismic使用独立轮次/校验索引。加上GPT控制51轮，本PR共关联115个canonical修复轮次。控制19是Repair条件数量，不和Control基线槽混算；不增加实验题数或重算成绩。
 
 ## 正式运行对应与检查
 
 - 控制51轮：原始benchmark_result、native result和executor_request逐文件SHA256匹配现有公开native-summary的源摘要；19个终态final_summary摘要和最终Skill树hash匹配现有公开final-summary。
-- Opus旧14题：final_summary选中run与正式all29 manifest一致；终态benchmark_result原始字节SHA256匹配当前正式发布副本。
-- 全部113轮的ACP、含真实请求/响应与usage的LLM、rollout-level training row通过仓库确定性工件检查：**113/113**，见[artifact_gate.json](artifact_gate.json)。这是工件结构/记录检查，**不是重新认定全部历史输入权限、上下文、评分语义或reward-hacking审计通过**。
-- 113轮均索引到D/M/P留存路径。路径存在不保证每次历史请求的所有输入与工具权限都可重建，既有审计限制继续有效。
+- Opus原15题：原14题终态按既有索引核对；补入的Seismic S1为有效失败、S2为PASS，S2的4份核心文件及9份最终Skill文件与正式发布逐字节一致，见[OFFICIAL_S2_MATCH.json](seismic_opus_s1_s2/OFFICIAL_S2_MATCH.json)。
+- 原批次113轮的ACP、含真实请求/响应与usage的LLM、rollout-level training row通过仓库确定性工件检查：**113/113**，见[artifact_gate.json](artifact_gate.json)。这是工件结构/记录检查，**不是重新认定全部历史输入权限、上下文、评分语义或reward-hacking审计通过**。
+- 原批次113轮均索引到D/M/P留存路径；Seismic新增两轮的6份D/M/P原始日志与校验另见[补充轮次](seismic_opus_s1_s2/rounds.json)和[补充验收](seismic_opus_s1_s2/VALIDATION.json)。路径存在不保证每次历史请求的所有输入与工具权限都可重建，既有审计限制继续有效。
 - 导出后重新核对12,665个源文件SHA256，全部未变，见[SOURCE_PRESERVATION.json](SOURCE_PRESERVATION.json)。没有读取possible_solutions正文、导出Secret文件、隐藏Gold/Oracle目录或Verifier源码。
 - 发布副本高置信凭证扫描与源/发布摘要验证见[VALIDATION.json](VALIDATION.json)、[REDACTIONS.json](REDACTIONS.json)。没有修改冻结Skill字节来适配新schema或填补旧日志。
 
@@ -32,7 +32,7 @@
 
 1. 原目录中断、重试、未采用/无效尝试照实留存，**仅作为隔离的历史补充证据，不计为新增有效结果，不作为已验收的训练数据**。113轮检查只指原final_summary与公开canonical audit指定的修复轮，不能用来替未采用分支认证。
 2. **Druid S1–S5、Syzkaller S1–S3已上传完成**：精确原件已补入[PR147的两题补充目录](https://github.com/linyouxue/skill-repair-benchmark/tree/1329e85a5acc1911a0fad73f546fff28b5125fbc/evaluation/results/SkillGrad/main31_process_evidence_20261222/recovered_two_task_chains)。本PR只关联、不重复上传；之前“另一VM待导出”的说明已过时。
-3. **Seismic S1–S2**：用户同样报告另一VM已找到；本机原Opus目录只有部分基线材料。本包不将其算作第15条完整链，更不拿其它模型/任务代替。
+3. **Seismic S1–S2原始链已补齐并上传**：原VM的317个留存文件、两轮D/M/P、Skill交接、正式运行与评分记录见[补档入口](seismic_opus_s1_s2/README.md)。当前计入Opus原15题64轮；3个Patch0隔离目录不计入有效轮次。独立原始patch/diff与单独拾取结果文件仍未找到，见[补充GAPS](seismic_opus_s1_s2/GAPS.json)，不从轨迹重造。
 4. **独立最终交付物**只索引实际保留文件，不从轨迹重造。没有附件不自动证明当时未产出，也不因缺件修改成绩。每题完整交付需求仍需按[终态附件索引](terminal_artifacts.json)逐项确认。
 5. 本机小票6份大型多模态原始LLM日志未在此包重复封存，因为这6个run均已有Release归档。现已逐run关联归档URL、大小及公开SHA256，见[JPG_EXISTING_RELEASE_MAP.json](JPG_EXISTING_RELEASE_MAP.json)；原排除登记保留在[EXCLUSIONS.json](EXCLUSIONS.json)。不是六份日志未上传到任何位置，也不新增实验次数。
 6. Google Auto迁移交接包属于准备材料，含平台依赖、镜像及组织者评测资产，本次没有把它冒充已完成的八槽结果上传；不启动其运行脚本、不补实验或补评分。
@@ -90,10 +90,11 @@ python restore.py /path/to/new-one-task --lane opus15 --condition paper-anonymiz
 | opus15 | `pddl-airport-planning` | S5 / 0.0 | 5 |
 | opus15 | `python-scala-translation` | S5 / 0.0 | 5 |
 | opus15 | `reserves-at-risk-calc` | S5 / 0.0 | 5 |
+| opus15（原VM补充） | [`seismic-phase-picking`](seismic_opus_s1_s2/README.md) | S2 / 1.0（S1=0.0） | 2 |
 | opus15 | `shock-analysis-supply` | S5 / 0.0 | 5 |
 | opus15 | `video-silence-remover` | S5 / 0.0 | 5 |
 
 
 ## 原VM Seismic补档（本次新增）
 
-此前Seismic仅基线是原主机范围的历史记录；现已从skillgrad-new核验并导出Opus S1/S2完整留存链及3个Patch0隔离目录，见[补充说明](seismic_opus_s1_s2/README.md)。Opus原15题过程覆盖由14题62轮扩为15题64轮，GPT控制51轮及其余内容不改。仍缺独立输出/原始patch的情况见补充GAPS。
+Seismic原VM补档已完成，当前Opus原15题共64轮；其中S1/S2两轮及3个Patch0隔离目录见[补充说明](seismic_opus_s1_s2/README.md)。GPT控制51轮、原113份辅助diff和原工件检查结果不改；Seismic两轮使用独立索引。独立输出/原始patch缺口继续按补充GAPS披露。
