@@ -1,11 +1,11 @@
 # SkillGrad GPT-5.2 xhigh: reserves-at-risk-calc generalization
 
-**RaR only — five valid training rounds; frozen-S5 three-repetition evaluation is being completed.**
+**RaR only — five valid training rounds; three independent frozen-S5 evaluations per split completed.**
 This is a separately accepted train/generalization experiment, not a replacement
 for the older MAIN31 RaR result. It does not report completion of Flink, Paper,
 or any other task or multi-task project.
 
-Acceptance of the original one-evaluation-per-split batch: **PASS_WITH_DOCUMENTED_LIMITATION**. This does not imply the newly clarified three-repetition evaluation is complete. All eight effective rewards were
+Acceptance of the original one-evaluation-per-split batch: **PASS_WITH_DOCUMENTED_LIMITATION**. The additional frozen-S5 three-repetition evaluation is now complete; see the twelve-run supplement below. All eight effective rewards were
 traced through native verifier acceptance and consumption. Historical verifier
 process exit codes were not independently retained; their exact values remain
 **UNVERIFIED**, not assumed zero.
@@ -203,44 +203,16 @@ a separate paid experiment, not part of this archival publication. This package
 does not claim that a result archive or a no-model hash check recreates the
 original runtime, API availability, hidden upstream deployment, or unknown bills.
 
-## Review correction: three independent frozen-S5 evaluations per split
 
-The five repair updates use different Skills and **are not five repeated train
-evaluations**. The final S5 run from training round5 is train repetition1.
-The existing group_01/02/03 runs are repetition1 of their respective splits.
-Eight additional evaluations are now in progress: train and each test split
-repetitions2 and3, all using the same unchanged S5. No D/M/P or new selection is
-performed. Missing repetitions are explicitly PENDING, never copied scores.
+## Completed frozen-S5 repeated evaluation
 
-Task-local repair and evaluation entrypoints/indexes are added at
-`reserves-at-risk-calc/result/skillgrad-gpt5.2-xhigh-3repeats/` and
-`reserves-at-risk-calc/evaluation/results/methods/skillgrad-gpt5.2-xhigh-3repeats/`.
+The five SkillGrad repair updates remain separate from repeated evaluation. The final training S5 execution and the original three held-out executions count as repetition1. Eight new independent evaluations supply repetitions2/3. All12 use unchanged S5; no D/M/P or test-driven selection was performed.
 
-All eight original native `results.jsonl` files are included, as are the first
-training run's independent pre-continuation Session events and parent ACP/LLM
-records. The original native artifact validator now reports7/8 healthy, rather
-than0/8 missing-format failures. The remaining original round1 record is the
-preserved hardening failure; its effective23/43 comes from the separately
-documented native verifier-only recovery. It is not relabeled healthy and is
-not a frozen-S5 replicate. See `acceptance/ARCHIVE_VALIDATOR_RESULT.json`.
+|Split|Repeat1|Repeat2|Repeat3|Mean correct /43|
+|---|---:|---:|---:|---:|
+|train|43|43|27|37.667|
+|group_01|27|27|27|27.000|
+|group_02|43|43|43|43.000|
+|group_03|43|43|43|43.000|
 
-## Review correction: three independent frozen-S5 evaluations per split
-
-The five repair updates use different Skills and **are not five repeated train
-evaluations**. The final S5 run from training round5 is train repetition1.
-The existing group_01/02/03 runs are repetition1 of their respective splits.
-Eight additional evaluations are now in progress: train and each test split
-repetitions2 and3, all using the same unchanged S5. No D/M/P or new selection is
-performed. Missing repetitions are explicitly PENDING, never copied scores.
-
-Task-local repair and evaluation entrypoints/indexes are added at
-`reserves-at-risk-calc/result/skillgrad-gpt5.2-xhigh-3repeats/` and
-`reserves-at-risk-calc/evaluation/results/methods/skillgrad-gpt5.2-xhigh-3repeats/`.
-
-All eight original native `results.jsonl` files are included, as are the first
-training run's independent pre-continuation Session events and parent ACP/LLM
-records. The original native artifact validator now reports7/8 healthy, rather
-than0/8 missing-format failures. The remaining original round1 record is the
-preserved hardening failure; its effective23/43 comes from the separately
-documented native verifier-only recovery. It is not relabeled healthy and is
-not a frozen-S5 replicate. See `acceptance/ARCHIVE_VALIDATOR_RESULT.json`.
+All12 selected S5 runs pass the unchanged native artifact validator. See [run matrix](results/FROZEN_S5_12_EVALUATIONS.csv), [validation](acceptance/FROZEN_S5_12_RUN_ARTIFACT_VALIDATION.json), and [new raw evidence](repetitions/). Valid low scores are retained. The historical missing independent Verifier exit-code limitation remains disclosed; historical UNVERIFIED audit files are unchanged. The original round1 infrastructure result and its separate native score recovery are retained and are not S5 repetitions.
