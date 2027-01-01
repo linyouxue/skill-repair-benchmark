@@ -27,6 +27,10 @@
 
 用户指定冻结 R5，四组各三次联合运行，共 **12/12 次有效**。三个开发组等权均值 **99.12%**，Baseline 72.61%，差 **+26.51 个百分点**。三个开发组并计 **1079/1089（99.08%）**。开发组曾参与 Skill 调整和选版，结果按开发复测报告。 [Manual R5 记录](evaluation/results/methods/manual/README.md)
 
+## WML 与 SkillTTA
+
+[WML](evaluation/results/methods/wml-gpt5.2/README.md) 与 [SkillTTA](evaluation/results/methods/skilltta-gpt5.2/README.md) 各有 12/12 次有效评测。三个泛化组的平均正确率分别为 **94.97%** 和 **19.41%**，相对原始 Skill（72.61%）分别变化 **+22.36** 和 **−53.20** 个百分点。
+
 ## 数据与评分
 
 [诊断索引](diagnosis/index.json)列出三种设备各自的题面、轨迹正文摘录和交付清单。[划分清单](evaluation/splits.json)固定训练组、三条修复记录及测试顺序。[导出说明](evaluation/README.md)给出整组修复材料和整组题单的入口。[来源说明](source/README.md)记录 Linux 资料和上游参考值。`task.md`、`environment/` 和根目录 `verifier/` 保存 SkillsBench 并口来源题及其环境说明。
