@@ -1,15 +1,27 @@
-# SkillOpt GPT-5.2 xhigh: flink-query
+# Flink 的 SkillOpt 修复与泛化
 
-冻结 Skill 在 [skills/](skills/)；[历史训练及修复日志](historical-high/method/)和[选版来源](metadata/selection_provenance.json)使用 high，未用本轮测试调参。本轮仅将已冻结 Skill 在三组 held-out 测试中各独立执行三次，实际请求 reasoning_effort=xhigh。
+保留历史 GPT‑5.2 high 修复选版及冻结包，三组各有 3 次经独立验收的 GPT‑5.2 xhigh 泛化结果。三个组等权平均正确率为 **64.38%**。原 9 条提前结束的记录、分数及索引均留档，未计入本次均值。Chat 对照未计入。
 
-[九次新测试](../../evaluation/results/methods/skillopt-gpt5.2-xhigh/README.md) · [历史训练轨迹索引](metadata/training-index.json) · [独立终审](metadata/AUDIT_flink-query.json) · [计划](metadata/plan.json) · [文件来源与原件/发布副本哈希](metadata/FILES.json)
+[逐次成绩及轨迹](../../evaluation/results/methods/skillopt-gpt5.2-xhigh/README.md) · [冻结包](skills/) · [历史修复](historical-high/method/) · [训练索引](metadata/training-index.json) · [选版记录](metadata/selection_provenance.json)
 
-[恢复协议、原执行与离线验证身份、公开日志及诊断结论](metadata/recovery/README.md) · [实际包内证据索引](metadata/recovery/INDEX.json) · [逐run上下文伴随索引](metadata/context-companions/INDEX.json)
+## 修复阶段复核
 
-[逐次运行版本对照](metadata/RUNTIME_VERSION_MATRIX_flink-query_native_v2.json)：仅完整九条NativeV2独立终审与专名矩阵通过后发布，旧两条Chat只作历史参考。
-The pre-fixed primary cohort consists of all nine independent NativeV2 trials (three groups by three), not a mixture of two Chat and seven Responses trials. Historical high training selected the frozen Skill using training data only. Two earlier Chat-bridge runs retain their original native rewards, audits and V3/V4 contexts as historical metadata references. Their generic tool-error headers were omitted by the Chat-oriented native prehook, while the detailed outputs were retained; the causal effect on scores is unknown. They were not relabeled as model-zero/infrastructure failures or discarded by score. NativeV2 uses a different API and effective context path, preserves both same-call-ID error-output items and opaque values, and has eight owned capture hooks with source-bound preservation markers. This is not an isolated effort or transport-only effect estimate. Original absent/null caps stay unspecified; no diagnostic cap is inferred. Synthetic functionality does not prove the 900-second boundary, permanent stability or a remote root-cause repair. All valid low/zero scores and normal parent-budget terminations remain. Full native ACP/LLM/results, actual Java/build outputs and audited source/resource evidence remain in each primary run. V7 per-call companions preserve full logged typed request/frontend/provider data and original usage, not an invented flat episode. Official Prime projections can merge same-call-ID tool messages and omit typed reasoning; they remain linked lossy artifacts, never a substitute for native JSON/V7 or a direct-SFT-ready claim. First C3 execution retains its original false local ENV/transport gates; only its exact root-certified offline DTO phase:null comparison and separate native/context audits establish acceptance. The other eight C4 runs use the corrected offline checker at execution. This validation difference is disclosed, not rewritten as a request-protocol change. Monitor C4 retains a legacy C3 human label; actual worker argv, controller SHA and receipt determine execution. Private SSE/full gateway bodies, failed raw, cache payloads and credentials stay local.
-[实际运行配置及兼容补丁](runtime-environment/)；Flink执行使用4核/4096MiB、Linux amd64、Java17和Flink1.20.3，项目POM依赖为1.18.0；离线Maven准备脚本随包提供。真实uv/Python及171项安装证明见[依赖与环境索引](metadata/recovery/INDEX.json)。
+训练组原版执行 35 步并调用 finish，得 1268/1324。第 1 轮候选执行 37 步并修改 Java，Flink 无法推断第 42 行自定义数据源的返回类型，得 0 分。第 2 轮用满 60 步，得 1268/1324。两轮均回退，保留原始 26 个文件。三次都预载了两份 Skill，显式调用次数依次为 1、0、0。历史三条评测标明 high，诊断及生成请求未全部记录 effort。历史评测有 8 次请求报错后恢复，第 2 轮生成遇到参数错误后恢复。未发现另 5 条隔离记录进入诊断、反馈或选版，未重启修复。历史 Java 编辑依据 ACP 和评分日志核查。
 
-历史目录中 quarantine 标记的缺失轨迹/基础设施尝试仅留作过程记录，不计入九次有效试次；历史 high held-out 测试没有混入。本次未改变训练成绩、选版或冻结 Skill。上传副本仅遮盖凭据和个人主机路径；完整 JSONL 以无损 .xz 保存，解压后为相同结构的完整轨迹。
+[历史复核报告](metadata/pr142/HISTORICAL_HIGH_REVIEW.json) · [原泛化轨迹审查](metadata/pr142/NATIVE_V2_TERMINATION_AUDIT.json) · [离线回放](metadata/pr142/GUARD_REPLAY.json) · [重跑预审](metadata/pr142/AGENT_PREFLIGHT.json)
 
-本轮 NativeV2 使用3600秒请求与collection预算；历史Chat通道配置不代表本轮协议。本任务显式采用xhigh及3600秒请求配置；Flink专属原生正负对照、amd64冻结安装和独立验收见运行证据索引。共享Azure历史及AIHUB短长合成诊断只作为前置传输来源，不计本任务成绩，也不保证未来长等待稳定。逐次环境/依赖版本与传输修复记录见独立终审及 metadata，跨批分差不能单独归因于 effort。
+历史训练有 3 份失败或不完整的空 ACP 原件留档，未计入 9 次泛化。冻结包内 HOW_TO_USE.md 原有 3 个未选用的同级 Skill 引用，保留原文。旧版校验文件中的 packager_sha256 指向受委托的组件，入口与源码链另行留档。 [旧版打包源码链](metadata/ROOT_QUARANTINE_SCHEMA_CODE_ADOPTION_flink-query.json)
+
+冻结目录按相对路径与内容计算的摘要为 `66fd88c422af825df0da40189990687bb8ff6ead014910d9aa3fb6fe5e0007d8`，执行器记录的打包摘要为 `sha256:02e5d03f489a292a0427c7da9655698fee90df0f88ff87a7d472d48c7f9829a1`。每次分别核验这两项。
+
+## 冻结后泛化
+
+| 组别 | run_01 | run_02 | run_03 | 平均正确率 | 样本标准差 |
+|---|---:|---:|---:|---:|---:|
+| scale | 72.39% | 72.39% | 72.39% | 72.39% | 0.00% |
+| stages | 0.00% | 72.66% | 72.51% | 48.39% | 41.91% |
+| combined | 72.28% | 72.32% | 72.47% | 72.36% | 0.10% |
+
+沿用 NativeV2 Responses、Tatu AIHUBMIX-default、GPT‑5.2 xhigh、每次 60 次父迭代，调用记录和原始工具结果逐条核验。使用上游提交 0be4d056 的 OpenHands 启动器。首次纯文本结束时，执行器最多追加一次继续使用工具的提示，仍计入同一预算。9 次实际触发提示。每次独立验收，首次正常轨迹即采纳，保留正常的零分和预算结束。网络经本机限定 Tatu 的 CONNECT 转发，TLS 验证开启。传输层保留并计数带序号的 keepalive 心跳，仍要求完整结束事件。该批次同时变更了执行器、心跳处理和网络路径，无法将分数差异单独归因于提示。配置中 openai-completions 是原有路由标记，实际协议由逐次 Responses 记录核验。
+
+[原批次运行环境](runtime-environment/)及[历史证据索引](metadata/recovery/INDEX.json)保留供核对，原有通过标记仅反映当时的验收范围。本次行为判定见[对应表](metadata/pr142/replacement-map.json)。
