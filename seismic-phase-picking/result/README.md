@@ -1,5 +1,7 @@
 # 训练运行证据
 
+[WML](wml-gpt5.2/skills/) [有效 15/15](../evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 69.92%。[SkillTTA](skilltta-gpt5.2/skills/) [有效 15/15](../evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 70.33%。
+
 原题 GPT-5.2 原 Skill 运行见[历史诊断](../diagnosis/README.md)。原题 P、S 两项 F1 测试均失败，binary reward 为 0。三种修复方法均已完成冻结版四组 CEED 测试。[测试结果](../evaluation/results/README.md)
 
 ## 修复组记录与冻结 Skill

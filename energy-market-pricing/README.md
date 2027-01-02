@@ -1,5 +1,7 @@
 # 电力市场定价
 
+[WML](result/wml-gpt5.2/skills/) [有效 12/12](evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 11.11%。[SkillTTA](result/skilltta-gpt5.2/skills/) [有效 12/12](evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 33.54%。
+
 基于 SkillsBench 的 `energy-market-pricing`。指定线路扩容 20% 前后，分别安排三个时段的机组启停、调峰站档位和储能，按共享启动燃料和结算规则计算中间半小时的节点电价。每题提交一份 `report.json`。
 
 | 目录 | 内容 |

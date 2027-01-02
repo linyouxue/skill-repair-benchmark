@@ -1,5 +1,7 @@
 # 单车调度评测
 
+[WML](result/wml-gpt5.2/skills/) [有效 40/40](evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 89.37%。[SkillTTA](result/skilltta-gpt5.2/skills/) [有效 40/40](evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 96.51%。
+
 基于 SkillsBench 的 `bike-rebalance`。Agent 为两辆调度车规划路线，决定在各站点取还多少辆车，使总里程和未满足需求的罚金之和最小。纽约上午的 10 题（`group_00`）用于修复和选版。从这组选择一条官方 Skill 的实际轨迹做诊断。冻结 Skill 后，其余三组共 30 题用于泛化评测。
 
 | 目录 | 内容 |

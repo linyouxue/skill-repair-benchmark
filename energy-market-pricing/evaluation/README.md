@@ -1,5 +1,7 @@
 # 训练组与三组受控泛化测试
 
+[WML](../result/wml-gpt5.2/skills/) [有效 12/12](results/methods/wml-gpt5.2/runs.json)，泛化均值 11.11%。[SkillTTA](../result/skilltta-gpt5.2/skills/) [有效 12/12](results/methods/skilltta-gpt5.2/runs.json)，泛化均值 33.54%。
+
 用 group_00 验证修复效果和选版。冻结 Skill 后，在 group_01–03 各测试一题。每组的 `inputs/network.json` 为唯一公开输入，`verifier/reference.json` 为本题私有 GT。各组共用[市场规则](public_rules.md)、原始 Skill 和评分器。[分组清单](manifest.json)
 
 | 划分 | 电网快照与目标线路 | 负荷水平 | 题数 |

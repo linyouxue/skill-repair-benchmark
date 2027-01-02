@@ -1,5 +1,7 @@
 # 训练组官方 Skill 基线
 
+[WML](wml-gpt5.2/skills/) [有效 40/40](../evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 89.37%。[SkillTTA](skilltta-gpt5.2/skills/) [有效 40/40](../evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 96.51%。
+
 GPT-5.2 在纽约上午训练组得到 **209/210（99.52%）**。用于修复诊断的 `case_07` 得到 **20/21**，其中逐站净调拨量 20/20、最优成本 0/1。[本次诊断材料](../diagnosis/README.md)
 
 原训练第 8 题在最后一步未实际发出工具调用，且缺交报告，按补跑规则取得首份正常交付后得 21/21，训练总分由 188/210 更新为 209/210。第 7 题继续使用原始诊断记录。

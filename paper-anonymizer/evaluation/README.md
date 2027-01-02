@@ -1,5 +1,7 @@
 # 三组受控泛化测试
 
+[WML](../result/wml-gpt5.2/skills/) [有效 12/12](results/methods/wml-gpt5.2/runs.json)，泛化均值 81.44%。[SkillTTA](../result/skilltta-gpt5.2/skills/) [有效 12/12](results/methods/skilltta-gpt5.2/runs.json)，泛化均值 83.33%。
+
 每组 `inputs/` 放该组原始 PDF，`verifier/expected_output.json` 放对应的逐区域标注。三组共用原题、两份原 Skill 和评分代码。每组处理 `paper{1-3}.pdf`。各组的论文数、页数、应遮字段数和栏外项数见[分组表](../README.md#训练与泛化测试)。
 
 ```bash

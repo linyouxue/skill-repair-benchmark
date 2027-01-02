@@ -1,5 +1,7 @@
 # 教学视频去静音评测结果
 
+[WML](../../result/wml-gpt5.2/skills/) [有效 36/36](methods/wml-gpt5.2/runs.json)，泛化均值 20.65%。[SkillTTA](../../result/skilltta-gpt5.2/skills/) [有效 36/36](methods/skilltta-gpt5.2/runs.json)，泛化均值 18.72%。 分组统计和逐次轨迹见[汇总](summary.json)。
+
 原始 Skill 使用 Tatu GPT-5.2 xhigh、OpenHands，最多 60 轮。每次预载 7 份 Skill，36 条有效运行的显式 Skill 调用数均为 0。各格为当次命中数 ÷（应删区间数 + 多删数），最后一列对三次未舍入的正确率取平均。
 
 | 数据集 | 题数 | 第 1 次 | 第 2 次 | 第 3 次 | 平均正确率 |

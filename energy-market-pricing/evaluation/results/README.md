@@ -1,5 +1,7 @@
 # 电力市场定价评测结果
 
+[WML](../../result/wml-gpt5.2/skills/) [有效 12/12](methods/wml-gpt5.2/runs.json)，泛化均值 11.11%。[SkillTTA](../../result/skilltta-gpt5.2/skills/) [有效 12/12](methods/skilltta-gpt5.2/runs.json)，泛化均值 33.54%。 分组统计和逐次轨迹见[汇总](summary.json)。
+
 原始 Skill 使用 Tatu GPT-5.2 xhigh、OpenHands，最多 60 轮。12 次有效运行均预载 4 份 Skill，显式调用均为 0。每次按扩容前、后各 2,869 个节点电价评分。
 
 | 数据集 | 题数 | 第 1 次 | 第 2 次 | 第 3 次 | 平均正确率 |

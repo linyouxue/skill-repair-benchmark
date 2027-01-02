@@ -1,5 +1,7 @@
 # 教学视频去静音
 
+[WML](result/wml-gpt5.2/skills/) [有效 36/36](evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 20.65%。[SkillTTA](result/skilltta-gpt5.2/skills/) [有效 36/36](evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 18.72%。
+
 基于 SkillsBench 的 `video-silence-remover`。任务要求剪掉课堂中没有教学活动的长停顿，保留学生回答、板书、课件更新和操作演示。每题交付一份视频和一份按输入时间轴记录的剪辑清单。
 
 | 目录 | 内容 |

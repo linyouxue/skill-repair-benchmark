@@ -1,5 +1,7 @@
 # 结果交付
 
+[WML](wml-gpt5.2/skills/) [有效 12/12](../evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 11.11%。[SkillTTA](skilltta-gpt5.2/skills/) [有效 12/12](../evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 33.54%。
+
 每种方法提交一份完整冻结的 `skills/`、修复依据、选版说明和训练运行证据。每次保留 rollout ID、轨迹、实际交付与评分。只用 group_00 修复和选版，冻结后在 group_01–03 的三道测试题上使用同一版本。
 
 | 方法 | Skill 和训练证据 | 留出测试 |

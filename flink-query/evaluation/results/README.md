@@ -1,5 +1,7 @@
 # Flink 评测结果
 
+[WML](../../result/wml-gpt5.2/skills/) [有效 12/12](methods/wml-gpt5.2/runs.json)，泛化均值 69.96%。每组保留原有 1 次并补齐 2 次，四组均为 3/3。修复组第 1 次采用 [wml-flink-repair-12](../../result/wml-gpt5.2/evidence/repair/wml-flink-repair-12/run.json)，stages 第 3 次采用 `fwml0102-stages-r03-a02`。 分组统计和逐次轨迹见[汇总](summary.json)。 以下单次成绩和缺项说明仅记录早期归档状态。
+
 四组均使用 Tatu GPT-5.2 xhigh、每 Step 最多 60 次父迭代和 3 次 text-only continuation。主表每种方法每组列 3 次，括号内为平均正确率。人工修复 r2 按最终交付的运行统计。47 条已有结果均验证了 Skill 预载，显式 Skill 工具调用均为 0。
 
 | 数据集 | 原 Skill Baseline | SkillHone 冻结版 | 人工修复 r2 |
@@ -20,7 +22,7 @@ SkillHone 的 `scale` 第 3 次采用[本地离线 Maven 缓存补测](methods/s
 
 [逐次运行索引](runs.json)与[汇总 JSON](summary.json)提供 47 条既有对照结果和 13 条 WML 审计补测记录。人工修复 r2 的四组共 12 条均有完整运行目录，执行器结果、verifier 正确率和 reward 均为 100%。每条记录的同级目录提供轨迹、评分和实际输出，`evidence` 字段链接原始工作区与 JAR。
 
-## WML + GPT-5.2 审计补测
+## WML + GPT-5.2 早期审计补测
 
 该组使用 WML、OpenHands 与 `vllm/gpt-5.2@AZUREOPENAI-default` 路由。`repair` 经确认性重跑仍无有效结果，不纳入模型有效失败统计。泛化组每组一条有效结果，三组均未通过。
 

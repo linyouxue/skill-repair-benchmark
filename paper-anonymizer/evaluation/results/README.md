@@ -1,5 +1,7 @@
 # 论文匿名化评测结果
 
+[WML](../../result/wml-gpt5.2/skills/) [有效 12/12](methods/wml-gpt5.2/runs.json)，泛化均值 81.44%。[SkillTTA](../../result/skilltta-gpt5.2/skills/) [有效 12/12](methods/skilltta-gpt5.2/runs.json)，泛化均值 83.33%。 分组统计和逐次轨迹见[汇总](summary.json)。
+
 训练组和三个泛化组使用 Tatu GPT‑5.2 xhigh 和相同的逐项 verifier。每次处理该组全部论文，括号内为组内算术均值。
 
 | 数据组 | 原 Skill Baseline | SkillHone | 人工修复 | MMG2Skill |

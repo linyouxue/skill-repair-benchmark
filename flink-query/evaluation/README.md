@@ -1,5 +1,7 @@
 # 三组受控泛化测试
 
+[WML](../result/wml-gpt5.2/skills/) [有效 12/12](results/methods/wml-gpt5.2/runs.json)，泛化均值 69.96%。每组保留原有 1 次并补齐 2 次，四组均为 3/3。修复组第 1 次采用 [wml-flink-repair-12](../result/wml-gpt5.2/evidence/repair/wml-flink-repair-12/run.json)，stages 第 3 次采用 `fwml0102-stages-r03-a02`。
+
 冻结 Skill 后分别导出 `scale`、`stages`、`combined`。三组依次增加作业规模、增加双阶段作业、同时改变两项。各组目录提供独立冻结输入和评分侧数据。题面、Java 骨架、原 Skill、Docker 环境和评分程序复用修复组。
 
 ```bash
