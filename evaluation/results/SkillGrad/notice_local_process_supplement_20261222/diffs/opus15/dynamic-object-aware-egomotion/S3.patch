@@ -1,0 +1,916 @@
+--- before/dyn-object-masks/SKILL.md
++++ after/dyn-object-masks/SKILL.md
+@@ -89,10 +89,6 @@
+ MAX_ASPECT      = 6.0
+ K_MAD           = 3.0
+ STRIDE_PERSIST_DISABLE = 8           # drop raw-mask persistence at/above this
+-
+-def pass_shape(area, w, h, H, W):
+-    aspect = max(w, h) / max(1, min(w, h))
+-    return (MIN_AREA <= area <= MAX_AREA_FRAC * H * W) and (aspect <= MAX_ASPECT)
+ ```
+ 
+ Post-filter emptiness check (abort before shipping):
+@@ -102,15 +98,42 @@
+ max_cov    = max(m.mean() for m in masks)
+ if empty_frac > 0.20 or max_cov < 0.01:
+     # Over-pruning. Loosen in reverse order: persistence → max_area → K_MAD,
+-    # one at a time, and re-run before shipping.
++    # one at a time, and re-run before shipping. See parallax-robust-masks.md.
+     raise AssertionError(f"empty_frac={empty_frac:.2f}, max_cov={max_cov:.3f}: "
+                          f"loosen filters and re-run")
+ ```
+ 
+-Read `references/parallax-robust-masks.md` when the scene router chose the
+-flow-residual branch (concrete filter numbers and the warped-persistence
+-procedure live there). Skip when the affine warped-diff path is active and
+-the above defaults have not fired the emptiness check.
++**Scene-grounded exit — required when the band only passed after
++loosening.** The empty-frac band is tunable from inside this loop: you
++can satisfy it by loosening until static façade/parallax residual passes
++through. The band alone is **not** sufficient to ship. Before leaving
++this section, record a per-frame verdict on 2–3 non-empty mask frames
++(prefer the max-coverage frame + one random non-empty frame + the
++first non-empty frame):
++
++```python
++# One-time scene-grounded gate; the exit condition is band AND verdict.
++verdicts = inspect_mask_overlays(masks, sampled_frames, sample_ids,
++                                 k_frames=3, out_dir=OVERLAY_DIR)
++# verdicts: list[dict(idx, max_blob_center, verdict in {"dynamic","false_positive","ambiguous"})]
++all_ok = all(v["verdict"] == "dynamic" for v in verdicts)
++loosened_this_run = (K_MAD < 3.0) or (MAX_AREA_FRAC > 0.25) or persistence_disabled
++cov_red_flag = loosened_this_run and max_cov > 0.30  # loosening-driven inflation
++
++if (not all_ok) or cov_red_flag:
++    # Re-tighten the parameter most recently loosened and re-run — do NOT
++    # keep loosening to clear the numeric band. See parallax-robust-masks.md
++    # for the ordered re-tighten branch.
++    raise AssertionError(
++        f"scene-grounded gate failed: verdicts={verdicts}, "
++        f"max_cov={max_cov:.3f}, loosened={loosened_this_run}; retighten")
++```
++
++Read `references/parallax-robust-masks.md` for the overlay-inspection
++helper, the per-frame verdict rubric, and the re-tighten branch (ordered
++undo of the last loosening step). Skip only when `empty_frac ≤ 0.20`,
++`0.01 ≤ max_cov ≤ 0.30`, AND no parameter was loosened from the defaults
++on this run.
+ 
+ # Self-check
+ - [ ] Scene-type routing decision recorded; parallax-heavy scenes use the flow-residual pipeline, not affine warped-diff.
+@@ -120,17 +143,19 @@
+ - [ ] Area filter has both min and max bounds; `max_area ≥ 0.25*H*W` unless scene prior justifies tighter; aspect ratio bounded.
+ - [ ] Persistence is stride-aware (warped/dilated neighbor, or disabled at large stride); not a raw-mask overlap requirement.
+ - [ ] Post-filter emptiness check passed: `empty_frac ≤ 0.20` AND `max_cov ≥ 0.01`, or filters were loosened and the mask set re-generated.
+-- [ ] Semantic plausibility of masks confirmed via `output-validation`'s semantic sanity check.
++- [ ] **Scene-grounded gate executed:** 2–3 overlay verdicts recorded in-trace; all read "dynamic" (not "false_positive"/"ambiguous"); if any parameter was loosened and `max_cov > 0.30`, the retighten branch was taken, not another loosening pass.
+ 
+ # Common pitfalls
+ - Treating affine warped-diff as universal. It only works when the scene is
+   near-planar or the camera motion is near-rotational. Translation-dominant
+   motion on a depth-varying scene produces parallax residuals that look
+   like dynamic objects — route to flow-residual instead.
+-- Stacking defensible-in-isolation suppressors (tight max-area + strict
+-  persistence + high-K MAD) into a false-negative catastrophe. Each extra
+-  filter must be justified against a plausible-object budget, not just
+-  "fewer false positives is better". See False-negative guardrails.
++- Treating the numeric band as the exit condition when loosening put you
++  there. The empty-frac/max-cov band is tunable from inside the retry
++  loop; a loosened pipeline can satisfy the band by accepting static
++  façade/parallax residual. The exit condition is band AND a scene-
++  grounded per-frame verdict; `max_cov > 0.30` after loosening is itself
++  a red flag that triggers the retighten branch, not another loosening.
+ - Raw-mask persistence at large sampling stride. The object moves off its
+   own previous footprint between samples; use a flow-warped or
+   displacement-dilated neighbor mask, or disable persistence entirely.
+--- before/egomotion-estimation/SKILL.md
++++ after/egomotion-estimation/SKILL.md
+@@ -7,25 +7,70 @@
+ - You need to classify camera motion (Stay/Dolly/Pan/Tilt/Roll) from video, allowing multiple labels on the same frame.
+ 
+ # Workflow
+-1) **Feature tracking**: `goodFeaturesToTrack` + `calcOpticalFlowPyrLK`; drop if too few points.
+-2) **Robust transform**: `estimateAffinePartial2D` (or homography) with RANSAC to get tx, ty, rotation, scale.
+-3) **Calibrate thresholds adaptively** (see "Adaptive thresholding" below): collect `(dx, dy, rot, scale)` across the full sampled sequence first, then set `th_trans / th_rot / th_scale` from the empirical noise floor — never with hardcoded per-pixel values.
+-4) **Classify + allow multi-label**: if scale and translate both exceed their thresholds, emit Dolly + Pan; rotation independent for Roll.
+-5) **Temporal smoothing** (see "Temporal smoothing" below): only suppress isolated non-Stay labels surrounded by `Stay`; never collapse a non-Stay label whose both neighbors carry the same non-Stay label.
+-6) **Interval compression**: merge consecutive frames with identical label sets into `start->end`.
++1) **Feature tracking**: `goodFeaturesToTrack(prev_gray)` + `calcOpticalFlowPyrLK`; drop if too few points.
++2) **Robust transform**: `estimateAffinePartial2D(src=prev_pts, dst=curr_pts, method=RANSAC)` — `M` maps **prev → curr**. The src/dst ordering decides the sign of every label; see "Sign-convention self-test" below.
++3) **Sign-convention self-test** (hard gate, see section below): run a synthetic shift + upscale through the exact estimator + classifier before any real pair is classified.
++4) **Calibrate thresholds adaptively** (see "Adaptive thresholding"): collect `(dx, dy, rot, scale)` across the full sampled sequence first, then set `th_trans / th_rot / th_scale` from the empirical noise floor — never with hardcoded per-pixel values.
++5) **Classify + allow multi-label**: if scale and translate both exceed their thresholds, emit Dolly + Pan; rotation independent for Roll. Polarities keyed to the pinned convention table below.
++6) **Temporal smoothing** (see "Temporal smoothing"): only suppress isolated non-Stay labels surrounded by `Stay`; never collapse a non-Stay label whose both neighbors carry the same non-Stay label.
++7) **Pair→interval emission**: emit one label per sampled pair as an interval key `"sample_ids[i]->sample_ids[i+1]"` directly (default). See `sampling-and-indexing`'s "Pair-to-frame label alignment" before choosing per-frame assignment instead.
++8) **Interval compression**: merge consecutive intervals with identical label sets into one `start->end` key.
++
++# Pinned Pan/Dolly convention — keyed to `src=prev_pts, dst=curr_pts`
++
++| `M` value       | Content motion (curr vs prev)       | Camera motion         | Label        |
++|-----------------|--------------------------------------|-----------------------|--------------|
++| `tx > 0`        | content shifted **right**            | camera panned **left**  | `Pan Left`   |
++| `tx < 0`        | content shifted **left**             | camera panned **right** | `Pan Right`  |
++| `ty > 0`        | content shifted **down**             | camera tilted **up**    | `Tilt Up`    |
++| `ty < 0`        | content shifted **up**               | camera tilted **down**  | `Tilt Down`  |
++| `scale > 1`     | content **larger**                   | camera moved **forward**  | `Dolly In`  |
++| `scale < 1`     | content **smaller**                  | camera moved **backward** | `Dolly Out` |
++
++If `src` and `dst` are reversed, every row flips. Do not derive the
++convention from code comments — demonstrate it with the self-test.
+ 
+ # Decision sketch
+ ```python
+ labels=[]
+-for each frame i>0:
++for each sampled pair i:
++    dx, dy = M[0,2], M[1,2]
++    rot    = np.arctan2(M[1,0], M[0,0])
++    scale  = np.hypot(M[0,0], M[1,0])
+     lbl=[]
+     if abs(scale-1)>th_scale: lbl.append("Dolly In" if scale>1 else "Dolly Out")
+-    if abs(rot)>th_rot: lbl.append("Roll Right" if rot>0 else "Roll Left")
+-    if abs(dx)>th_trans and abs(dx)>=abs(dy): lbl.append("Pan Left" if dx>0 else "Pan Right")
+-    if abs(dy)>th_trans and abs(dy)>abs(dx): lbl.append("Tilt Up" if dy>0 else "Tilt Down")
++    if abs(rot)>th_rot:       lbl.append("Roll Right" if rot>0 else "Roll Left")
++    if abs(dx)>th_trans and abs(dx)>=abs(dy):
++        lbl.append("Pan Left" if dx>0 else "Pan Right")
++    if abs(dy)>th_trans and abs(dy)>abs(dx):
++        lbl.append("Tilt Up" if dy>0 else "Tilt Down")
+     if not lbl: lbl.append("Stay")
+     labels.append(lbl)
+ ```
++
++# Sign-convention self-test (hard gate)
++
++Direction labels (`Pan Left`/`Pan Right`, `Dolly In`/`Dolly Out`) flip
++with (a) which point set is `src` vs `dst` in `estimateAffinePartial2D`,
++and (b) the polarity in the classifier branch. A one-line comment is not
++a check. Run a synthetic shift + upscale through the exact estimator and
++classifier *before* classifying any real pair. If the self-test disagrees
++with the pinned table, flip the classifier polarity (or fix the src/dst
++ordering), not the self-test.
++
++```python
++# Minimal gate: one horizontal roll + one upscale, same pipeline as prod
++import cv2, numpy as np
++gray = cv2.cvtColor(sample_frame_bgr, cv2.COLOR_BGR2GRAY)
++shifted = np.roll(gray, +8, axis=1)                   # content moves RIGHT → Pan Left
++M = estimate_from_pair(gray, shifted)                 # src=prev=gray, dst=curr=shifted
++assert "Pan Left" in classify_from_M(M), (M[0, 2], classify_from_M(M))
++```
++
++Read `references/sign-convention-selftest.md` for the full 3-case gate
++(`+shift`, `-shift`, `upscale`), the pinned convention table, and the
++branched corrective action when a case fails. Skip only when the caller
++guarantees the sign convention and provides a reference label pair.
+ 
+ # Adaptive thresholding
+ A threshold has two independent terms. Keep their roles separate:
+@@ -42,20 +87,11 @@
+ 
+ ```python
+ import numpy as np
+-# Phase 1 — collect signals across all sampled pairs
+-dxs, dys, rots, scales = [], [], [], []
+-for M in per_pair_transforms:
+-    dxs.append(M[0, 2]); dys.append(M[1, 2])
+-    rots.append(np.arctan2(M[1, 0], M[0, 0]))
+-    scales.append(np.hypot(M[0, 0], M[1, 0]))
+-dxs, dys, rots, scales = map(np.asarray, (dxs, dys, rots, scales))
+-
+-# Phase 2 — MAD (stride-aware) + FIXED floor (never stride-scaled)
+ def mad(x): return 1.4826 * np.median(np.abs(x - np.median(x)))
+ 
+-TRANS_FLOOR_PX  = 1.5            # px, absolute — DO NOT scale by stride
+-ROT_FLOOR_RAD   = np.deg2rad(0.25)   # ≈ 0.004 rad — DO NOT scale by stride
+-SCALE_FLOOR_REL = 0.005          # relative — DO NOT scale by stride
++TRANS_FLOOR_PX  = 1.5                 # px, absolute — DO NOT scale by stride
++ROT_FLOOR_RAD   = np.deg2rad(0.25)    # ≈ 0.004 rad — DO NOT scale by stride
++SCALE_FLOOR_REL = 0.005               # relative — DO NOT scale by stride
+ K = 3.0
+ 
+ th_trans = max(TRANS_FLOOR_PX,  K * max(mad(dxs), mad(dys)))
+@@ -85,15 +121,11 @@
+ 
+ ```python
+ def smooth_labels(seq):
+-    """seq: list[list[str]] per sampled pair. Returns smoothed copy."""
+     out = [list(s) for s in seq]
+     for i in range(1, len(seq) - 1):
+         prev_set, this_set, next_set = set(seq[i-1]), set(seq[i]), set(seq[i+1])
+-        # Flicker only: isolated non-Stay between two Stays
+         if this_set != {"Stay"} and prev_set == {"Stay"} and next_set == {"Stay"}:
+             out[i] = ["Stay"]
+-        # Do NOT touch the this_set == {"Stay"} case when neighbors agree —
+-        # that is a real transition, not flicker.
+     return out
+ ```
+ 
+@@ -106,22 +138,28 @@
+ - Too few inliers: fall back to the identity transform for that pair; never emit empty labels.
+ 
+ # Self-check
++- [ ] `estimateAffinePartial2D` called as `src=prev_pts, dst=curr_pts` (M maps prev→curr).
++- [ ] **Sign-convention self-test executed this run; synthetic roll (+shift, −shift) and upscale cases all pass** before any real pair was classified. Result logged in-trace.
+ - [ ] Thresholds derived from the empirical `(dx,dy,rot,scale)` distribution; **floors are fixed absolute values, not multiplied by stride**.
+ - [ ] Label trajectory sanity-checked against the scene prior (walking POV → Dolly In dominant; tripod → Stay dominant).
+-- [ ] No `X / Stay / X` sandwich (X ≠ Stay) survives smoothing; no `Stay / Y / Stay` collapsed when Y’s neighbors agree.
++- [ ] No `X / Stay / X` sandwich (X ≠ Stay) survives smoothing; no `Stay / Y / Stay` collapsed when Y's neighbors agree.
+ - [ ] Fallback to identity transform on failure; never emit empty labels.
+-- [ ] Direction conventions consistent (image right shift = camera pans left).
+ - [ ] Multi-label allowed; no forced single label.
+-- [ ] Compressed intervals cover all sampled frames; keys formatted correctly.
++- [ ] Pair→interval alignment chosen explicitly per `sampling-and-indexing`; convention logged in-trace.
++- [ ] Compressed intervals cover all sampled pairs; keys formatted correctly.
+ 
+ # Common pitfalls
++- Asserting the sign convention in a code comment instead of demonstrating
++  it. The mapping `tx<0 ↔ Pan Right` depends on `src=prev, dst=curr`
++  ordering AND the classifier branch polarity; a single flip inverts every
++  Pan/Dolly label. Run the self-test; do not trust the comment.
+ - Scaling the FLOOR by sampling stride. MAD is already stride-aware; the
+   floor is a fixed physical tolerance. Multiplying the floor by stride
+   (e.g., `TRANS_FLOOR_PX = 1 * stride`) inflates the threshold enough to
+   label real pans as `Stay`.
+-- Reusing per-frame thresholds across different sampling strides without
+-  recomputing MAD. Always derive the MAD term from the actual sampled-pair
+-  distribution, not from a native-fps constant.
+ - Width-3 mode/median smoothing that collapses genuine transitions. Only
+   suppress a non-Stay label when **both** neighbors are `Stay`; otherwise
+   leave it alone.
++- Attaching a pair-(i, i+1) label to a single sampled frame index with no
++  documented contract. Default: emit per-interval, not per-frame. See
++  `sampling-and-indexing` "Pair-to-frame label alignment" before deviating.
+--- before/output-validation/SKILL.md
++++ after/output-validation/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: output-validation
+-description: "Local self-check of instructions and mask outputs (format/range/consistency, plus numeric semantic red flags) without using GT."
++description: "Local self-check of instructions and mask outputs (format/range/consistency, numeric + convention + scene-grounded gates) without using GT."
+ ---
+ 
+ # When to use
+@@ -12,13 +12,11 @@
+ - **Frame count**: NPZ `f_{i}_*` count equals sampled frame count; no gaps or missing components.
+ - **CSR integrity**: each frame has `data/indices/indptr`; `len(indptr)==H+1`; `indptr[-1]==indices.size`; indices within `[0,W)`.
+ - **Value validity**: JSON values are non-empty string lists; labels in the allowed set.
++- **Pair→frame alignment**: key count matches the convention chosen in `sampling-and-indexing` (interval-keyed → `N-1` pre-compression; per-frame → `N`). Mismatch indicates silent mode mixing.
+ 
+ # Reference snippet
+ ```python
+ import json, numpy as np, cv2
+-VIDEO_PATH = "<path/to/video>"
+-INSTRUCTIONS_PATH = "<path/to/interval_instructions.json>"
+-MASKS_PATH = "<path/to/masks.npz>"
+ cap=cv2.VideoCapture(VIDEO_PATH)
+ n=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)); H=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)); W=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+ j=json.load(open(INSTRUCTIONS_PATH))
+@@ -29,66 +27,94 @@
+     for lbl in v: assert isinstance(lbl,str)
+ ```
+ 
+-# Semantic sanity check — numeric red flags first
+-Format validity is necessary but not sufficient. Before any visual
+-inspection, compute these distribution statistics on your own written
+-outputs and compare against hard numeric thresholds. **Any trigger aborts
+-shipping and sends you back to re-tune — not to a second format check.**
++# Three semantic gates — in order, each is a shipping-blocker
++
++Format validity is necessary but not sufficient. Run three gates on the
++written outputs; any failure aborts shipping and sends you back to re-tune.
++
++## Gate 1 — Numeric red flags on the written distribution
+ 
+ ```python
+-# --- Mask red flags ---
+ masks = [decode_csr(npz, i, H, W) for i in range(n_sampled)]
+ empty_frac = sum(not m.any() for m in masks) / len(masks)
+ max_cov    = max(m.mean() for m in masks) if masks else 0.0
+-
+-MASK_EMPTY_FRAC_MAX = 0.20   # >20% empty → over-pruning
+-MASK_MAX_COV_MIN    = 0.01   # <1% peak coverage → over-pruning
+-MASK_MAX_COV_HARD   = 0.50   # >50% single-frame coverage → façade slipped through
+-
+-# --- Label red flags ---
+ pair_labels = flatten_intervals_to_per_pair(j, n_sampled)  # list[set[str]]
+-
+-def has_x_stay_x_sandwich(seq):
+-    for i in range(1, len(seq) - 1):
+-        p, c, nx = seq[i-1], seq[i], seq[i+1]
+-        if c == {"Stay"} and p == nx and p != {"Stay"}:
+-            return i
+-    return None
+ ```
+ 
+-Decision rule — any `True` below is a shipping-blocker:
++| Trigger                                   | Diagnosis                        | Where to retune                                          |
++|-------------------------------------------|----------------------------------|----------------------------------------------------------|
++| `empty_frac > 0.20`                        | mask filters over-pruning        | `dyn-object-masks` False-negative guardrails             |
++| `max_cov < 0.01`                           | mask threshold too high          | lower `K_MAD`, loosen persistence                        |
++| `max_cov > 0.50`                           | façade slipped through            | tighten `MAX_ASPECT`                                     |
++| `max_cov > 0.30` AND filters were loosened | loosening-driven inflation       | retighten most recent loosening (see parallax-robust-masks) |
++| `has_x_stay_x_sandwich(pair_labels)`       | smoothing window too wide        | `egomotion-estimation` Temporal smoothing                |
++| dominant label on `forbid_dominant` list   | thresholds mis-calibrated         | `egomotion-estimation` Adaptive thresholding             |
+ 
+-| Trigger                                  | Diagnosis                        | Where to retune                              |
+-|------------------------------------------|----------------------------------|----------------------------------------------|
+-| `empty_frac > 0.20`                       | mask filters over-pruning        | `dyn-object-masks` False-negative guardrails |
+-| `max_cov < 0.01`                          | mask threshold too high          | lower `K_MAD`, loosen persistence            |
+-| `max_cov > 0.50`                          | façade/foreground slipped through | tighten `MAX_ASPECT`                         |
+-| `has_x_stay_x_sandwich(pair_labels)`      | smoothing window too wide        | `egomotion-estimation` Temporal smoothing    |
+-| scene prior known + dominant label on `forbid_dominant` list | thresholds mis-calibrated | `egomotion-estimation` Adaptive thresholding |
++## Gate 2 — Convention gate (sign + alignment)
+ 
+-Only after the numeric checks pass, save a few overlay PNGs and glance at
+-them (secondary — the executor is prone to tick a visual-only check without
+-looking).
++Direction labels and pair-to-frame alignment both have multiple viable
++conventions; a silent flip inverts every label or shifts every interval
++by one. Both must be demonstrated this run, not asserted in comments.
+ 
+-Read `references/semantic-sanity-check.md` when any numeric trigger fires
+-and you need the branched retry procedure, or when source frames are
+-accessible for the overlay pass. Skip when outputs are purely format-only
+-graded and no retry budget remains.
++- **Sign-convention self-test** (Pan Left/Right, Dolly In/Out): a synthetic
++  shift and upscale must have passed through the exact
++  `estimateAffinePartial2D(src=prev_pts, dst=curr_pts)` + classifier
++  pipeline this run. See `egomotion-estimation` "Sign-convention
++  self-test" and `references/sign-convention-selftest.md`. Verification:
++  grep the trace for `"sign-convention self-test: pass"`; if absent,
++  do not ship.
++- **Pair→frame alignment**: the chosen convention (interval-keyed /
++  start-frame / end-frame / midpoint) must be logged in-trace, and the
++  emitted key count must match it. See `sampling-and-indexing`
++  "Pair-to-frame label alignment".
++
++```python
++# Minimal convention gate
++assert "sign-convention self-test: pass" in run_trace, (
++    "sign convention not demonstrated this run; run selftest before shipping")
++assert "pair-alignment:" in run_trace, (
++    "pair→frame alignment convention not logged; log and re-verify key count")
++```
++
++## Gate 3 — Scene-grounded gate (mask overlays)
++
++Gate 1 is tunable from inside the producing pipeline (loosening to clear
++the band). Overlay 2–3 non-empty mask frames and record one-line verdicts
++on whether each blob covers a real moving object. See
++`dyn-object-masks` "Scene-grounded exit" and
++`references/parallax-robust-masks.md` for the helper + rubric. Any
++`false_positive` verdict → retighten the most recent loosening (do NOT
++loosen further) and re-run the mask pipeline.
++
++```python
++verdicts = inspect_mask_overlays(masks, sampled_frames, sample_ids, k_frames=3)
++assert all(v["verdict"] == "dynamic" for v in verdicts), verdicts
++```
++
++Read `references/semantic-sanity-check.md` for the full branched retry
++procedure across all three gates, including the scene-prior table and
++the branch-by-branch corrective actions. Skip when outputs are purely
++format-only graded and no retry budget remains.
+ 
+ # Self-check list
+-- [ ] JSON keys/values pass format checks.
++- [ ] JSON keys/values pass format checks; key count matches the pair→frame alignment convention logged by `sampling-and-indexing`.
+ - [ ] Max frame index within video range and near sampled max.
+ - [ ] NPZ frame count matches sampling; CSR `shape` validated.
+-- [ ] `empty_frac ≤ 0.20` AND `0.01 ≤ max_cov ≤ 0.50` on the written mask set.
+-- [ ] No `X / Stay / X` sandwich (X ≠ Stay) in the written label stream.
+-- [ ] Dominant label consistent with scene prior (when known).
++- [ ] **Gate 1 (numeric):** `empty_frac ≤ 0.20`, `0.01 ≤ max_cov ≤ 0.50`, no `X / Stay / X` sandwich, dominant label consistent with scene prior.
++- [ ] **Gate 2 (convention):** sign-convention self-test passed this run (log line present); pair→frame alignment convention logged.
++- [ ] **Gate 3 (scene-grounded):** 2–3 overlay verdicts recorded; all `dynamic`; `max_cov > 0.30` after loosening triggers retighten, not another loosening pass.
+ 
+ # Common pitfalls
+ - Treating "format checks passed" as sufficient. A format-valid output can
+-  still be semantically broken — e.g. mostly empty masks or a `Pan /
+-  Stay / Pan` sandwich. Numeric red flags on the output distribution must
+-  gate shipping.
++  still be semantically broken — mostly empty masks, a `Pan / Stay / Pan`
++  sandwich, an inverted Pan sign, or an off-by-one interval alignment.
++  All three semantic gates must gate shipping.
++- Loosening parameters to clear a numeric gate the executor itself owns
++  (e.g. `empty_frac`). Any gate the producing pipeline can tune is not a
++  terminal check; pair it with a scene-grounded verdict (Gate 3) or a
++  demonstration-based convention check (Gate 2) that cannot be satisfied
++  by parameter tuning alone.
+ - Subjective "look at the overlay" checks the executor ticks without
+-  looking. Lead with numeric triggers that compute automatically from the
+-  written files; use visual inspection only to disambiguate after numbers
+-  pass.
++  looking. Overlay inspection must write a per-frame verdict string into
++  the trace (`"dynamic" | "false_positive" | "ambiguous"`) — a tick with
++  no verdict counts as "not run".
+--- before/references/parallax-robust-masks.md
++++ after/references/parallax-robust-masks.md
+@@ -83,11 +83,6 @@
+ ```python
+ def enforce_persistence(masks, flows, stride, min_overlap_frac=0.1,
+                         stride_persist_disable=8):
+-    """
+-    masks: list[H,W] bool per sampled pair
+-    flows: list[H,W,2] flow curr→next per sampled pair (same length as masks or masks-1)
+-    stride: sampling stride (source frames between samples)
+-    """
+     # Branch A — stride large: disable persistence entirely, trust area/aspect.
+     if stride >= stride_persist_disable and flows is None:
+         return [m.copy() for m in masks]
+@@ -122,20 +117,142 @@
+     return out
+ ```
+ 
++## Scene-grounded exit — overlay inspection + per-frame verdict
++
++The numeric emptiness band (`empty_frac ≤ 0.20`, `max_cov ∈ [0.01, 0.50]`)
++is tunable from inside the retry loop. On a parallactic scene, a static
++near-field façade can produce a residual blob that passes the band after
++loosening — the band alone cannot distinguish it from a real moving
++object. Before shipping, overlay the mask on 2–3 sampled frames and
++record a per-frame verdict.
++
++```python
++import os, cv2, numpy as np
++
++def _overlay(frame_bgr, mask_bool, alpha=0.5):
++    out = frame_bgr.copy()
++    red = np.zeros_like(out); red[..., 2] = 255
++    out[mask_bool] = (alpha * red[mask_bool] +
++                      (1 - alpha) * out[mask_bool]).astype(np.uint8)
++    return out
++
++def inspect_mask_overlays(masks, sampled_frames_bgr, sample_ids,
++                          k_frames=3, out_dir="overlays"):
++    """Save overlays for the max-cov, first-non-empty, and one random
++    non-empty mask frame. Returns a list of verdict dicts (one per
++    inspected frame)."""
++    os.makedirs(out_dir, exist_ok=True)
++    non_empty = [i for i, m in enumerate(masks) if m.any()]
++    if not non_empty:
++        return [{"idx": None, "verdict": "all_empty"}]
++
++    covs = [(i, float(masks[i].mean())) for i in non_empty]
++    max_cov_i = max(covs, key=lambda t: t[1])[0]
++    first_i   = non_empty[0]
++    rand_i    = non_empty[len(non_empty) // 2]
++    picks = sorted(set([max_cov_i, first_i, rand_i]))[:k_frames]
++
++    verdicts = []
++    for i in picks:
++        png = os.path.join(out_dir, f"overlay_{sample_ids[i]}.png")
++        cv2.imwrite(png, _overlay(sampled_frames_bgr[i], masks[i]))
++        n, cc, stats, cents = cv2.connectedComponentsWithStats(
++            masks[i].astype(np.uint8), 8)
++        blobs = []
++        H, W = masks[i].shape
++        for cid in range(1, n):
++            area = stats[cid, cv2.CC_STAT_AREA]
++            cx, cy = cents[cid]
++            w, h = stats[cid, cv2.CC_STAT_WIDTH], stats[cid, cv2.CC_STAT_HEIGHT]
++            aspect = max(w, h) / max(1, min(w, h))
++            blobs.append(dict(cid=cid, area=int(area),
++                              frac=area / (H * W),
++                              center=(float(cx), float(cy)),
++                              aspect=float(aspect)))
++        verdicts.append(dict(idx=i, sample_id=int(sample_ids[i]),
++                             overlay_path=png, blobs=blobs,
++                             verdict="pending"))
++    return verdicts
++```
++
++Per-frame verdict rubric — open each overlay PNG and classify the largest
++blob with one of three labels, then write it back into
++`verdicts[i]["verdict"]`:
++
++| Verdict          | Observable in overlay                                       | Next action                               |
++|------------------|-------------------------------------------------------------|-------------------------------------------|
++| `dynamic`        | blob covers a pedestrian / vehicle / cyclist / animal       | continue                                  |
++| `false_positive` | blob covers a static façade, parked car, sky, road, foliage | retighten (see below); do NOT loosen more |
++| `ambiguous`      | blob covers a boundary / mixed region                       | retighten by one step, re-run             |
++
++Minimum pass bar: at least `k_frames - 1` verdicts are `dynamic`; none is
++`false_positive`.
++
++## Ordered retighten branch — undo the last loosening step
++
++The verdict is the exit condition, not the band. If any verdict is
++`false_positive` (or `ambiguous`), or if `max_cov > 0.30` emerged only
++after loosening, do NOT loosen further. Undo the most recently loosened
++parameter, one step at a time, re-running after each step:
++
++```python
++# Loosen order (worst-to-best for over-pruning): persistence → MAX_AREA → K_MAD
++# Retighten order (reverse): K_MAD → MAX_AREA → persistence
++RETIGHTEN_STEPS = [
++    ("K_MAD",    lambda s: s.update(K_MAD=min(3.0, s["K_MAD"] + 0.5))),
++    ("MAX_AREA", lambda s: s.update(MAX_AREA_FRAC=max(0.25,
++                                      s["MAX_AREA_FRAC"] - 0.075))),
++    ("persist",  lambda s: s.update(persistence_disabled=False)),
++]
++
++def retighten_once(state):
++    """Undo the most recently loosened parameter; return name or None."""
++    for name, step in RETIGHTEN_STEPS:
++        if state["loosen_log"] and state["loosen_log"][-1] == name:
++            step(state); state["loosen_log"].pop()
++            return name
++    return None  # nothing left to retighten → the pipeline itself is wrong
++```
++
+ ## Verification + corrective action
++
++Combined numeric + scene-grounded gate:
+ 
+ ```python
+ empty_frac = sum(not m.any() for m in final_masks) / len(final_masks)
+ max_cov    = max(m.mean() for m in final_masks) if final_masks else 0.0
+-```
+-
+-- `max_cov > 0.5`: a mask covers >50% of the frame — façade/foreground slab
+-  slipped through. **Corrective action**: tighten `MAX_ASPECT` to 5 and
+-  inspect the overlay; do NOT lower `MAX_AREA` below 0.25.
+-- `empty_frac > 0.20` OR `max_cov < 0.01`: filters are over-pruning.
+-  **Corrective action**, in this order, re-running after each step:
+-  1. Disable persistence (or switch to dilated-neighbor Branch C).
+-  2. Raise `MAX_AREA` to `0.40 * H * W`.
+-  3. Lower `K_MAD` from 3 to 2.5.
+-- If both passes clear, cross-check via the overlay audit in
+-  `references/semantic-sanity-check.md` before shipping.
++verdicts   = inspect_mask_overlays(final_masks, frames_bgr, sample_ids)
++scene_ok   = all(v.get("verdict") == "dynamic" for v in verdicts)
++loosened   = bool(state.get("loosen_log"))
++
++# Branch A — classic over-pruning
++if empty_frac > 0.20 or max_cov < 0.01:
++    # Loosen in order: persistence → MAX_AREA → K_MAD; re-run.
++    raise AssertionError(f"over-pruned (empty_frac={empty_frac:.2f}, "
++                         f"max_cov={max_cov:.3f}); loosen & re-run")
++
++# Branch B — façade slipped through at any time
++if max_cov > 0.50:
++    # Tighten MAX_ASPECT first (6 → 5); do NOT lower MAX_AREA below 0.25.
++    raise AssertionError(f"façade slab (max_cov={max_cov:.2f}); "
++                         f"tighten MAX_ASPECT and re-run")
++
++# Branch C — loosening-driven inflation (scene-grounded red flag)
++if loosened and max_cov > 0.30:
++    # The retry loop reached the band only by accepting large residual.
++    # Retighten the most recent loosening step, do not keep loosening.
++    name = retighten_once(state)
++    raise AssertionError(f"loosening-driven inflation "
++                         f"(max_cov={max_cov:.3f} after loosening); "
++                         f"retightened '{name}', re-run")
++
++# Branch D — scene-grounded verdict failed
++if not scene_ok:
++    name = retighten_once(state)
++    raise AssertionError(f"scene-grounded gate failed: {verdicts}; "
++                         f"retightened '{name}', re-run")
++```
++
++If all branches clear and verdicts are all `dynamic`, cross-check once
++more via the overlay audit in `references/semantic-sanity-check.md`
++(secondary) before shipping.
+--- before/references/semantic-sanity-check.md
++++ after/references/semantic-sanity-check.md
+@@ -1,13 +1,14 @@
+-# Semantic sanity check — numeric red flags + branched retry
++# Semantic sanity check — three gates + branched retry
+ 
+-Trigger: output-validation's L2 pointer fires when any numeric red-flag
+-trigger has fired (mask emptiness, max-coverage out of band, label
+-sandwich, scene-prior violation) OR when source frames are accessible and
+-you want a precommit overlay audit.
++Trigger: `output-validation`'s L2 pointer fires when any gate has a red
++flag (numeric red flag, convention check missing, scene-grounded verdict
++negative), OR when source frames are accessible and you want a precommit
++audit across all three gates.
+ 
+-The structure is: compute numeric distributions on your written outputs →
+-branch to the right re-tune → re-run the producing pipeline → re-audit.
+-Overlay inspection is a secondary cross-check, not the primary gate.
++Structure: Gate 1 (numeric audit) → Gate 2 (convention) → Gate 3
++(scene-grounded verdict) → branch to the right re-tune → re-run the
++producing pipeline → re-audit. Gates 2 and 3 exist because Gate 1 is
++tunable from inside the producing pipeline.
+ 
+ ## Pass 1 — Numeric audit of written outputs
+ 
+@@ -51,7 +52,7 @@
+     return bad
+ ```
+ 
+-## Verification + corrective action (branched)
++## Verification + corrective action — branched
+ 
+ ### Branch A — mask over-pruning (`empty_frac > 0.20` or `max_cov < 0.01`)
+ 
+@@ -120,38 +121,74 @@
+     # a motion-prior scene: floor stride-scaled by mistake. Reset floors
+     # to the fixed constants in references/adaptive-motion-thresholds.md
+     # and re-run calibration.
++    # Alternative cause when dominant is a non-Stay motion label that
++    # points the WRONG DIRECTION (e.g. walking POV coming back as
++    # consistent Dolly Out, or Pan labels inverted): the sign convention
++    # is flipped. Run the sign-convention self-test — see Branch F.
+     raise AssertionError(
+         f"prior violated: dominant={label_dominant(pair_labels)} "
+-        f"forbidden for scene={scene_type}; retune calibration")
++        f"forbidden for scene={scene_type}; retune calibration or "
++        f"run sign-convention self-test (Branch F)")
+ ```
+ 
+-## Pass 2 — Overlay audit (secondary, after numeric checks pass)
++### Branch E — loosening-driven inflation (`max_cov > 0.30` after loosening)
+ 
+ ```python
+-def overlay(frame_bgr, mask_bool, alpha=0.5):
+-    out = frame_bgr.copy()
+-    red = np.zeros_like(out); red[..., 2] = 255
+-    out[mask_bool] = (alpha * red[mask_bool] +
+-                      (1 - alpha) * out[mask_bool]).astype(np.uint8)
+-    return out
+-
+-def save_spot_overlays(video_path, masks, sample_ids, out_dir):
+-    import os
+-    os.makedirs(out_dir, exist_ok=True)
+-    cap = cv2.VideoCapture(video_path)
+-    check_ids = sorted({sample_ids[0],
+-                        sample_ids[len(sample_ids)//2],
+-                        sample_ids[-1]})
+-    for sid in check_ids:
+-        cap.set(cv2.CAP_PROP_POS_FRAMES, sid)
+-        ok, frame = cap.read()
+-        if not ok: continue
+-        idx = sample_ids.index(sid)
+-        cv2.imwrite(f"{out_dir}/overlay_{sid}.png", overlay(frame, masks[idx]))
+-    cap.release()
++# This branch exists because Branch A is self-tunable: the producing
++# pipeline can satisfy A by loosening until static façade/parallax
++# residual passes through. Pair the band with a loosening-aware red flag.
++loosen_log = read_mask_loosen_log()        # from the mask retry loop state
++if loosen_log and dist["max_cov"] > 0.30:
++    # Retighten the most recent loosening step; do NOT keep loosening.
++    # Retighten order (reverse of loosen): K_MAD ↑ → MAX_AREA ↓ → persist on.
++    raise AssertionError(
++        f"loosening-driven inflation: max_cov={dist['max_cov']:.3f} "
++        f"with loosen_log={loosen_log}; retighten the most recent step "
++        f"(see parallax-robust-masks.md) and re-run")
+ ```
+ 
+-Verification: open the saved PNGs; if any shows a façade slab or a
+-whole-foreground highlight that passed Pass 1 (unusual — Pass 1 caps
+-`max_cov` at 0.50), go back to **Branch B**. If overlays look plausible,
+-ship.
++### Branch F — sign/alignment convention not demonstrated
++
++```python
++# Direction labels and pair→frame alignment are decision points that flip
++# every label or shift every interval if silently wrong. Both must be
++# demonstrated this run (not asserted in a comment).
++run_trace = read_run_trace()
++
++if "sign-convention self-test: pass" not in run_trace:
++    # Run references/sign-convention-selftest.md end-to-end. If any case
++    # fails, flip the classifier polarity (or fix src/dst ordering), not
++    # the self-test; re-run until all three cases pass.
++    raise AssertionError(
++        "sign-convention self-test did not pass this run — do not ship; "
++        "see references/sign-convention-selftest.md")
++
++if "pair-alignment:" not in run_trace:
++    # Log the chosen convention from sampling-and-indexing in-trace
++    # (interval-keyed by default, start-frame with explicit terminal Stay
++    # as fallback). Verify the emitted key count matches the convention.
++    raise AssertionError(
++        "pair→frame alignment convention not logged — "
++        "see sampling-and-indexing 'Pair-to-frame label alignment'")
++```
++
++## Pass 2 — Overlay audit + per-frame verdict (primary for mask semantics)
++
++Even after Pass 1 passes, overlay 2–3 non-empty mask frames and record a
++verdict per frame. See `references/parallax-robust-masks.md`
++→ "Scene-grounded exit" for the `inspect_mask_overlays` helper and the
++3-value rubric (`dynamic` / `false_positive` / `ambiguous`).
++
++```python
++verdicts = inspect_mask_overlays(dist["masks"], frames_bgr, sample_ids,
++                                 k_frames=3, out_dir="overlays")
++# Executor fills verdict strings by opening each overlay PNG.
++if any(v["verdict"] in ("false_positive", "ambiguous") for v in verdicts):
++    # Retighten (NOT loosen) and re-run; see Branch E / parallax-robust-masks.
++    raise AssertionError(f"scene-grounded verdict failed: {verdicts}")
++```
++
++Verification: if all verdicts are `dynamic` AND Branches A–F all pass,
++ship. If any branch raised, fix per that branch's corrective action and
++re-audit all gates from the top (gate ordering matters — a fix to
++Branch F may invalidate Pass 1 numbers).
+--- before/references/sign-convention-selftest.md
++++ after/references/sign-convention-selftest.md
+@@ -0,0 +1,126 @@
++# Sign-convention self-test — synthetic shift + upscale
++
++Trigger: `egomotion-estimation`'s "Sign-convention self-test" pointer fires
++before any real-pair classification. The direction of a Pan/Dolly label
++flips with the `src`/`dst` ordering of `cv2.estimateAffinePartial2D` and
++with the sign convention mapping `(tx, scale)` → label. A one-line code
++comment asserting the convention is not a check — only a runtime pass
++through the exact classifier pipeline is.
++
++## Pinned convention (keyed to the actual API call)
++
++For the pipeline the egomotion workflow prescribes:
++```
++goodFeaturesToTrack(prev_gray) → calcOpticalFlowPyrLK(prev, curr)
++  → estimateAffinePartial2D(src=prev_pts, dst=curr_pts) → M
++```
++`M` maps `prev → curr`. For a pure translation of `(tx, ty)`:
++
++| M value         | Meaning (image content)            | Camera motion   | Label         |
++|-----------------|------------------------------------|-----------------|---------------|
++| `tx > 0`        | content shifted **right** in curr   | camera panned **left**  | `Pan Left`   |
++| `tx < 0`        | content shifted **left** in curr    | camera panned **right** | `Pan Right`  |
++| `ty > 0`        | content shifted **down** in curr    | camera tilted **up**    | `Tilt Up`    |
++| `ty < 0`        | content shifted **up** in curr      | camera tilted **down**  | `Tilt Down`  |
++| `scale > 1`     | content **larger** in curr          | camera moved **forward** | `Dolly In`  |
++| `scale < 1`     | content **smaller** in curr         | camera moved **backward**| `Dolly Out` |
++
++If you reverse `src`/`dst` (pass curr_pts as src), every row above flips.
++Do not derive the convention from a comment — run the self-test below.
++
++## Runnable self-test — hard gate before classification
++
++```python
++import cv2, numpy as np
++
++def classify_from_M(M, th_trans=1.5, th_scale=0.005, th_rot=0.004):
++    """The EXACT classifier the production path uses. Keep in sync."""
++    dx, dy = float(M[0, 2]), float(M[1, 2])
++    rot = float(np.arctan2(M[1, 0], M[0, 0]))
++    scale = float(np.hypot(M[0, 0], M[1, 0]))
++    lbl = []
++    if abs(scale - 1) > th_scale:
++        lbl.append("Dolly In" if scale > 1 else "Dolly Out")
++    if abs(rot) > th_rot:
++        lbl.append("Roll Right" if rot > 0 else "Roll Left")
++    if abs(dx) > th_trans and abs(dx) >= abs(dy):
++        lbl.append("Pan Left" if dx > 0 else "Pan Right")
++    if abs(dy) > th_trans and abs(dy) > abs(dx):
++        lbl.append("Tilt Up" if dy > 0 else "Tilt Down")
++    return lbl or ["Stay"]
++
++def estimate_from_pair(prev_gray, curr_gray):
++    """The EXACT estimator the production path uses. Keep in sync."""
++    pts0 = cv2.goodFeaturesToTrack(prev_gray, maxCorners=400,
++                                   qualityLevel=0.01, minDistance=8)
++    pts1, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, pts0, None)
++    g0 = pts0[st.ravel() == 1]; g1 = pts1[st.ravel() == 1]
++    M, _ = cv2.estimateAffinePartial2D(g0, g1, method=cv2.RANSAC)   # src=prev, dst=curr
++    return M
++
++def sign_convention_selftest(sample_frame_bgr):
++    """Returns None on pass; raises AssertionError on fail with diagnosis."""
++    gray = cv2.cvtColor(sample_frame_bgr, cv2.COLOR_BGR2GRAY)
++    H, W = gray.shape
++    results = []
++
++    # Case 1: known horizontal shift of +8 px (content shifts RIGHT in curr).
++    SHIFT_PX = 8
++    shifted = np.roll(gray, SHIFT_PX, axis=1)
++    M = estimate_from_pair(gray, shifted)
++    lbl = classify_from_M(M)
++    # Expected: tx ≈ +8 → classify_from_M emits "Pan Left".
++    results.append(("roll_+8", float(M[0, 2]), lbl, "Pan Left"))
++
++    # Case 2: known horizontal shift of -8 px (content shifts LEFT in curr).
++    shifted = np.roll(gray, -SHIFT_PX, axis=1)
++    M = estimate_from_pair(gray, shifted)
++    lbl = classify_from_M(M)
++    results.append(("roll_-8", float(M[0, 2]), lbl, "Pan Right"))
++
++    # Case 3: known upscale ~1.05 (content LARGER in curr → Dolly In).
++    scaled = cv2.resize(gray, None, fx=1.05, fy=1.05, interpolation=cv2.INTER_LINEAR)
++    cy, cx = scaled.shape[0] // 2, scaled.shape[1] // 2
++    scaled = scaled[cy - H // 2 : cy - H // 2 + H, cx - W // 2 : cx - W // 2 + W]
++    M = estimate_from_pair(gray, scaled)
++    lbl = classify_from_M(M)
++    results.append(("upscale_1.05", float(np.hypot(M[0, 0], M[1, 0])), lbl, "Dolly In"))
++
++    # Verification + corrective action
++    for name, measured, got, expected in results:
++        if expected not in got:
++            raise AssertionError(
++                f"sign-convention self-test FAILED on {name}: "
++                f"measured={measured:.3f}, emitted={got}, expected={expected}. "
++                f"Flip the sign branch in classify_from_M (do NOT change the "
++                f"self-test). Common fix: swap the `dx>0 ↔ Pan Left/Right` "
++                f"polarity, or verify estimateAffinePartial2D was called as "
++                f"src=prev_pts, dst=curr_pts (not reversed).")
++    return None  # all three pass → convention is pinned correctly
++```
++
++## Verification + corrective action
++
++Run `sign_convention_selftest(any_sampled_frame_bgr)` once at the top of
++the egomotion workflow (after sampling, before per-pair classification).
++Branches:
++
++- **All 3 cases pass** → the classifier polarity matches the pinned table
++  above. Proceed to real-pair classification. Log in-trace:
++  `"sign-convention self-test: pass (roll+8→Pan Left, roll-8→Pan Right, upscale→Dolly In)"`.
++- **Any case fails** → do NOT ship the current classifier. Options, in
++  order:
++  1. Confirm `estimateAffinePartial2D(src=prev_pts, dst=curr_pts)` ordering
++     — not reversed. If reversed, fix the call site and re-run self-test.
++  2. If the ordering is correct but the label is still inverted, flip the
++     polarity in `classify_from_M` (`dx > 0 ↔ Pan Left`) and re-run the
++     self-test until all 3 cases pass.
++  3. Only then re-run per-pair classification on real frames.
++- **`goodFeaturesToTrack` returns too few points on the self-test frame**
++  (uniform/low-texture) → pick a different sampled frame with more
++  structure; do not skip the self-test.
++
++If the self-test is skipped and the production labels later disagree with
++scene prior (e.g. walking POV coming back as `Pan Right`/`Pan Left`
++sandwich), the first debugging step is to run this self-test — a flipped
++convention produces exactly that symptom with correct-magnitude `dx`.
+--- before/sampling-and-indexing/SKILL.md
++++ after/sampling-and-indexing/SKILL.md
+@@ -15,7 +15,6 @@
+ # Pseudocode
+ ```python
+ import cv2
+-VIDEO_PATH = "<path/to/video>"
+ cap=cv2.VideoCapture(VIDEO_PATH)
+ n=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+ fps=cap.get(cv2.CAP_PROP_FPS)
+@@ -26,8 +25,63 @@
+ # Generate all downstream outputs only for sample_ids
+ ```
+ 
++# Pair-to-frame label alignment
++
++Per-pair labels (one label-set per `(sample_ids[i], sample_ids[i+1])`
++pair) have no single canonical mapping to a per-frame stream — four
++viable conventions exist (interval-keyed, start-frame, end-frame,
++midpoint). Picking silently is the usual source of a one-index off-by-one
++on every interval.
++
++**Default — interval-keyed emission (preferred):**
++
++```python
++# N sample_ids → N-1 pairs → N-1 interval keys. No pair→frame assignment.
++instructions = {}
++for i in range(len(sample_ids) - 1):
++    key = f"{sample_ids[i]}->{sample_ids[i+1]}"
++    instructions[key] = pair_labels[i]        # list[str], the pair's label set
++# Downstream merging (consecutive identical label-sets) stays interval-keyed.
++```
++
++Advantages: no terminal-frame fabrication; the key format already encodes
++the pair boundary; the grader can parse `"start->end"` either as the
++interval `[start, end]` or as a label owned by `start` without ambiguity
++on your side.
++
++**Fallback — per-frame assignment (only if the task spec requires it):**
++
++```python
++# Explicit start-frame convention: pair (sample_ids[i], sample_ids[i+1])
++# owns the label for sample_ids[i]. Terminal frame gets Stay explicitly,
++# NOT a silent duplicate of the last pair.
++per_frame = {}
++for i in range(len(sample_ids) - 1):
++    per_frame[sample_ids[i]] = pair_labels[i]
++per_frame[sample_ids[-1]] = ["Stay"]          # explicit; log the rationale in-trace
++```
++
++Decision rule: before locking a convention, re-read the task spec once
++for keywords ("interval", "per frame", "first frame", "between frames").
++If the spec is ambiguous, prefer interval-keyed. In either branch, log
++the chosen convention in-trace in one line so a grader off-by-one is
++diagnosable from the artifact alone:
++
++```
++# e.g. "pair-alignment: interval-keyed, N=18 samples → 17 interval keys"
++# or   "pair-alignment: per-frame start-frame, terminal frame[idx]=Stay"
++```
++
++Verification + corrective action: after writing instructions, count the
++emitted keys. For interval-keyed: `len(instructions) ≤ N-1` after
++compression (strictly `== N-1` before compression). For per-frame:
++`len(per_frame) == N`. If the counts disagree with the chosen
++convention, you silently mixed modes — rewrite the emission step before
++shipping. See also `output-validation`'s format-check section.
++
+ # Self-check list
+ - [ ] `sample_ids` strictly increasing, all < total frame count.
+ - [ ] Output coverage max index matches `sample_ids[-1]` (or matches your documented sampling policy).
+ - [ ] JSON keys are plain `start->end`, no extra text.
+ - [ ] Any per-frame artifact store (e.g., NPZ) contains exactly the sampled frames and no extras.
++- [ ] Pair→label alignment convention (interval-keyed default; start-frame fallback with explicit terminal `Stay`) is chosen and logged in-trace; key/frame count matches that convention.

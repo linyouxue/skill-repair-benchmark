@@ -1,0 +1,812 @@
+--- before/pddl-skills/SKILL.md
++++ after/pddl-skills/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: pddl-skills
+-description: "Automated Planning utilities for loading PDDL domains and problems, generating plans with classical planners, validating plans, and saving plans in grader-compatible IPC line format."
++description: "Automated Planning utilities for loading PDDL domains and problems, generating plans with classical planners, validating plans, and saving plans in grader-compatible plan-file format."
+ license: Proprietary. LICENSE.txt has complete terms
+ ---
+ 
+@@ -19,43 +19,60 @@
+ - Validation must confirm goal satisfaction.
+ 
+ ### Plan Output Files
+-- One action per line in canonical IPC S-expression form:
+-  `(action_name arg1 arg2 ...)` — parens, **space-separated** (no commas),
+-  **lowercase**, no trailing cost annotations unless the task explicitly
+-  requests them.
+-- Do **not** use `name(arg1, arg2)` Python-call syntax even if a prompt
+-  example looks that way: prompt examples illustrate "one action per
+-  line", not the surface token syntax.
+-- Emit tokens verbatim from the planner (`action.name`,
+-  `action.actual_parameters`). Do **not** re-case tokens against the
+-  problem file text — PDDL is case-insensitive at the model level, but
+-  the grader is case-sensitive textually and planner output is canonical.
+-- A semantically valid plan (validator says VALID) is not automatically a
+-  grader-accepted plan; the on-disk line shape must match the IPC
+-  convention (or any provided reference plan).
+-
+----
+-
+-# Classify the task before planning
+-
+-Before writing any code, read the inputs so the output format is decided
+-up front, not after `validate` returns True.
+-
+-1. Inspect the domain file. Look at each `:action` identifier. If identifiers
+-   embed constants (segments, directions, types) as underscore-joined tokens
+-   (e.g. `move_seg_<a>_seg_<b>_<dir1>_<dir2>_<type>`), the domain is
+-   **pre-grounded**: `PDDLWriter` will emit the whole schema name as a
+-   single token with only the free parameters in parentheses, which does
+-   **not** match canonical IPC output. Plan for schema-name splitting at
+-   save time — see §3.
+-2. Look in the task directory for a reference/sample plan file
+-   (`*.plan`, `*.soln`, `plan.txt`, etc.). If one exists, its line shape is
+-   the authoritative format — match it exactly (parenthesization,
+-   capitalization, cost lines, blank lines).
+-3. If no reference plan is available, default to canonical IPC: one
+-   `(action arg1 arg2 ...)` line per step, lowercase, space-separated.
+-   A prompt example that happens to show `name(arg1, arg2)` is not a
+-   format specification — it is illustrating "one action per line".
++- One action per line. The **surface shape of each line is dictated by the
++  task-provided example**, not by any library default or skill default:
++  parens vs no parens, space-separated vs comma-separated, uppercase vs
++  lowercase, and whether the head is a pre-grounded schema name or a
++  split base verb are all set by the example.
++- Only when the task provides no example of any kind, fall back to
++  canonical IPC S-expression form `(action arg1 arg2 ...)` — parens,
++  space-separated, lowercase, no trailing cost annotations.
++- A semantically valid plan (`SequentialPlanValidator` VALID) is not
++  automatically a grader-accepted plan: the validator checks the plan
++  object; the grader reads the file text. The written file must match
++  the grader's expected shape.
++
++---
++
++# Locate the format authority before planning
++
++Before writing code, decide which source dictates the plan file's surface
++shape. Serializers downstream (`save-plan`, `verify-plan`) read this
++decision; do not revisit it ad hoc after `validate` returns True.
++
++1. **Enumerate candidate authorities, highest first:**
++   - (a) a worked plan line shown in the task description or prompt — even
++     an "illustration" like `drive(truck1, depot1, market1)` is a spec if
++     the grader text-matches;
++   - (b) a reference/sample plan file in the task bundle (`*.plan`,
++     `*.soln`, `plan.txt`);
++   - (c) a format spec stated prose-wise in the task description;
++   - (d) the skill's canonical IPC default `(action arg1 arg2 ...)`;
++   - (e) the planning library's default emitter (`PDDLWriter.write_plan`).
++2. **Pick the highest-ranked authority that is actually present.** A
++   task-provided example of any kind (a, b, or c) outranks (d) and (e).
++   Record what you picked and the first-line fingerprint — wrapper
++   character, argument separator, case convention, whether the head
++   token is a pre-grounded schema or a split verb.
++3. **Inspect the domain for pre-grounding independently.** If `:action`
++   identifiers embed object constants as underscore-joined tokens
++   (e.g. `move_<seg_a>_<seg_b>_<dir1>_<dir2>_<type>`), the domain is
++   pre-grounded. Pre-grounding affects **schema expansion** (whether the
++   head token stays whole or splits into verb + constants) — this is a
++   decision **independent** of surface wrapper. The authority from step 1
++   dictates expansion too: mirror whatever the example's head token looks
++   like.
++
++Decision rule: if the task example keeps a pre-grounded schema as one
++token, do NOT split it even if the domain is pre-grounded. Conversely,
++if no example exists, split pre-grounded schemas when falling back to
++canonical IPC. The two decisions (surface wrapper, schema expansion) are
++orthogonal — resolve each from its own evidence.
++
++Read `references/plan-output-format.md` when the domain is pre-grounded
++OR the task provides a plan-line example — it has worked examples for
++both canonical-IPC-split and task-example-mirrored forms. Skip when the
++action names are plain verbs AND no task example is provided.
+ 
+ ---
+ 
+@@ -72,8 +89,8 @@
+ problem = PDDLReader().parse_problem("domain.pddl", "problem.pddl")
+ ```
+ 
+-Notes: raises on parse failure. Keep the raw domain file path around; §3
+-re-reads it to recover baked-in action constants.
++Notes: raises on parse failure. Keep the raw domain file path around; the
++save step may re-read it to recover baked-in action constants.
+ 
+ ## 2. Plan Generation
+ 
+@@ -94,41 +111,38 @@
+ 
+ ## 3. Plan Saving
+ 
+-### `save-plan(plan_object, output_path, domain_path=None)`
+-
+-Write one action per line as `(action_name arg1 arg2 ...)`. Do **not** rely
+-on `PDDLWriter.write_plan` as grader-correct — it prints the grounded
+-schema name verbatim, so pre-grounded domains come out as a single
+-underscored token followed by `(free_param)`.
+-
+-**Do-not list (applies to every save path):**
+-- No commas between arguments; no `name(arg1, arg2)` Python-call syntax.
+-  If the prompt shows that shape, it is illustrating line layout, not
+-  surface syntax.
+-- No case restoration against the problem/domain file text, and no
+-  `restore_case` / `recase` / `pretty_name` helper on the save path.
+-  Emit `str(p)` for each `actual_parameter` and the verb string as the
+-  planner produced it — lowercase.
+-- No trailing cost annotations (`; cost = ...`) unless the task asks.
+-
+-Generic save (works when the domain is not pre-grounded):
+-
+-```python
+-def save_plan(plan, output_path):
++### `save-plan(plan_object, output_path, example_line=None)`
++
++Write one action per line. Two orthogonal decisions, each resolved by its
++own evidence (see §"Locate the format authority before planning"):
++
++- **Surface wrapper** — set by the task example's first line, else
++  canonical IPC `(verb args...)`.
++- **Schema expansion** — set by the task example's head-token shape, else
++  split if domain is pre-grounded, else identity.
++
++```python
++def save_plan(plan, output_path, example_line=None):
++    # example_line: the first non-blank action line from a task-provided
++    # example or reference plan. None → canonical-IPC fallback.
+     with open(output_path, "w") as f:
+-        for action_instance in plan.actions:
+-            name = action_instance.action.name            # verbatim, lowercase
+-            args = " ".join(str(p) for p in action_instance.actual_parameters)
+-            line = f"({name} {args})" if args else f"({name})"
++        for ai in plan.actions:
++            line = format_action(ai, example_line)  # see references/
+             f.write(line + "\n")
+ ```
+ 
+-Read `references/plan-output-format.md` when the domain is pre-grounded
+-(any `:action` identifier contains underscores joining what look like
+-object constants, e.g. `move_seg_<a>_seg_<b>_<dir1>_<dir2>_<type>`), or
+-when a reference/sample plan file is present in the task bundle. Skip when
+-action identifiers are plain verbs (`pick-up`, `stack`, `drive`) and no
+-reference plan is supplied.
++Decision rule: never route planner tokens through a case-mapping /
++pretty-printer / `restore_case` helper **except** when the task example
++dictates a case convention the planner's lowercase output does not match.
++In that case, re-case tokens to mirror the example (e.g. uppercase an
++object constant that the example shows uppercase). Default is `str(p)`
++verbatim.
++
++Read `references/plan-output-format.md` for the schema-splitting
++algorithm, the example-mirroring algorithm (parens vs `verb(args, ...)`,
++case alignment), and worked airport-family examples in both forms. Skip
++when action identifiers are plain verbs AND no task-provided example
++exists — the inline canonical save above is sufficient.
+ 
+ ## 4. Plan Validation
+ 
+@@ -150,98 +164,108 @@
+ 
+ # Verify the written plan file
+ 
+-After `save-plan`, re-open the output and confirm every line matches the
+-expected shape before considering the task done. This step is
+-**mandatory**, not optional — a validator-pass is not a substitute.
+-
+-1. Open the file, iterate lines, skip blanks and `;`-comment lines.
+-2. Each line must start with `(`, end with `)`, and have **no commas** in
+-   the body — commas indicate Python-call surface syntax (`(a, b, c)` or
+-   `name(a, b)`), which the grader rejects.
+-3. Every token inside the parens must be lowercase — any ASCII uppercase
+-   letter indicates a case-restoration step crept into the save path;
+-   remove it.
+-4. No token inside the parens may be a long underscored schema-looking
+-   string (heuristic: contains `_seg_`, `_rw_`, or ≥ 3 underscores and
+-   matches a known action prefix like `move`, `park`, `takeoff`). A hit
+-   means §3 schema-splitting was skipped — go back and apply it.
+-5. If a reference plan is available, additionally diff line counts and
+-   confirm each line's token-count pattern matches the reference's.
+-
+-```python
+-def verify_plan_file(path):
+-    bad = []
++After `save-plan`, re-open the output and compare its first non-blank
++line against the format authority identified in the planning step. This
++is **mandatory**, not optional — validator-pass is not a substitute.
++
++Two modes:
++
++- **Mode A — task-provided example present.** Diff the first written
++  action line's fingerprint against the example's first line: outer
++  wrapper character (`(` vs identifier-then-`(`), argument separator
++  (space vs comma), uppercase/lowercase pattern, and whether the head
++  token is a long underscored schema or a short verb. Any mismatch means
++  the save step followed the wrong authority — fix `save-plan` and
++  re-run.
++- **Mode B — no example.** Run the canonical-IPC checks: starts with
++  `(`, ends with `)`, no commas inside, lowercase inside, and head is
++  not a long underscored schema (indicates missed splitting).
++
++```python
++def verify_plan_file(path, example_line=None):
+     with open(path) as f:
+-        for i, raw in enumerate(f, 1):
+-            s = raw.strip()
+-            if not s or s.startswith(";"):
+-                continue
++        lines = [l.strip() for l in f if l.strip() and not l.startswith(";")]
++    if not lines:
++        return
++    first = lines[0]
++    if example_line is not None:
++        # Mode A: fingerprint diff
++        def fp(s):
++            return (
++                s[0], s[-1],                          # outer wrapper chars
++                "," in s,                             # comma separator?
++                any(c.isupper() for c in s),          # any uppercase?
++                "(" in s[:-1] and not s.startswith("("),  # verb(args) shape?
++            )
++        if fp(first) != fp(example_line.strip()):
++            raise AssertionError(
++                f"first-line shape mismatch vs task example:\n"
++                f"  mine:    {first}\n  example: {example_line.strip()}"
++            )
++    else:
++        # Mode B: canonical IPC
++        for i, s in enumerate(lines, 1):
+             if not (s.startswith("(") and s.endswith(")")):
+-                bad.append((i, "missing parens", s)); continue
+-            inner = s[1:-1].strip()
++                raise AssertionError(f"line {i}: missing parens: {s}")
++            inner = s[1:-1]
+             if "," in inner:
+-                bad.append((i, "comma-separated args / Python-call syntax", s))
+-                continue
+-            tokens = inner.split()
+-            if not tokens:
+-                bad.append((i, "empty action", s)); continue
++                raise AssertionError(f"line {i}: comma in args: {s}")
+             if any(c.isupper() for c in inner):
+-                bad.append((i, "uppercase token — remove case restoration", s))
+-                continue
+-            head = tokens[0]
++                raise AssertionError(f"line {i}: uppercase token: {s}")
++            head = inner.split()[0] if inner.split() else ""
+             if head.count("_") >= 3:
+-                bad.append((i, "underscored schema token — split needed", s))
+-    if bad:
+-        raise AssertionError(f"plan file format errors: {bad[:3]}")
+-```
+-
+-If `verify_plan_file` raises, the fix is in the save step — never
+-hand-edit the output file. Remove any case-mapping / pretty-printer,
+-switch to the schema-splitting path when the head is underscored, and
+-re-run.
++                raise AssertionError(f"line {i}: unsplit schema head: {s}")
++```
++
++On failure (both modes), the fix is in `save-plan` — never hand-edit the
++output file. Read `references/plan-output-format.md` for the branched
++corrective actions keyed to each failure signature.
+ 
+ ---
+ 
+ # Example Workflow
+ 
+ ```python
++# Step 1 (planning): locate format authority — see workflow section above.
++example_line = find_task_example_line(task_dir)   # None if absent
++
+ problem = load_problem("domain.pddl", "task01.pddl")
+ plan = generate_plan(problem)
+ if plan is None:
+     raise RuntimeError("no plan found")
+ if not validate(problem, plan):
+     raise ValueError("plan semantically invalid")
+-save_plan(plan, "task01.plan", domain_path="domain.pddl")
+-verify_plan_file("task01.plan")   # mandatory — if it raises, fix save_plan,
+-                                  # do NOT hand-edit the file
++save_plan(plan, "task01.plan", example_line=example_line)
++verify_plan_file("task01.plan", example_line=example_line)  # mandatory
+ ```
+ 
+ # Common Pitfalls
+ 
+ - **Validator-pass ≠ grader-pass.** `SequentialPlanValidator` only checks
+   the semantic model; it ignores the on-disk text. Always run
+-  `verify_plan_file` after saving.
+-- **Trusting `PDDLWriter.write_plan` on pre-grounded domains.** It emits
+-  the whole underscored schema identifier as one token (e.g.
+-  `move_seg_a_seg_b_dir1_dir2_type(airplane)`). Split the schema name
+-  back into base verb + baked-in constants — see
+-  `references/plan-output-format.md`.
+-- **Copying surface syntax from a prompt example.** A prompt that shows
+-  `action(arg1, arg2)` or any `name(a, b, c)` shape is illustrating
+-  "one action per line", not grader surface syntax. The canonical IPC
+-  form `(action arg1 arg2 ...)` — parens, space-separated, lowercase —
+-  overrides anything the prompt example happens to look like.
+-- **Case "restoration" / pretty-printing of planner output.** PDDL is
+-  case-insensitive at the model level, but the grader does case-sensitive
+-  text matching and the planner's lowercase tokens are canonical. Any
+-  helper that walks the problem/domain file to re-case output tokens
+-  (`restore_case`, `recase`, `pretty_name`, first-seen-case map, etc.) is
+-  a defect — delete it from the save path. Emit `str(p)` and
+-  `action.name` verbatim.
++  `verify_plan_file` after saving with the same `example_line`.
++- **Committing to one format authority without comparing against the
++  task's example.** The recurring meta-defect across iterations: trusting
++  the library default, OR trusting the skill's canonical-IPC default, OR
++  trusting prompt text in isolation — without diffing the written line
++  against a task-provided example. Enumerate authorities (see workflow
++  §"Locate the format authority"), rank them, pick the highest present,
++  and verify the written line matches. A task example — of any kind,
++  even an "illustration" — outranks every skill or library default.
++- **Trusting `PDDLWriter.write_plan` on pre-grounded domains with no
++  example.** It prints the whole underscored schema identifier as one
++  token. Without a task example, fall back to canonical IPC and split
++  the schema — see `references/plan-output-format.md`.
++- **Case re-mapping of planner output except when the task example
++  dictates case.** PDDL is case-insensitive at the model level and
++  pyperplan canonicalizes to lowercase; the grader is case-sensitive.
++  Default is `str(p)` verbatim — no `restore_case` / `recase` /
++  `pretty_name` / first-seen-case map against domain/problem text. The
++  only valid re-case is to match a specific case convention shown in the
++  task-provided example.
+ - **Ignoring "oddity" signals in your own reasoning.** If output looks
+-  unusual (underscored tokens, unexpected parenthesization, single
+-  argument where many were expected, uppercase where the planner emits
+-  lowercase), stop and inspect — do not file the plan because the
++  unusual (underscored tokens where the example shows short verbs; split
++  tokens where the example shows a long schema; parens where the example
++  shows `verb(args)`; mixed case where you emitted lowercase), stop and
++  compare against the example — do not file the plan because the
+   validator was happy.
+-- **Skipping the sample-plan check.** When the task bundle ships an
+-  example plan, its line shape overrides any default; mirror it exactly.
+--- before/pddl-skills/references/plan-output-format.md
++++ after/pddl-skills/references/plan-output-format.md
+@@ -1,70 +1,165 @@
+-# Plan output format: pre-grounded domains and schema-name splitting
++# Plan output format: task-example mirroring and pre-grounded schema splitting
+ 
+ ## When this chapter applies
+ 
+-Load this chapter from `save-plan` (SKILL.md §3) when **either**:
+-
+-- At least one `:action` identifier in the domain file contains underscores
+-  joining what look like object constants (segments, directions, types,
+-  resources, etc.). The IPC **airport** family is the canonical example:
+-  `move_seg_rw_0_400_seg_rww_0_50_south_south_medium`.
+-- A reference/sample plan file ships with the task. Its line shape is
+-  authoritative and overrides any default here.
+-
+-If neither trigger fires, return to the plain `save_plan` in SKILL.md §3.
+-
+----
+-
+-## What goes wrong by default
+-
+-For a pre-grounded domain, `unified_planning.io.PDDLWriter.write_plan` and
+-the naive `action.name + "(" + args + ")"` loop both emit lines like:
+-
+-```
+-move_seg_rw_0_400_seg_rww_0_50_south_south_medium(airplane_cfbeg)
+-```
+-
+-A second observed failure mode — surface syntax copied from a prompt
+-example plus "case restoration" against the problem file text — emits:
++Load this chapter from `save-plan` (SKILL.md §3) and the planning-time
++format-authority step when **any** of:
++
++- The task description or prompt shows a worked plan line (even as an
++  "illustration"), e.g. `drive(truck1, depot1, market1)`.
++- A reference/sample plan file ships with the task bundle (`*.plan`,
++  `*.soln`, `plan.txt`).
++- At least one `:action` identifier in the domain file contains
++  underscores joining what look like object constants — the IPC
++  **airport** family is the canonical example
++  (`move_seg_rw_0_400_seg_rww_0_50_south_south_medium`).
++
++If none of these fire, return to the plain canonical-IPC `save_plan` in
++SKILL.md §3.
++
++---
++
++## Precondition: task example outranks every default here
++
++Everything in this chapter is subordinate to a task-provided example. If
++the task shows plan lines in any surface shape, that shape is
++authoritative:
++
++- If the example keeps the full pre-grounded schema as **one token**
++  (e.g. `move_seg_rw_0_400_seg_rww_0_50_south_south_medium(airplane_CFBEG)`),
++  do **not** split the schema even though the domain is pre-grounded.
++- If the example splits the schema (`(move airplane_cfbeg seg_rw_0_400
++  seg_rww_0_50 south south medium)`), do split.
++
++Use the splitting algorithm below **only** when (a) no example is given,
++or (b) the example clearly splits.
++
++---
++
++## The two orthogonal decisions
++
++| Decision | Evidence (highest-first) | Default (no example) |
++|---|---|---|
++| Surface wrapper | task example first line | canonical IPC `(verb args...)` |
++| Schema expansion | task example head token | split if pre-grounded; else identity |
++| Case convention | task example case pattern | planner's lowercase (`str(p)`) verbatim |
++
++Resolve each from its own evidence; they do **not** have to agree on
++"follow example" vs "follow default" together.
++
++---
++
++## Worked airport-family examples (side-by-side)
++
++Same domain, same plan, two valid outputs depending on authority:
++
++**Form 1 — task example present, example shows `drive(truck1, depot1, market1)`:**
+ 
+ ```
+ move_seg_rw_0_400_seg_rww_0_50_south_south_medium(airplane_CFBEG)
+-```
+-
+-Annotations on that line: the outer `name(arg)` is Python-call surface
+-syntax (grader expects S-expression `(name arg ...)`), the underscored
+-head is an unsplit pre-grounded schema (should be
+-`(move airplane_cfbeg seg_rw_0_400 seg_rww_0_50 south south medium)`),
+-and `airplane_CFBEG` is a lowercase planner token that a `restore_case`
+-step overwrote using a first-seen-case map built from the problem file —
+-the grader is case-sensitive and rejects the uppercase form.
+-
+-The grader expects canonical IPC form with the base verb and every
+-baked-in constant as a separate token, all lowercase:
++park_seg_rww_0_50_airside_a(airplane_CFBEG)
++```
++
++Fingerprint: head token is the full underscored schema (**no split**),
++outer wrapper is `name(args)` (not S-expr), args are comma-separated,
++case matches the example (uppercase object constants preserved — may
++require re-casing planner-emitted `airplane_cfbeg` to `airplane_CFBEG`).
++
++**Form 2 — no task example, canonical-IPC fallback:**
+ 
+ ```
+ (move airplane_cfbeg seg_rw_0_400 seg_rww_0_50 south south medium)
+-```
+-
+-The validator will still pass the broken forms because the domain model
+-is internally consistent — the mistake is purely in serialization.
+-
+----
+-
+-## Recovery algorithm: split a pre-grounded schema name
+-
+-Given the raw `action.name` string and the known base-verb vocabulary for
+-the domain family, recover `(base_verb, [baked_constants...])`. For the
+-airport family the base verbs are:
+-`move`, `move-back` (sometimes `move_back`), `park`, `pushback`, `startup`,
+-`takeoff`, `land`.
+-
+-Strategy: match the longest base-verb prefix, then split the remainder on
+-`_` and reassemble constants whose names themselves contain underscores
+-(e.g. segment names like `seg_rw_0_400` — the IPC convention is that each
+-segment constant begins with the literal prefix `seg_` and the next `_`
+-boundary that is *not* immediately followed by a known direction/type word
+-closes the segment).
++(park airplane_cfbeg seg_rww_0_50 airside_a)
++```
++
++Fingerprint: S-expression wrapper, space-separated, head is the split
++base verb, baked-in constants are separate tokens, all lowercase.
++
++---
++
++## Mirroring an example (Branch A)
++
++```python
++import re
++
++def parse_example_shape(example_line):
++    """Extract the shape fingerprint from a single task-example line."""
++    s = example_line.strip()
++    sexpr = s.startswith("(") and s.endswith(")")
++    verb_call = (not sexpr) and "(" in s and s.endswith(")")
++    comma_sep = "," in s
++    has_upper = any(c.isupper() for c in s)
++    # Head-token detection: for sexpr, first token after '('; for verb_call,
++    # chars up to '('.
++    if sexpr:
++        head = s[1:-1].split()[0] if s[1:-1].split() else ""
++    elif verb_call:
++        head = s[: s.index("(")]
++    else:
++        head = s.split()[0] if s.split() else ""
++    head_is_schema = head.count("_") >= 2 or "seg_" in head
++    return {
++        "sexpr": sexpr, "verb_call": verb_call, "comma": comma_sep,
++        "upper": has_upper, "head": head, "head_is_schema": head_is_schema,
++    }
++
++def format_like_example(action_instance, shape, case_map=None):
++    """Emit one line matching `shape`. If `shape['head_is_schema']`, keep
++    the planner's action.name as one token; otherwise split (see Branch B).
++    case_map (optional): dict mapping lowercase planner tokens →
++    example-case tokens (only populated when shape['upper'] is True)."""
++    name = action_instance.action.name
++    params = [str(p) for p in action_instance.actual_parameters]
++    if case_map:
++        name = case_map.get(name, name)
++        params = [case_map.get(p, p) for p in params]
++    if shape["head_is_schema"]:
++        head, args = name, params
++    else:
++        head, args = recover_action(name, params)   # see Branch B
++    sep = ", " if shape["comma"] else " "
++    if shape["verb_call"]:
++        return f"{head}({sep.join(args)})"
++    # default to S-expr wrapper
++    return f"({head} {' '.join(args)})" if args else f"({head})"
++```
++
++Verification (mandatory): compare the first emitted line's fingerprint to
++the example's. If they differ, inspect which field diverged (`sexpr` vs
++`verb_call`, `comma`, `upper`, `head_is_schema`) and adjust the branch
++you took, then re-emit all lines and re-verify.
++
++```python
++def verify_mirrors_example(path, example_line):
++    with open(path) as f:
++        first = next((l.strip() for l in f if l.strip() and not l.startswith(";")), "")
++    want = parse_example_shape(example_line)
++    got = parse_example_shape(first)
++    for k in ("sexpr", "verb_call", "comma", "upper", "head_is_schema"):
++        if want[k] != got[k]:
++            raise AssertionError(
++                f"shape mismatch on {k}: want={want[k]} got={got[k]}\n"
++                f"  example: {example_line.strip()}\n  mine:    {first}"
++            )
++```
++
++**On failure (what to do next):**
++- `sexpr`/`verb_call` mismatch: `format_like_example` picked the wrong
++  wrapper branch — check `shape['verb_call']` detection; re-emit.
++- `comma` mismatch: swap the `sep` between `", "` and `" "`; re-emit.
++- `upper` mismatch and example is uppercase: build a case map from the
++  example (or the problem file, keyed to the example's convention) and
++  pass it as `case_map`; re-emit. Do not case-restore when example is
++  lowercase.
++- `head_is_schema` mismatch: toggle the schema-splitting branch — if
++  example keeps schema whole, bypass `recover_action` and use `name`
++  verbatim; if example splits, go through `recover_action`.
++
++---
++
++## Splitting a pre-grounded schema (Branch B — canonical-IPC fallback or example-splits)
++
++Base-verb vocabulary for the airport family:
+ 
+ ```python
+ AIRPORT_VERBS = [
+@@ -81,71 +176,53 @@
+     return None, name
+ 
+ def regroup_tokens(tail):
+-    """Walk underscore-separated tokens; glue `seg_<...>` runs back together
+-    until we hit a direction/type word, which ends the current segment."""
++    """Glue `seg_<...>` runs back together until a direction/type word
++    closes the current segment."""
+     raw = tail.split("_")
+     out, buf = [], []
+     i = 0
+     while i < len(raw):
+         tok = raw[i]
+         if tok == "seg":
+-            buf = ["seg"]
+-            i += 1
++            buf = ["seg"]; i += 1
+             while i < len(raw) and raw[i] not in DIRECTIONS and raw[i] not in TYPES and raw[i] != "seg":
+-                buf.append(raw[i])
+-                i += 1
++                buf.append(raw[i]); i += 1
+             out.append("_".join(buf))
+         else:
+-            out.append(tok)
+-            i += 1
++            out.append(tok); i += 1
+     return out
+ 
+ def recover_action(action_name, free_params):
+     verb, tail = split_prefix(action_name, AIRPORT_VERBS)
+-    if verb is None:                       # Branch A: plain verb — no split needed
++    if verb is None:                       # plain verb — no split
+         return action_name, list(free_params)
+-    constants = regroup_tokens(tail) if tail else []   # Branch B: pre-grounded
+-    # Convention: free parameters (e.g. the airplane) come first, then baked-in constants.
++    constants = regroup_tokens(tail) if tail else []
++    # Free parameters (airplane) come before baked-in constants.
+     return verb, list(free_params) + constants
+ ```
+ 
+-Two runtime branches:
+-- **Branch A** — `split_prefix` returns `(None, name)`: the action name is a
+-  plain verb (`pick-up`, `stack`, …). Emit as-is with its free parameters.
+-- **Branch B** — `split_prefix` returns a base verb and a non-empty tail:
+-  regroup tail tokens into IPC constants and prepend free parameters.
+-
+-## Writing the file
+-
+-```python
+-def save_plan_pregrounded(plan, output_path, verbs=AIRPORT_VERBS):
++Two runtime branches inside `recover_action`:
++- Plain verb (`split_prefix` returns `None`) → emit as-is with free
++  parameters.
++- Pre-grounded (base verb + non-empty tail) → regroup tail and prepend
++  free parameters.
++
++**Canonical save for the no-example / split-mandated path:**
++
++```python
++def save_plan_canonical(plan, output_path):
+     with open(output_path, "w") as f:
+         for ai in plan.actions:
+-            # str(p) is the planner's canonical lowercase form — do NOT
+-            # route either `free` or `verb` through any case-mapping dict,
+-            # even if the problem file uses mixed case (e.g. `airplane_CFBEG`).
+-            # PDDL is case-insensitive and pyperplan canonicalizes to lower.
+-            free = [str(p) for p in ai.actual_parameters]
++            free = [str(p) for p in ai.actual_parameters]  # lowercase, verbatim
+             verb, args = recover_action(ai.action.name, free)
+             line = f"({verb} {' '.join(args)})" if args else f"({verb})"
+             f.write(line + "\n")
+ ```
+ 
+-Argument-order convention for the airport family: free object parameters
+-(the airplane) come **before** the baked-in constants (segments, then
+-directions, then type). If a specific task's reference plan contradicts
+-this, follow the reference.
+-
+----
+-
+-## Verification (mandatory before considering the task done)
+-
+-After writing, re-open the file and check each non-blank, non-comment line.
+-Checks mirror the generic `verify_plan_file` in SKILL.md plus the
+-pre-grounded-specific verb check.
+-
+-```python
+-def verify_pregrounded_plan(path, expected_verbs=AIRPORT_VERBS):
++**Verification (mandatory):**
++
++```python
++def verify_canonical_plan(path, expected_verbs=AIRPORT_VERBS):
+     errors = []
+     with open(path) as f:
+         for i, raw in enumerate(f, 1):
+@@ -156,64 +233,75 @@
+                 errors.append((i, "missing parens", s)); continue
+             inner = s[1:-1]
+             if "," in inner:
+-                errors.append((i, "comma-separated args / Python-call syntax", s))
+-                continue
++                errors.append((i, "comma-separated args", s)); continue
+             if any(c.isupper() for c in inner):
+-                errors.append((i, "uppercase token — remove case restoration", s))
+-                continue
++                errors.append((i, "uppercase token", s)); continue
+             tokens = inner.split()
+             if not tokens:
+                 errors.append((i, "empty action", s)); continue
+             head = tokens[0]
+-            if head not in expected_verbs:
+-                # fall back: tolerate verbs the caller didn't list, but reject
+-                # anything with embedded underscores that looks pre-grounded
+-                if head.count("_") >= 2 or "seg_" in head:
+-                    errors.append((i, "schema-as-verb (split failed)", s))
+-                    continue
+-            if len(tokens) < 2:
++            if head not in expected_verbs and (head.count("_") >= 2 or "seg_" in head):
++                errors.append((i, "schema-as-verb (split failed)", s)); continue
++            if head in expected_verbs and len(tokens) < 2:
+                 errors.append((i, "no arguments; likely unsplit", s))
+     if errors:
+-        raise AssertionError(f"pre-grounded plan verification failed: {errors[:5]}")
++        raise AssertionError(f"canonical plan verification failed: {errors[:5]}")
+ ```
+ 
+ **On failure (what to do next):**
+-- `comma-separated args / Python-call syntax`: the save loop built the
+-  line as `f"{name}({', '.join(args)})"` or similar. Rewrite the loop to
+-  `f"({verb} {' '.join(args)})"` — parens outside, no commas inside — and
+-  re-run. Do not hand-edit the file.
+-- `uppercase token — remove case restoration`: a `restore_case` /
+-  `recase` / `pretty_name` helper, or a first-seen-case map built from the
+-  problem file, is being applied to planner output. Delete the helper
+-  from the save path, emit `str(p)` and `verb` verbatim, re-run.
+-- `schema-as-verb (split failed)`: `AIRPORT_VERBS` is missing the actual
+-  base verb used by this domain. Re-read the domain file, extend the verb
+-  list, re-run `save_plan_pregrounded`, re-verify.
+-- `no arguments; likely unsplit`: the schema name was consumed as the verb
+-  but had no tail. Verify by printing `plan.actions[i].action.name` — if
+-  it actually contains underscored constants, `split_prefix` matched too
+-  aggressively; shorten the matched verb and re-run.
+-- `missing parens`: the writer skipped formatting; check the output loop
+-  wraps every line in `(...)`.
+-
+-Only resubmit after `verify_pregrounded_plan` returns without raising.
+-
+----
+-
+-## If a reference plan is present
+-
+-The reference plan overrides every default here. Procedure:
++- `comma-separated args`: save loop built `f"{name}({', '.join(args)})"`.
++  Rewrite to `f"({verb} {' '.join(args)})"` — parens outside, no commas.
++  Re-run. Do not hand-edit.
++- `uppercase token`: a `restore_case` / `recase` / `pretty_name` helper
++  or first-seen-case map is being applied. In canonical-IPC fallback
++  there is no example to justify re-casing — delete the helper, emit
++  `str(p)` and `verb` verbatim, re-run.
++- `schema-as-verb (split failed)`: `AIRPORT_VERBS` is missing the base
++  verb used by this domain. Re-read the domain `:action` list, extend
++  the verb list, re-run `save_plan_canonical`, re-verify.
++- `no arguments; likely unsplit`: schema name was consumed as verb but
++  had no tail. Print `plan.actions[i].action.name` — if it contains
++  underscored constants, `split_prefix` matched too greedily; shorten
++  the matched verb and re-run.
++- `missing parens`: the writer skipped formatting; check the loop wraps
++  every line in `(...)`.
++
++Only resubmit after verification returns without raising.
++
++---
++
++## Defensive two-form emit (optional, when example detection is ambiguous)
++
++If you are uncertain whether a snippet in the task counts as an example,
++write both forms to separate files and compare each first line against
++the candidate example before choosing which to submit:
++
++```python
++save_plan_canonical(plan, "out_canonical.plan")                       # Form 2
++save_plan(plan, "out_mirrored.plan", example_line=candidate_example)  # Form 1
++# Then pick whichever first line matches candidate_example's fingerprint
++# via verify_mirrors_example; if neither matches, re-examine detection.
++```
++
++This costs little and protects against swings between the two historical
++failure modes (over-splitting vs under-splitting).
++
++---
++
++## If a reference `.plan` file is present in the task bundle
++
++Treat it exactly like a task-example line (even higher confidence — it is
++the format itself). Procedure:
+ 
+ ```python
+ with open("reference.plan") as f:
+     ref_lines = [l.strip() for l in f if l.strip() and not l.startswith(";")]
+-ref_token_counts = [len(l[1:-1].split()) for l in ref_lines]
+-# After writing your plan, compare token-count pattern per line:
+-with open("task01.plan") as f:
+-    mine = [len(l.strip()[1:-1].split()) for l in f if l.strip() and not l.startswith(";")]
+-assert mine == ref_token_counts, (mine, ref_token_counts)
+-```
+-
+-Branch: if the assertion fails, inspect the first differing line in both
+-files and align tokenization (usually a missing split, an extra argument,
+-or a reversed argument order). Re-save and re-verify.
++example_line = ref_lines[0]
++# Then use format_like_example / verify_mirrors_example as above.
++# Also compare per-line token counts as a secondary check:
++ref_counts = [len(parse_example_shape(l)["head"].split()) for l in ref_lines]  # etc.
++```
++
++If per-line token counts diverge from your output, inspect the first
++differing line in both files and align tokenization (missing split, extra
++argument, reversed order). Re-save, re-verify.

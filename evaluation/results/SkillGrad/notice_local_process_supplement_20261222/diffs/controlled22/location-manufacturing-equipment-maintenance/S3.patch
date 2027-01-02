@@ -1,0 +1,219 @@
+--- before/references/pdf_text_extraction_fallback_ladder.md
++++ after/references/pdf_text_extraction_fallback_ladder.md
+@@ -0,0 +1,103 @@
++# PDF text extraction fallback ladder (CLI + pure Python)
++
++Use this when you must extract definitions/limits from a handbook/spec PDF and a CLI like `pdftotext` is missing, fails, or installs are uncertain.
++
++## Goal
++
++Extract enough reliable plain text to (a) locate the exact “allowable limit” definitions and (b) quote/encode them into a small config object used by computations.
++
++## Procedure (branched ladder)
++
++### Step 0 — Inputs
++
++- `pdf_path`: path to the PDF.
++- `needles`: a small list of required terms you must find (e.g., names of metrics, units, table headings).
++
++### Step 1 — Try CLI extractor (fast path)
++
++```python
++import os
++import shutil
++import subprocess
++
++pdf_path = "path/to/spec.pdf"
++
++def run_pdftotext(pdf_path: str) -> str | None:
++    exe = shutil.which("pdftotext")
++    if not exe:
++        return None
++    out_txt = os.path.splitext(pdf_path)[0] + ".txt"
++    try:
++        subprocess.check_call([exe, "-layout", pdf_path, out_txt])
++        return out_txt
++    except Exception:
++        return None
++
++txt_path = run_pdftotext(pdf_path)
++if txt_path is None:
++    mode = "python"
++else:
++    mode = "cli"
++print("extraction_mode=", mode)
++```
++
++### Step 2 — Fallback to pure Python extraction
++
++Branch based on what imports are available.
++
++```python
++from pathlib import Path
++
++pdf_path = Path("path/to/spec.pdf")
++
++text = ""
++
++try:
++    import pypdf  # type: ignore
++    reader = pypdf.PdfReader(str(pdf_path))
++    text = "\n".join((page.extract_text() or "") for page in reader.pages)
++    backend = "pypdf"
++except Exception:
++    try:
++        from pdfminer.high_level import extract_text  # type: ignore
++        text = extract_text(str(pdf_path))
++        backend = "pdfminer"
++    except Exception as e:
++        backend = None
++        raise RuntimeError("No working PDF text backend (pypdf/pdfminer) available") from e
++
++print("python_backend=", backend, "chars=", len(text))
++```
++
++### Step 3 — Verification: did we extract the *right* content?
++
++Verification must check for the terms you need to proceed; otherwise you risk computing against guessed limits.
++
++```python
++import re
++
++needles = ["allowable", "limit", "TAL", "liquidus"]  # replace per task
++haystack = text.lower()
++missing = [n for n in needles if n.lower() not in haystack]
++
++if missing:
++    # Corrective action on failure:
++    # 1) retry with a different backend (if available),
++    # 2) or extract page-by-page and inspect pages around matches,
++    # 3) or fall back to manual quoting of the relevant pages if the PDF is scanned.
++    raise ValueError(f"Extraction incomplete; missing terms: {missing}")
++
++# Optional: show a small snippet around the first match to confirm quality.
++m = re.search(r"allowable.{0,50}limit", haystack)
++if m:
++    start = max(0, m.start() - 200)
++    end = min(len(haystack), m.end() + 200)
++    snippet = haystack[start:end]
++    print("snippet:\n", snippet)
++```
++
++## If verification fails (next move)
++
++- If the PDF is likely scanned (empty/garbled text), switch strategy: look for an OCR-capable library/tool (if allowed) or request/locate a text-based source (HTML/manual section) instead of guessing.
++- If text exists but key terms are missing, extract per-page and search for nearby synonyms (e.g., “time above liquidus” vs “TAL”) until you find the exact allowable-limit table.
++- Do **not** proceed to compute compliance until you can point to the handbook section/table you encoded.
+--- before/reflow-machine-maintenance-guidance/SKILL.md
++++ after/reflow-machine-maintenance-guidance/SKILL.md
+@@ -5,12 +5,33 @@
+ 
+ ## Plan before you compute
+ 
+-1. Extract the relevant handbook definition(s) and limits for each asked metric (what to measure, the temperature basis, and the min/max requirements).
+-2. Build a small “handbook config” object that encodes those definitions/limits and reference it everywhere.
+-3. Map dataset fields to handbook terms (MES vs thermocouple logs) and document any assumptions.
+-4. Compute per-thermocouple metrics deterministically (time-sorted samples, interpolation across threshold crossings).
+-5. Aggregate across thermocouples only after deciding whether the handbook wants a representative sensor or worst-case.
+-6. Do a definition-and-units sanity check: verify that your computed metric matches the handbook’s definition before judging compliance.
++1. Run a tooling readiness gate for any external dependency used to read the handbook/spec (verify availability; adopt a fallback before coding downstream).
++2. Extract the relevant handbook definition(s) and limits for each asked metric (what to measure, the temperature basis, and the min/max requirements).
++3. Build a small “handbook config” object that encodes those definitions/limits and reference it everywhere.
++4. Map dataset fields to handbook terms (MES vs thermocouple logs) and document any assumptions.
++5. Compute per-thermocouple metrics deterministically (time-sorted samples, interpolation across threshold crossings).
++6. Aggregate across thermocouples only after deciding whether the handbook wants a representative sensor or worst-case.
++7. Do a definition-and-units sanity check: verify that your computed metric matches the handbook’s definition before judging compliance.
++
++## Tooling readiness gate (handbook extraction)
++
++Before you base your pipeline on a PDF extraction method (e.g., `pdftotext`) or attempt installs:
++- Prove the extractor works *now* (minimal `which` / `--version` / smoke test on the PDF).
++- Respect environment constraints: use **one command per terminal call** (no `&&`, `;`, pipes) unless the tool explicitly supports it.
++- If the CLI path fails, switch to a pure-Python PDF extraction fallback and verify the extracted text contains the needed terms/limits.
++
++```python
++import shutil
++
++def must_have_tool(name: str) -> None:
++    if shutil.which(name) is None:
++        raise RuntimeError(f"Missing required tool: {name}")
++
++# Decision rule: if a required external tool is missing, do not continue downstream;
++# use a Python fallback extractor or revise the plan so the handbook limits are still obtained.
++```
++
++Read references/pdf_text_extraction_fallback_ladder.md when a required handbook/spec is a PDF and `pdftotext` is missing, fails, or installs are uncertain. Skip when the handbook content is already available as plain text in the workspace.
+ 
+ ## Handbook term → computed metric mapping (do not skip)
+ 
+@@ -91,4 +112,5 @@
+ - Enforcing an “allowable limit” using a nearby handbook value that is only **typical guidance**, or applying it to a different metric name/definition.
+ - Mixing up the temperature basis (melting point vs liquidus vs liquidus+offset) when computing time-above-threshold metrics.
+ - Selecting thermocouples by generic extremes when the handbook specifies a representative location (e.g., cold spot / largest thermal mass).
++- Starting handbook parsing with an unverified external tool (or multi-command terminal calls), causing early failure and blocking all downstream computations.
+ - Missing partial threshold crossings by only counting segments whose endpoints are both inside/outside a band (use interpolation).
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -6,11 +6,41 @@
+ ## Plan before you compute
+ 
+ 1. **Declare the deliverables contract first**: list every output file, its exact path, top-level JSON type, required keys, and any fixed vocab (e.g., status strings).
+-2. **Extract a compact handbook config** (limits, windows, definitions) and treat it as the single source of truth for computations.
+-3. **Reconcile handbook terms to computed metrics** before enforcing compliance (definition, threshold basis, and whether values are limits vs typical guidance).
+-4. **Compute per-run, per-thermocouple metrics** (ramp, TAL, peak) deterministically (sorted samples; interpolation when needed).
+-5. **Aggregate to run-level answers using question intent** (worst-case vs best-case) with deterministic tie-breaks.
+-6. **Validate schemas + sorting + rounding + null rules** before writing to `/app/output/`.
++2. **Run a tooling readiness gate for any external dependency** (PDF extractors, CLI tools): verify availability and terminal invocation constraints; choose a fallback before writing downstream code.
++3. **Extract a compact handbook config** (limits, windows, definitions) and treat it as the single source of truth for computations.
++4. **Reconcile handbook terms to computed metrics** before enforcing compliance (definition, threshold basis, and whether values are limits vs typical guidance).
++5. **Compute per-run, per-thermocouple metrics** (ramp, TAL, peak) deterministically (sorted samples; interpolation when needed).
++6. **Aggregate to run-level answers using question intent** (worst-case vs best-case) with deterministic tie-breaks.
++7. **Validate schemas + sorting + rounding + null rules** before writing to `/app/output/`.
++
++## Tooling readiness gate (external tools, single-command terminals)
++
++Before relying on any non-Python executable (e.g., `pdftotext`) or doing installs:
++
++- Run a minimal readiness check (`which <tool>` and/or `<tool> --version`).
++- Use **one terminal call per command**; do not chain commands with `&&`, `;`, pipes, or heredocs unless the environment explicitly supports it.
++- If the tool is missing/unusable, switch immediately to a pure-Python fallback and verify that the extracted text contains the needed handbook limits/definitions before computing anything.
++
++```python
++import shutil
++import subprocess
++
++def have_cli(name: str) -> bool:
++    return shutil.which(name) is not None
++
++def cli_version(name: str) -> str | None:
++    if not have_cli(name):
++        return None
++    try:
++        out = subprocess.check_output([name, "--version"], stderr=subprocess.STDOUT, text=True)
++        return out.splitlines()[0].strip() if out else ""
++    except Exception:
++        return ""
++
++# Decision rule: if CLI dependency is missing or cannot run, use a Python PDF/text extraction fallback.
++```
++
++Read references/pdf_text_extraction_fallback_ladder.md when a required handbook/spec is a PDF and `pdftotext` is missing, fails, or installs are uncertain. Skip when the handbook content is already available as plain text in the workspace.
+ 
+ ## Deliverables & task-completion criteria (MUST FOLLOW)
+ 
+@@ -213,6 +243,7 @@
+ ## Common pitfalls
+ 
+ - Computing correct metrics but failing the **output contract** (wrong `/app/output` filenames, wrong top-level JSON type, wrong keys, wrong status vocab, unsorted arrays, unrounded floats, or NaN/Inf instead of `null`).
++- Starting a dependency-backed pipeline (PDF extraction, CLI tools) without a **readiness check** and fallback, leading to early failure and non-delivery.
+ - Enforcing compliance using a handbook value that is only **typical guidance**, or applying a limit to a metric with a different formal definition (TAL vs wetting time; melting point vs liquidus).
+ - Using a generic min/max heuristic without mapping it to **question intent** (e.g., TAL should usually use the worst-case cold-spot sensor → minimum TAL).
+ - Treating missing thermocouple data as implicitly passing; default to conservative failure when the question asks for a minimum requirement check.
+@@ -223,6 +254,7 @@
+ - Each JSON matches the required top-level type and includes required keys.
+ - Arrays are sorted; dict keys are in ascending lexicographic order.
+ - All floats are rounded to 2 decimals; no NaN/Inf appears (use `null`).
++- Handbook/spec text extraction succeeded (you can quote/point to the limits you encoded in config).
+ - Q02 uses the intended TAL definition/threshold basis from the handbook config (not a guessed synonym).
+ - Q02 uses the intended thermocouple selection rule (worst-case vs representative) per handbook.
+ - Q03 marks runs with no thermocouple data as failing when applicable.

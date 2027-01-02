@@ -1,0 +1,1549 @@
+--- before/dyn-object-masks/SKILL.md
++++ after/dyn-object-masks/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: dyn-object-masks
+-description: "Generate dynamic-object binary masks after global motion compensation, route by scene type, output CSR sparse format."
++description: "Generate dynamic-object binary masks after global motion compensation, route by scene type, output CSR sparse format, with proof-of-execution overlays."
+ ---
+ 
+ # When to use
+@@ -103,19 +103,35 @@
+                          f"loosen filters and re-run")
+ ```
+ 
+-**Scene-grounded exit — required when the band only passed after
+-loosening.** The empty-frac band is tunable from inside this loop: you
+-can satisfy it by loosening until static façade/parallax residual passes
+-through. The band alone is **not** sufficient to ship. Before leaving
+-this section, record a per-frame verdict on 2–3 non-empty mask frames
+-(prefer the max-coverage frame + one random non-empty frame + the
+-first non-empty frame):
++**Scene-grounded exit — required unconditionally (not only after
++loosening).** The numeric band is tunable from inside this loop. Even a
++first-try pass is self-consistent, not scene-anchored, until an overlay
++is written to disk and a prose description names what each blob
++covers. The exit condition is band AND verdict AND file-on-disk AND
++prose.
++
++Pick 2–3 non-empty mask frames (prefer the max-coverage frame + the
++first non-empty frame + one random non-empty frame). For each:
++1. Write an **actual overlay PNG to disk**; log the path in-trace.
++2. Open the overlay and write a **prose verdict** naming what the
++   largest blob covers in English (e.g. "overlaps visible pedestrian
++   with red jacket" / "covers static building façade — false positive").
++3. Assign the enum: `dynamic` / `false_positive` / `ambiguous`.
+ 
+ ```python
+-# One-time scene-grounded gate; the exit condition is band AND verdict.
++# One-time scene-grounded gate; the exit condition is band AND verdict AND PNG AND prose.
+ verdicts = inspect_mask_overlays(masks, sampled_frames, sample_ids,
+                                  k_frames=3, out_dir=OVERLAY_DIR)
+-# verdicts: list[dict(idx, max_blob_center, verdict in {"dynamic","false_positive","ambiguous"})]
++# verdicts: list[dict(idx, overlay_path, prose, verdict in {"dynamic","false_positive","ambiguous"})]
++
++# Proof-of-execution checks — a verdict string without an on-disk PNG,
++# or a bare enum without prose, counts as "not run".
++for v in verdicts:
++    assert os.path.exists(v["overlay_path"]), (
++        f"overlay PNG missing at {v['overlay_path']} — gate not executed")
++    assert v.get("prose"), (
++        f"verdict for frame {v['sample_id']} has no prose — re-open and describe")
++
+ all_ok = all(v["verdict"] == "dynamic" for v in verdicts)
+ loosened_this_run = (K_MAD < 3.0) or (MAX_AREA_FRAC > 0.25) or persistence_disabled
+ cov_red_flag = loosened_this_run and max_cov > 0.30  # loosening-driven inflation
+@@ -130,10 +146,10 @@
+ ```
+ 
+ Read `references/parallax-robust-masks.md` for the overlay-inspection
+-helper, the per-frame verdict rubric, and the re-tighten branch (ordered
+-undo of the last loosening step). Skip only when `empty_frac ≤ 0.20`,
+-`0.01 ≤ max_cov ≤ 0.30`, AND no parameter was loosened from the defaults
+-on this run.
++helper, the per-frame verdict rubric with the English-vocabulary
++checklist, and the re-tighten branch (ordered undo of the last loosening
++step). Skip only when outputs are format-only graded and no retry
++budget remains.
+ 
+ # Self-check
+ - [ ] Scene-type routing decision recorded; parallax-heavy scenes use the flow-residual pipeline, not affine warped-diff.
+@@ -143,21 +159,25 @@
+ - [ ] Area filter has both min and max bounds; `max_area ≥ 0.25*H*W` unless scene prior justifies tighter; aspect ratio bounded.
+ - [ ] Persistence is stride-aware (warped/dilated neighbor, or disabled at large stride); not a raw-mask overlap requirement.
+ - [ ] Post-filter emptiness check passed: `empty_frac ≤ 0.20` AND `max_cov ≥ 0.01`, or filters were loosened and the mask set re-generated.
+-- [ ] **Scene-grounded gate executed:** 2–3 overlay verdicts recorded in-trace; all read "dynamic" (not "false_positive"/"ambiguous"); if any parameter was loosened and `max_cov > 0.30`, the retighten branch was taken, not another loosening pass.
++- [ ] **Scene-grounded gate executed with proof-of-execution:** 2–3 overlay PNG files exist on disk at paths logged in-trace; each verdict has a prose scene-content description (not a bare enum); all verdicts read "dynamic"; if any parameter was loosened and `max_cov > 0.30`, the retighten branch was taken.
+ 
+ # Common pitfalls
+ - Treating affine warped-diff as universal. It only works when the scene is
+   near-planar or the camera motion is near-rotational. Translation-dominant
+   motion on a depth-varying scene produces parallax residuals that look
+   like dynamic objects — route to flow-residual instead.
+-- Treating the numeric band as the exit condition when loosening put you
+-  there. The empty-frac/max-cov band is tunable from inside the retry
+-  loop; a loosened pipeline can satisfy the band by accepting static
+-  façade/parallax residual. The exit condition is band AND a scene-
+-  grounded per-frame verdict; `max_cov > 0.30` after loosening is itself
+-  a red flag that triggers the retighten branch, not another loosening.
++- **Ticked-but-not-executed scene-grounded gate.** The self-check line
++  for Gate 3 completes without the gate's substantive action occurring:
++  no overlay PNG on disk, no prose description, just a verdict enum
++  copied into a dict. A verdict without an on-disk PNG at a logged path
++  and a prose line in English scene-content vocabulary counts as "not
++  run" and blocks shipping.
++- Treating the numeric band as the exit condition. The empty-frac/max-cov
++  band is tunable from inside the retry loop; a loosened pipeline can
++  satisfy the band by accepting static façade/parallax residual. The
++  exit condition is band AND scene-grounded verdict (with PNG + prose);
++  `max_cov > 0.30` after loosening is itself a red flag that triggers
++  the retighten branch, not another loosening.
+ - Raw-mask persistence at large sampling stride. The object moves off its
+   own previous footprint between samples; use a flow-warped or
+   displacement-dilated neighbor mask, or disable persistence entirely.
+-- Shipping without the emptiness check. If >20% of frames are empty or
+-  max coverage < 1%, filters are over-pruning — loosen and re-run.
+--- before/egomotion-estimation/SKILL.md
++++ after/egomotion-estimation/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: egomotion-estimation
+-description: "Estimate camera motion with optical flow + affine/homography, allow multi-label per frame, calibrate thresholds adaptively."
++description: "Estimate camera motion with optical flow + affine/homography, allow multi-label per frame, calibrate thresholds adaptively, anchor sign convention externally."
+ ---
+ 
+ # When to use
+@@ -8,13 +8,14 @@
+ 
+ # Workflow
+ 1) **Feature tracking**: `goodFeaturesToTrack(prev_gray)` + `calcOpticalFlowPyrLK`; drop if too few points.
+-2) **Robust transform**: `estimateAffinePartial2D(src=prev_pts, dst=curr_pts, method=RANSAC)` — `M` maps **prev → curr**. The src/dst ordering decides the sign of every label; see "Sign-convention self-test" below.
+-3) **Sign-convention self-test** (hard gate, see section below): run a synthetic shift + upscale through the exact estimator + classifier before any real pair is classified. The gate covers four axes: horizontal `+shift`, horizontal `-shift`, vertical `+shift`, upscale.
+-4) **Calibrate thresholds adaptively** (see "Adaptive thresholding"): collect `(dx, dy, rot, scale)` across the full sampled sequence first, then set `th_trans / th_rot / th_scale` from the empirical noise floor — never with hardcoded per-pixel values. Check for MAD-saturation before trusting `K × MAD`.
++2) **Robust transform**: `estimateAffinePartial2D(src=prev_pts, dst=curr_pts, method=RANSAC)` — `M` maps **prev → curr**. The src/dst ordering decides the sign of every label; see "Sign-convention external anchor" below.
++3) **Sign-convention external anchor** (hard gate, see section below): the 4-case synthetic self-test is **necessary but tautological** (classifier branch and assertion both read the pinned table). Anchor correctness on a **real sampled pair**: log observed feature displacement + a one-line prose description of what the camera is actually doing, and verify the classifier's emitted label on that pair matches the prose. Only then run self-consistency.
++4) **Calibrate thresholds adaptively** (see "Adaptive thresholding"): collect `(dx, dy, rot, scale)` across the full sampled sequence first, then set `th_trans / th_rot / th_scale` from the empirical noise floor — never with hardcoded per-pixel values. Check for MAD-saturation; prefer the physical floor over any data-driven fallback.
+ 5) **Classify + allow multi-label**: if scale and translate both exceed their thresholds, emit Dolly + Pan; rotation independent for Roll. Polarities keyed to the pinned convention table below.
+ 6) **Temporal smoothing** (see "Temporal smoothing"): only suppress isolated non-Stay labels surrounded by `Stay`; never collapse a non-Stay label whose both neighbors carry the same non-Stay label.
+ 7) **Pair→interval emission**: emit one label per sampled pair as an interval key `"sample_ids[i]->sample_ids[i+1]"` directly (default). See `sampling-and-indexing`'s "Pair-to-frame label alignment" before choosing per-frame assignment instead.
+ 8) **Interval compression**: merge consecutive intervals with identical label sets into one `start->end` key.
++9) **Dominant-direction red flag**: after classifying all pairs, if any single non-Stay direction label dominates >60% of pairs, or if fraction-non-Stay > 0.90 on a scene with varied motion, suspect inverted polarity or threshold mis-calibration — re-anchor via step 3 before shipping.
+ 
+ # Pinned Pan/Dolly/Tilt convention — keyed to `src=prev_pts, dst=curr_pts`
+ 
+@@ -27,8 +28,12 @@
+ | `scale > 1`     | content **larger**                   | camera moved **forward**  | `Dolly In`  |
+ | `scale < 1`     | content **smaller**                  | camera moved **backward** | `Dolly Out` |
+ 
+-If `src` and `dst` are reversed, every row flips. Do not derive the
+-convention from code comments — demonstrate it with the self-test.
++**Warning — tautology hazard.** This table assumes `src=prev, dst=curr`
++AND the standard image coordinate frame (y-down). A self-test derived
++from this table (code reads the table to classify; assertion reads the
++table to pin the expected label) cannot catch an inverted table. The
++table must be **externally anchored** per real pair before trust — see
++the next section.
+ 
+ # Decision sketch
+ ```python
+@@ -48,47 +53,69 @@
+     labels.append(lbl)
+ ```
+ 
+-# Sign-convention self-test (hard gate)
+-
+-Direction labels (`Pan Left`/`Pan Right`, `Tilt Up`/`Tilt Down`,
+-`Dolly In`/`Dolly Out`) flip with (a) which point set is `src` vs `dst`
+-in `estimateAffinePartial2D`, and (b) the polarity in the classifier
+-branch. A one-line comment is not a check. The gate must cover **every
+-axis emitted by the classifier**: Pan (both signs), Tilt, Dolly. A
+-partial self-test (Pan+Dolly only) ships inverted Tilt silently.
+-
+-Run four synthetic cases through the exact estimator and classifier
+-*before* classifying any real pair. If a case disagrees with the pinned
+-table, flip the classifier polarity on that axis (or fix src/dst
+-ordering), not the self-test.
+-
+-```python
+-# Minimal 4-case gate: horizontal +shift / -shift / vertical +shift / upscale.
+-import cv2, numpy as np
+-gray = cv2.cvtColor(sample_frame_bgr, cv2.COLOR_BGR2GRAY)
+-
+-# Case 1: content shifts RIGHT → Pan Left
+-M = estimate_from_pair(gray, np.roll(gray, +8, axis=1))
+-assert "Pan Left"  in classify_from_M(M); print("sign-test:pan-left:pass")
+-
+-# Case 2: content shifts LEFT → Pan Right
+-M = estimate_from_pair(gray, np.roll(gray, -8, axis=1))
+-assert "Pan Right" in classify_from_M(M); print("sign-test:pan-right:pass")
+-
+-# Case 3: content shifts DOWN (axis=0, +shift) → Tilt Up (ty > 0 under pinned table)
+-M = estimate_from_pair(gray, np.roll(gray, +8, axis=0))
+-assert "Tilt Up"   in classify_from_M(M); print("sign-test:tilt-up:pass")
+-
+-# Case 4: content LARGER (upscale 1.05× then centre-crop) → Dolly In
+-M = estimate_from_pair(gray, upscale_and_crop(gray, 1.05))
+-assert "Dolly In"  in classify_from_M(M); print("sign-test:dolly-in:pass")
+-```
+-
+-Read `references/sign-convention-selftest.md` for the full 4-case gate
+-(`+roll axis=1`, `-roll axis=1`, `+roll axis=0`, `upscale`), the pinned
+-convention table, and the branched corrective action when a case fails.
+-Skip only when the caller guarantees the sign convention and provides a
+-reference label pair.
++# Sign-convention external anchor (hard gate)
++
++The 4-case synthetic self-test (`+roll axis=1`, `-roll axis=1`,
++`+roll axis=0`, `upscale`) is **a self-consistency check, not a
++correctness check**: the classifier branch and the assertion both derive
++from the same pinned table. If the pinned table is inverted relative to
++the grader, every self-test case still passes while every real label
++flips. The gate therefore has two layers:
++
++**Layer A — External anchor on a real sampled pair (correctness).** Load
++`prev = frames[sample_ids[0]]` and `curr = frames[sample_ids[1]]`. Pick
++2–3 trackable features visible in both frames. Log observed displacement
++and a one-line prose description of what the camera is doing. The
++classifier's emitted label on this pair must match the prose; if it
++does not, flip the polarity branch on the disagreeing axis (do NOT
++change the prose).
++
++```python
++# Minimal external-anchor sketch — specifics in references/sign-convention-selftest.md
++pts0, pts1 = track_features(prev_gray, curr_gray)   # 2-3 features
++dx_obs = float(np.median(pts1[:, 0] - pts0[:, 0]))
++dy_obs = float(np.median(pts1[:, 1] - pts0[:, 1]))
++# One-line prose description based on observed displacement direction:
++# e.g. "content shifts LEFT across frame — camera is panning RIGHT"
++# e.g. "content EXPANDS from center — camera is dollying IN"
++prose = describe_camera_motion(dx_obs, dy_obs, scale_obs)
++print(f"external-anchor: dx_obs={dx_obs:+.2f} dy_obs={dy_obs:+.2f} prose='{prose}'")
++
++M = estimate_from_pair(prev_gray, curr_gray)
++emitted = classify_from_M(M)
++# Correctness assertion: the emitted label on this real pair must match
++# the prose. A tautological self-test cannot replace this check.
++assert label_matches_prose(emitted, prose), (
++    f"external anchor FAILED: emitted={emitted}, prose='{prose}'. "
++    f"Flip classifier polarity on the disagreeing axis (NOT the prose).")
++print("external-anchor:pass")
++```
++
++**Layer B — Self-consistency check (4-case synthetic gate).** Only after
++Layer A passes, run the 4-case synthetic test to confirm every emitted
++axis has an in-sync polarity branch.
++
++```python
++# Case 1-4: see references/sign-convention-selftest.md. Must emit all four
++# pass tokens: sign-test:pan-left:pass, pan-right:pass, tilt-up:pass, dolly-in:pass.
++```
++
++**Dominant-direction red flag (post-classification).** After classifying
++all pairs, if any single non-Stay direction label (`Pan Right`, `Pan
++Left`, `Tilt Up`, `Tilt Down`, `Dolly In`, `Dolly Out`) dominates >60%
++of pairs on a scene prior with variable motion, OR if the fraction of
++non-Stay pairs is >0.90 (unusually high — suggests threshold mis-
++calibration or MAD-saturation fallback over-triggered), suspect
++inverted polarity on the dominant axis or a tuned threshold. Re-run
++Layer A on a different pair; do NOT ship a dominant-direction
++distribution without re-anchoring.
++
++Read `references/sign-convention-selftest.md` for the full external
++anchor + 4-case self-consistency gate, the pinned convention table, and
++the branched corrective action when the external anchor disagrees with
++the self-test. Skip only when the caller supplies a reference label
++pair `(frame_i, frame_j) → label` from the task spec AND the classifier
++passes it (strongest anchor).
+ 
+ # Adaptive thresholding
+ A threshold has two independent terms. Keep their roles separate:
+@@ -97,11 +124,8 @@
+   (`dx, dy, rot, scale-1`). This is **already stride-aware** because the
+   signal itself is measured between sampled pairs: at larger stride, both
+   signal and MAD grow together. Multiply MAD by a small constant `K≈3`.
+-- **FLOOR term** — a tiny absolute safety net so a near-static scene does
+-  not flicker when MAD collapses to ~0. The floor is a fixed physical
+-  tolerance, **not** proportional to anything. **Never multiply the floor
+-  by sampling stride** — doing so inflates thresholds and collapses real
+-  motion into `Stay`.
++- **FLOOR term** — a fixed absolute physical tolerance. **Never multiply
++  the floor by sampling stride.**
+ 
+ ```python
+ import numpy as np
+@@ -117,32 +141,47 @@
+ th_scale = max(SCALE_FLOOR_REL, K * mad(scales - 1.0))
+ ```
+ 
+-**MAD-saturation check (continuous-motion scenes).** MAD assumes a
+-quiescent noise band to measure from. On a scene where almost every pair
+-has similar motion magnitude (walking POV at constant velocity, panning
+-tripod), MAD measures the *signal* and `K × MAD` rises to just-above the
+-signal — classifying real motion as `Stay`. Diagnose and fall back:
+-
+-```python
+-# If signal median exceeds the implied noise band, MAD is saturated.
+-def mad_saturated(signal, k=K):
+-    return np.median(np.abs(signal)) > k * mad(signal)
+-
++**MAD-saturation check (continuous-motion scenes).** On scenes where
++almost every pair has similar motion magnitude, MAD measures the
++*signal*, not noise — `K × MAD` sits just above the signal, flipping
++real motion into `Stay`. Diagnostic: `median(|signal|) > K × MAD(signal)`.
++
++**Fallback ordering (mirror-failure hazard).** The fallback itself can
++over-trigger: `0.25 × median(|signal|)` is a data-driven threshold on
++the same saturated distribution, so on a scene with large consistent
++motion it drops to a small fraction of the motion and classifies
++everything as non-Stay (iter_4 mirror of iter_3). Prefer the physical
++floor; use `0.25 × median` only as a last resort.
++
++```python
+ if mad_saturated(dxs) or mad_saturated(dys):
+-    # Fall back: use the fixed floor, or a fraction of the signal median.
+-    th_trans = max(TRANS_FLOOR_PX, 0.25 * np.median(np.abs(np.r_[dxs, dys])))
+-    print(f"th_trans: MAD saturated, fell back to {th_trans:.2f}")
+-```
+-
+-Decision rule: if the label sequence contradicts the scene prior (walking
+-POV coming back mostly `Stay`; tripod returning big `Dolly`), re-run
+-calibration — adjust `K`, check MAD saturation, or inspect the signal
+-distribution. **Do not** scale the floor by stride.
++    # First choice: a physical floor, possibly stride-informed on a
++    # minimum-resolvable-motion basis (not a stride-scaled floor).
++    th_trans = max(TRANS_FLOOR_PX, stride / 8.0)
++    print(f"th_trans: MAD saturated → physical floor {th_trans:.2f}")
++
++    # Second choice (only if signal is clearly bimodal with a quiet mode):
++    #   q25, q75 = np.percentile(|signal|, [25, 75])
++    #   if q25 < 0.3 * q75:  # bimodal
++    #       th_trans = max(TRANS_FLOOR_PX, 3 * q25)
++
++    # Last resort: 0.25 * median(|signal|). Diagnostically log the value
++    # but do NOT ship the resulting distribution without clearing the
++    # "fraction non-Stay > 0.90" red flag (see Workflow step 9).
++```
++
++Decision rule: after setting `th_*`, project the resulting label
++distribution. If fraction-non-Stay > 0.90 OR fraction-Stay > 0.95, the
++threshold is on the wrong side of the signal — do NOT tune to clear the
++red flag; re-run the MAD-saturation diagnostic and prefer the physical
++floor. Scene prior mismatch (walking POV returning mostly `Stay`;
++tripod returning big `Dolly`) is a related signal.
+ 
+ Read `references/adaptive-motion-thresholds.md` when thresholds must be
+-derived from the data (non-trivial sampling stride, unknown fps, or scene
+-prior mismatch, or the MAD-saturation check fires). Skip when thresholds
+-are supplied by the caller or the sequence is < ~5 sampled pairs.
++derived from the data (non-trivial sampling stride, unknown fps, scene
++prior mismatch, MAD-saturation fires, or fraction-non-Stay > 0.90 red
++flag). Skip when thresholds are supplied by the caller or the sequence
++is < ~5 sampled pairs.
+ 
+ # Temporal smoothing
+ A width-W mode/median filter on the label stream is a false-negative trap
+@@ -174,9 +213,11 @@
+ 
+ # Self-check
+ - [ ] `estimateAffinePartial2D` called as `src=prev_pts, dst=curr_pts` (M maps prev→curr).
+-- [ ] **4-case sign-convention self-test executed this run**: all four pass tokens printed in-trace — `sign-test:pan-left:pass`, `sign-test:pan-right:pass`, `sign-test:tilt-up:pass`, `sign-test:dolly-in:pass` — before any real pair was classified.
++- [ ] **External-anchor pass this run**: a real sampled pair was loaded, 2–3 features tracked, observed `(dx_obs, dy_obs)` logged with a one-line prose description of camera motion, and the classifier's emitted label on that pair matches the prose. Pass token `external-anchor:pass` present in-trace.
++- [ ] **4-case self-consistency check executed**: all four pass tokens printed in-trace — `sign-test:pan-left:pass`, `sign-test:pan-right:pass`, `sign-test:tilt-up:pass`, `sign-test:dolly-in:pass`. (Self-consistency only; the external anchor is the correctness check.)
+ - [ ] Thresholds derived from the empirical `(dx,dy,rot,scale)` distribution; **floors are fixed absolute values, not multiplied by stride**.
+-- [ ] **MAD-saturation check performed**: if `median(|dx|) > K × MAD(dx)` on any axis, fallback threshold used (fixed floor or `0.25 × median(|signal|)`); logged in-trace.
++- [ ] **MAD-saturation check performed**: if `median(|signal|) > K × MAD` on any axis, the physical floor (or `max(FLOOR, stride/8)`) was used; `0.25 × median(|signal|)` is a last resort only.
++- [ ] **Dominant-direction red flag cleared**: no single non-Stay direction label dominates >60% of pairs; fraction-non-Stay ≤ 0.90. If flagged, re-anchored via external anchor before shipping.
+ - [ ] Label trajectory sanity-checked against the scene prior (walking POV → Dolly In dominant; tripod → Stay dominant).
+ - [ ] No `X / Stay / X` sandwich (X ≠ Stay) survives smoothing; no `Stay / Y / Stay` collapsed when Y's neighbors agree.
+ - [ ] Fallback to identity transform on failure; never emit empty labels.
+@@ -185,20 +226,22 @@
+ - [ ] Compressed intervals cover all sampled pairs; keys formatted correctly.
+ 
+ # Common pitfalls
+-- Sign convention not demonstrated at runtime for every emitted axis.
+-  Asserting the convention in a code comment (`dx<0 ↔ Pan Right`) or
+-  running a partial self-test (Pan+Dolly only, Tilt assumed) ships a
+-  silently-inverted label on any axis whose polarity branch is wrong.
+-  Every axis the classifier emits — both Pan signs, Tilt, Dolly — must
+-  appear in the 4-case self-test before any real pair is classified.
++- **Tautological self-test.** The 4-case synthetic self-test's classifier
++  branch and assertion both derive from the same pinned table — the gate
++  checks self-consistency, not correctness. If the pinned table is
++  inverted relative to the grader, every case still passes while every
++  real label flips. Anchor correctness on a **real sampled pair** with
++  an observed-displacement + prose-description pair before trusting the
++  self-test.
++- **Data-driven fallback on a data-driven-saturated signal.** When MAD
++  saturates on continuous motion, `0.25 × median(|signal|)` is itself
++  a threshold measured on the same saturated distribution — it can
++  over-trigger the mirror failure (threshold → too low → ~every pair
++  non-Stay). Prefer a physical floor; always clear the fraction-non-Stay
++  red flag after applying any saturation fallback.
+ - Scaling the FLOOR by sampling stride. MAD is already stride-aware; the
+   floor is a fixed physical tolerance. Multiplying inflates the threshold
+   enough to label real pans as `Stay`.
+-- MAD-saturated calibration on continuous-motion scenes. If almost every
+-  pair carries similar motion magnitude, `MAD` measures the signal, not
+-  noise, and `K × MAD` rises to just above the signal — flipping real
+-  motion into `Stay`. Run the MAD-saturation diagnostic and fall back to
+-  the fixed floor or `0.25 × median(|signal|)`.
+ - Width-3 mode/median smoothing that collapses genuine transitions. Only
+   suppress a non-Stay label when **both** neighbors are `Stay`; otherwise
+   leave it alone.
+--- before/output-validation/SKILL.md
++++ after/output-validation/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: output-validation
+-description: "Local self-check of instructions and mask outputs (format/range/consistency, numeric + convention + scene-grounded gates) without using GT."
++description: "Local self-check of instructions and mask outputs (format/range/consistency, numeric + convention + scene-grounded gates) without using GT, with proof-of-execution artifacts."
+ ---
+ 
+ # When to use
+@@ -34,8 +34,11 @@
+ 
+ # Three semantic gates — in order, each is a shipping-blocker
+ 
+-Format validity is necessary but not sufficient. Run three gates on the
+-written outputs; any failure aborts shipping and sends you back to re-tune.
++Format validity is necessary but not sufficient. **Every gate below must
++produce a trace line that cannot be forged by self-consistent code** —
++observed values from real artifacts, actual file paths on disk, prose
++descriptions of real scene content. A gate the producing pipeline can
++satisfy without external grounding is self-consistent, not a check.
+ 
+ ## Gate 1 — Numeric red flags on the written distribution
+ 
+@@ -44,6 +47,11 @@
+ empty_frac = sum(not m.any() for m in masks) / len(masks)
+ max_cov    = max(m.mean() for m in masks) if masks else 0.0
+ pair_labels = flatten_intervals_to_per_pair(j, n_sampled)  # list[set[str]]
++frac_non_stay = sum(ls != {"Stay"} for ls in pair_labels) / max(1, len(pair_labels))
++dominant_dir_frac = max(
++    sum(d in ls for ls in pair_labels) / max(1, len(pair_labels))
++    for d in ("Pan Left","Pan Right","Tilt Up","Tilt Down","Dolly In","Dolly Out")
++)
+ ```
+ 
+ | Trigger                                              | Diagnosis                             | Where to retune                                          |
+@@ -55,57 +63,104 @@
+ | `max_cov > 0.30` AND filters were loosened            | loosening-driven inflation            | retighten most recent loosening (see parallax-robust-masks) |
+ | `has_x_stay_x_sandwich(pair_labels)`                  | smoothing window too wide             | `egomotion-estimation` Temporal smoothing                |
+ | dominant label == `Stay` on motion-prior scene         | MAD-saturated calibration             | `egomotion-estimation` Adaptive thresholding (saturation fallback) |
++| `frac_non_stay > 0.90`                                | fallback over-triggered → threshold too low | `egomotion-estimation` Adaptive thresholding (prefer physical floor over `0.25×median`) |
++| `dominant_dir_frac > 0.60` with variable-motion prior | polarity likely inverted              | re-run external anchor; see `egomotion-estimation` sign-convention external anchor |
+ | dominant label on `forbid_dominant` list              | thresholds mis-calibrated             | `egomotion-estimation` Adaptive thresholding             |
+ 
++Do NOT tune the pipeline to clear a Gate 1 red flag; the red flags fire
++back to the section that produced the distribution, where the root
++cause (sign polarity, threshold calibration, filter stacking) lives.
++
+ ## Gate 2 — Convention gate (sign + alignment)
+ 
+ Direction labels and pair-to-frame alignment both have multiple viable
+-conventions; a silent flip inverts every label or shifts every interval
+-by one. Every emitted axis must be demonstrated this run, not asserted
+-in comments.
+-
+-- **Sign-convention self-test** (Pan Left/Right, Tilt Up/Down, Dolly
+-  In/Out): four synthetic cases must have passed through the exact
+-  `estimateAffinePartial2D(src=prev_pts, dst=curr_pts)` + classifier
+-  pipeline this run. See `egomotion-estimation` "Sign-convention
+-  self-test" and `references/sign-convention-selftest.md`. Verification:
+-  grep the trace for all four pass tokens — `sign-test:pan-left:pass`,
+-  `sign-test:pan-right:pass`, `sign-test:tilt-up:pass`,
++conventions. A silent sign flip inverts every label; the self-test alone
++cannot catch an inverted pinned table because the test's classifier and
++its assertion both read the table. Gate 2 requires **two independent
++lines in the trace**:
++
++- **External-anchor trace line** (correctness anchor on a real pair):
++  the first sampled pair was loaded, 2–3 features tracked, observed
++  displacement logged, and a prose description of the camera's actual
++  motion recorded alongside the classifier's emitted label on that
++  pair. See `egomotion-estimation` "Sign-convention external anchor".
++  Verification: grep the trace for `external-anchor:pass` AND a prose
++  line containing camera-motion vocabulary (`panning`, `tilting`,
++  `dollying`, `shifting`, `expanding`, `contracting`). A pass token
++  without a prose line counts as "not run".
++- **4-case self-consistency tokens** (self-consistency on classifier
++  internals): four synthetic cases must have passed through the exact
++  pipeline. Verification: grep for all four tokens — `sign-test:
++  pan-left:pass`, `sign-test:pan-right:pass`, `sign-test:tilt-up:pass`,
+   `sign-test:dolly-in:pass`. A single-token "self-test passed" line is
+-  insufficient; it may hide a partial self-test (Pan+Dolly only, Tilt
+-  undemonstrated).
++  insufficient (hides a partial self-test).
+ - **Pair→frame alignment**: the chosen convention (interval-keyed /
+   start-frame / end-frame / midpoint) must be logged in-trace, and the
+-  emitted key count must match it. See `sampling-and-indexing`
+-  "Pair-to-frame label alignment".
+-
+-```python
+-# Minimal convention gate — grep for all four axis pass tokens.
++  emitted key count must match it.
++
++```python
++# Minimal convention gate — external anchor FIRST (correctness), then self-consistency.
++assert "external-anchor:pass" in run_trace, (
++    "external anchor not pass; sign convention not correctness-checked, "
++    "do not ship — see egomotion-estimation sign-convention external anchor")
++assert any(kw in run_trace for kw in (
++    "panning", "tilting", "dollying", "shifting", "expanding", "contracting")), (
++    "no prose description of camera motion found; `external-anchor:pass` "
++    "without prose counts as not-run — re-run the external anchor")
+ for token in ("sign-test:pan-left:pass",
+               "sign-test:pan-right:pass",
+               "sign-test:tilt-up:pass",
+               "sign-test:dolly-in:pass"):
+     assert token in run_trace, (
+-        f"missing {token}; sign-convention self-test incomplete, "
+-        f"do not ship — see egomotion-estimation sign-convention self-test")
++        f"missing {token}; 4-case self-consistency incomplete")
+ assert "pair-alignment:" in run_trace, (
+     "pair→frame alignment convention not logged; log and re-verify key count")
+ ```
+ 
+-## Gate 3 — Scene-grounded gate (mask overlays)
++Corrective action on failure: external-anchor miss → run
++`egomotion-estimation` "Sign-convention external anchor" on
++`frames[sample_ids[0]]`, `frames[sample_ids[1]]`; log prose; re-run
++classifier. 4-case miss → run `references/sign-convention-selftest.md`
++end-to-end. Prose keyword miss → re-write the anchor step to log the
++camera motion in English (not just a numeric dx/dy).
++
++## Gate 3 — Scene-grounded gate (mask overlays with proof-of-execution)
+ 
+ Gate 1 is tunable from inside the producing pipeline (loosening to clear
+-the band). Overlay 2–3 non-empty mask frames and record one-line verdicts
+-on whether each blob covers a real moving object. See
+-`dyn-object-masks` "Scene-grounded exit" and
+-`references/parallax-robust-masks.md` for the helper + rubric. Any
+-`false_positive` verdict → retighten the most recent loosening (do NOT
+-loosen further) and re-run the mask pipeline.
++the band). Gate 3 requires **artifacts on disk** that cannot be forged
++by writing a verdict string into the trace:
++
++1. **Overlay PNG file(s) written to disk** at a path logged in-trace.
++2. **Prose description per verdict** naming what the blob covers in
++   English scene-content vocabulary (e.g. "bottom-left blob overlaps
++   visible pedestrian wearing red jacket" / "upper-right blob covers
++   static building façade"), not just the enum tag.
++3. **Verdict enum** per inspected frame: `dynamic` / `false_positive` /
++   `ambiguous`.
+ 
+ ```python
+ verdicts = inspect_mask_overlays(masks, sampled_frames, sample_ids, k_frames=3)
++for v in verdicts:
++    # Proof-of-execution: PNG file must exist on disk.
++    assert os.path.exists(v["overlay_path"]), (
++        f"overlay PNG missing at {v['overlay_path']} — Gate 3 not run")
++    # Prose description cannot be a bare enum tag.
++    assert v.get("prose") and any(
++        kw in v["prose"].lower()
++        for kw in ("pedestrian","vehicle","car","person","cyclist","animal",
++                   "façade","facade","building","wall","sky","foliage","road",
++                   "parked","static")), (
++        f"verdict for frame {v['sample_id']} has no scene-content prose; "
++        f"a bare enum tag counts as not-run — re-open the overlay and describe")
++    assert v["verdict"] in ("dynamic","false_positive","ambiguous"), v
++# Any false_positive verdict → retighten the most recent loosening,
++# NOT loosen further; see dyn-object-masks "Scene-grounded exit".
+ assert all(v["verdict"] == "dynamic" for v in verdicts), verdicts
+ ```
++
++Gate 3 is required **unconditionally** — not only after loosening. A
++first-try pass through the numeric band is still self-consistent until
++anchored to real scene content.
+ 
+ Read `references/semantic-sanity-check.md` for the full branched retry
+ procedure across all three gates, including the scene-prior table and
+@@ -117,30 +172,34 @@
+ - [ ] **Sample-count invariant checked:** `len(sample_ids) == 1 + (n-1)//stride`; `sample_ids` is exactly `list(range(0, n, stride))` with no post-hoc insertion.
+ - [ ] Max frame index within video range and near sampled max.
+ - [ ] NPZ frame count matches sampling; CSR `shape` validated.
+-- [ ] **Gate 1 (numeric):** `empty_frac ≤ 0.20`, `0.01 ≤ max_cov ≤ 0.50`, no `X / Stay / X` sandwich, dominant label consistent with scene prior.
+-- [ ] **Gate 2 (convention):** all four sign-convention pass tokens present in-trace (`pan-left`, `pan-right`, `tilt-up`, `dolly-in`); pair→frame alignment convention logged.
+-- [ ] **Gate 3 (scene-grounded):** 2–3 overlay verdicts recorded; all `dynamic`; `max_cov > 0.30` after loosening triggers retighten, not another loosening pass.
++- [ ] **Gate 1 (numeric):** `empty_frac ≤ 0.20`, `0.01 ≤ max_cov ≤ 0.50`, no `X / Stay / X` sandwich, dominant label consistent with scene prior, `frac_non_stay ≤ 0.90`, no non-Stay direction dominates > 60% on a variable-motion scene.
++- [ ] **Gate 2 (convention):** `external-anchor:pass` in-trace AND a prose line with camera-motion vocabulary; all four self-consistency pass tokens present; pair→frame alignment convention logged.
++- [ ] **Gate 3 (scene-grounded):** 2–3 overlay PNG files exist on disk at logged paths; each verdict carries a prose scene-content description; all verdicts are `dynamic`; `max_cov > 0.30` after loosening triggers retighten, not another loosening pass.
+ 
+ # Common pitfalls
+-- Treating "format checks passed" as sufficient. A format-valid output can
+-  still be semantically broken — mostly empty masks, a `Pan / Stay / Pan`
+-  sandwich, an inverted Pan/Tilt sign, an off-by-one interval alignment,
+-  or an off-stride extra sample from `append(n-1)`. Every gate (sample
+-  count, numeric, convention, scene-grounded) must gate shipping; a gate
+-  the producing pipeline can trivially satisfy (e.g. "NPZ count equals
+-  sampled count" when sampled count is itself wrong) is self-consistent,
+-  not a check.
+-- Loosening parameters to clear a numeric gate the executor itself owns
+-  (e.g. `empty_frac`). Any gate the producing pipeline can tune is not a
+-  terminal check; pair it with a scene-grounded verdict (Gate 3) or a
+-  demonstration-based convention check (Gate 2) that cannot be satisfied
+-  by parameter tuning alone.
+-- Subjective "look at the overlay" checks the executor ticks without
+-  looking. Overlay inspection must write a per-frame verdict string into
+-  the trace (`"dynamic" | "false_positive" | "ambiguous"`) — a tick with
+-  no verdict counts as "not run".
+-- Selection-bias in self-testing: self-testing only the pipeline nodes
+-  that *feel* risky (sign, parallax, filter tuning) and skipping
++- **Ticked-but-not-executed gates.** The self-check list is being
++  completed without the gate's substantive action occurring: a
++  `sign-convention self-test: pass` line emitted without the four axis
++  tokens; a Gate-3 verdict string written without an overlay PNG on
++  disk; a prose-field left as a bare enum tag. Every gate line in-trace
++  must point at an artifact that could not be produced by the pipeline
++  alone — an actual file path, a four-token enumeration, a prose
++  sentence naming real scene content.
++- **Self-consistent gates.** Treating gates the producing pipeline can
++  trivially satisfy as terminal checks: format counts matching sampled
++  counts when sampled counts are themselves wrong; sign self-tests
++  whose classifier branch and assertion both read the same pinned
++  table; numeric bands satisfied by loosening the filters that
++  measured them. Pair any self-tunable gate with an external anchor
++  (real-pair observation, PNG on disk, task-spec reference pair).
++- **Loosening to clear a numeric gate the executor itself owns.** The
++  numeric band (`empty_frac`, `max_cov`, `frac_non_stay`) is tunable
++  from the mask filter stack and the threshold calibration — a
++  dominant-label or over-triggered-fallback distribution can pass the
++  gate by driving the band to a different wrong place. Red flags fire
++  back to the producing section; do NOT tune to clear them.
++- **Selection-bias in self-testing.** Self-testing only the pipeline
++  nodes that *feel* risky (sign, parallax, filter tuning) and skipping
+   primitive invariants (sample count, index range, trailing-frame
+-  alignment) the skill itself may silently violate. Run every gate,
+-  including the ones that look trivial.
++  alignment, dominant-direction fraction) the skill itself may silently
++  violate. Run every gate, including the ones that look trivial.
+--- before/references/adaptive-motion-thresholds.md
++++ after/references/adaptive-motion-thresholds.md
+@@ -1,8 +1,10 @@
+-# Adaptive motion thresholds — MAD-based, with fixed floors + smoothing
++# Adaptive motion thresholds — MAD-based, physical floor first
+ 
+ Trigger: egomotion-estimation's "Adaptive thresholding" pointer fires when
+ you need per-sequence thresholds (non-trivial sampling stride, unknown fps,
+-or your initial labels contradict the obvious scene prior).
++your initial labels contradict the obvious scene prior, the MAD-saturation
++check fires, or the fraction-non-Stay > 0.90 red flag fires at
++post-classification).
+ 
+ ## Role split (critical)
+ 
+@@ -18,12 +20,12 @@
+ stride automatically; the floor is a small absolute number that only
+ matters when the scene is nearly static (MAD ≈ 0).
+ 
+-**MAD assumes a quiescent noise band.** MAD breaks a second way too: on
++**MAD assumes a quiescent noise band.** MAD breaks a second way on
+ continuous-motion scenes (walking POV at near-constant velocity, panning
+-tripod) where almost every pair carries similar motion magnitude, MAD
++tripod) where almost every pair carries similar motion magnitude — MAD
+ measures the signal itself, not noise. `K × MAD` then sits just above
+ the signal and classifies the whole sequence as `Stay`. See Phase 2 for
+-the saturation diagnostic + fallback.
++the saturation diagnostic + fallback (and the mirror-failure hazard).
+ 
+ ## Phase 1 — Collect per-pair signals across the full sampled sequence
+ 
+@@ -64,7 +66,7 @@
+   thresholds (do NOT substitute `floor * stride`). Log a warning so the
+   semantic sanity check knows to be stricter.
+ 
+-## Phase 2 — MAD + fixed floor, with saturation fallback
++## Phase 2 — MAD + fixed floor, with saturation fallback (physical-floor first)
+ 
+ ```python
+ def mad(x):
+@@ -82,7 +84,7 @@
+ th_scale = max(SCALE_FLOOR_REL, K * mad(scales - 1.0))
+ ```
+ 
+-### MAD-saturation diagnostic + fallback
++### MAD-saturation diagnostic
+ 
+ ```python
+ def mad_saturated(signal, k=K):
+@@ -91,48 +93,70 @@
+     scenes, MAD is measuring the signal, not quiescent noise."""
+     s = np.asarray(signal)
+     return np.median(np.abs(s)) > k * mad(s)
+-
++```
++
++### Mirror-failure hazard
++
++The naive fallback `0.25 × median(|signal|)` is **itself a data-driven
++threshold on the same saturated distribution**. On a scene with large
++consistent motion (walking POV, dashcam), it drops to a small fraction
++of the motion and classifies ~every pair as non-Stay — the mirror of
++the MAD-saturated-high failure it was meant to fix. (iter_3 shipped
++dominant-`Stay`; iter_4 applied the fallback and shipped dominant-
++non-Stay with 17/18 pairs flagged. Same scene type, mirror-image
++failure.)
++
++### Fallback ordering
++
++```python
+ # Translation axis
+ if mad_saturated(dxs) or mad_saturated(dys):
++
++    # ---- First choice: PHYSICAL FLOOR ----
++    # The fixed TRANS_FLOOR_PX is a physical minimum-resolvable
++    # translation; on a scene where the real motion is well above the
++    # floor, this cleanly separates Stay from non-Stay. If sampling
++    # stride is large enough that per-pair motion resolution matters,
++    # a stride-informed physical floor (~1 px per 8 raw frames) is
++    # the right scale. This is NOT a stride-scaled floor — it's a
++    # physical quantity happens to be a function of stride.
++    th_trans = max(TRANS_FLOOR_PX, stride / 8.0)
++    print(f"adaptive: trans MAD saturated → physical floor "
++          f"th_trans={th_trans:.2f} (= max(TRANS_FLOOR_PX, stride/8))")
++
++    # ---- Second choice: quiet-mode noise reference (if bimodal) ----
++    # Only when the signal is clearly bimodal with a quiet mode and a
++    # motion mode. Detect: lower quartile is much smaller than upper
++    # quartile → the signal has a quiet population.
+     combined = np.r_[np.abs(dxs), np.abs(dys)]
+-    th_trans = max(TRANS_FLOOR_PX, 0.25 * np.median(combined))
+-    print(f"adaptive: trans MAD saturated → th_trans={th_trans:.2f} "
+-          f"(fallback = max(floor, 0.25*median|signal|))")
+-
+-# Rotation axis
++    q25, q75 = np.percentile(combined, [25, 75])
++    bimodal = q25 < 0.3 * q75
++    if bimodal:
++        th_trans = max(TRANS_FLOOR_PX, 3.0 * q25)
++        print(f"adaptive: bimodal signal → quiet-mode floor "
++              f"th_trans={th_trans:.2f} (= max(FLOOR, 3*q25))")
++
++    # ---- Last resort: 0.25 * median(|signal|) ----
++    # Diagnostic logging only. Do NOT ship a label distribution from
++    # this fallback without separately clearing the "fraction non-Stay
++    # > 0.90" red flag (see Phase 3). On a scene with large consistent
++    # motion, this fallback over-triggers the mirror failure.
++    last_resort = 0.25 * np.median(combined)
++    print(f"adaptive: diagnostic — 0.25*median|signal|={last_resort:.2f} "
++          f"(NOT shipped unless physical floor fails downstream red flags)")
++
++# Rotation axis — same ordering
+ if mad_saturated(rots):
+-    th_rot = max(ROT_FLOOR_RAD, 0.25 * np.median(np.abs(rots)))
+-    print(f"adaptive: rot MAD saturated → th_rot={th_rot:.4f}")
+-
+-# Scale axis
++    th_rot = max(ROT_FLOOR_RAD, np.deg2rad(0.5) * (stride / 8.0))
++    print(f"adaptive: rot MAD saturated → physical floor th_rot={th_rot:.4f}")
++
++# Scale axis — same ordering
+ if mad_saturated(scales - 1.0):
+-    th_scale = max(SCALE_FLOOR_REL, 0.25 * np.median(np.abs(scales - 1.0)))
+-    print(f"adaptive: scale MAD saturated → th_scale={th_scale:.4f}")
+-```
+-
+-Verification + corrective action — three failure modes:
+-
+-```python
+-# Mode 1: Floor dominates on a visibly moving sequence → floor too large
+-# (the usual symptom of mistakenly stride-scaling the floor).
+-dominated_by_floor = (th_trans == TRANS_FLOOR_PX and
+-                      K * max(mad(dxs), mad(dys)) < 0.5 * TRANS_FLOOR_PX)
+-if dominated_by_floor and max(np.abs(dxs).max(), np.abs(dys).max()) > TRANS_FLOOR_PX:
+-    raise AssertionError("floor dominates despite motion present; review calibration "
+-                         "(did you multiply the floor by stride?)")
+-
+-# Mode 2: `K × MAD` dominates far above motion signal → MAD saturated and
+-# saturation branch was NOT taken. Confirm the mad_saturated() check was
+-# applied before th_* was set.
+-raw_kmad_trans = K * max(mad(dxs), mad(dys))
+-median_abs_trans = np.median(np.r_[np.abs(dxs), np.abs(dys)])
+-if raw_kmad_trans > 1.5 * median_abs_trans and median_abs_trans > TRANS_FLOOR_PX:
+-    raise AssertionError(
+-        f"K×MAD={raw_kmad_trans:.2f} dominates median|signal|={median_abs_trans:.2f}; "
+-        f"MAD likely saturated, apply fallback (0.25*median|signal|)")
+-```
+-
+-## Phase 3 — Classify, then audit against the scene prior
++    th_scale = max(SCALE_FLOOR_REL, 0.001 * stride)
++    print(f"adaptive: scale MAD saturated → physical floor th_scale={th_scale:.4f}")
++```
++
++## Phase 3 — Classify, then audit the resulting distribution
+ 
+ ```python
+ SCENE_PRIORS = {
+@@ -147,21 +171,59 @@
+ labels_per_pair = classify(sigs, th_trans, th_rot, th_scale)
+ flat = [l for ls in labels_per_pair for l in ls]
+ dom = max(set(flat), key=flat.count) if flat else None
+-```
+-
+-Verification + corrective action on label distribution:
+-- `dom == prior["expected_dominant"]` and no label flips more than once
+-  per 3 samples → calibration OK, proceed.
+-- `dom in prior["forbid_dominant"]` and `dom == "Stay"` on a motion-prior
+-  scene → thresholds too **large**. Two possible causes, check in order:
+-  1. **MAD saturated by the signal**: `median(|signal|) > K × MAD(signal)`.
+-     Apply the Phase-2 fallback (`0.25 * median|signal|`) and re-classify.
+-  2. **Floor stride-scaled by mistake**: reset floors to the fixed
+-     constants above and re-run.
+-  Do NOT lower K below 2.5.
+-- Oscillating multi-label every sample → thresholds too **small**. Raise K
+-  to 4, or inspect the MAD input for outliers (one bad pair with huge
+-  residual can pull MAD down then push K*MAD above most pairs).
++
++# Fraction-non-Stay red flag — fires when the saturation fallback
++# over-triggered (threshold too low).
++frac_non_stay = sum(ls != ["Stay"] for ls in labels_per_pair) / max(1, len(labels_per_pair))
++
++# Dominant direction fraction (any single non-Stay direction)
++dominant_dir_frac = 0.0
++for d in ("Pan Left","Pan Right","Tilt Up","Tilt Down","Dolly In","Dolly Out"):
++    f = sum(d in ls for ls in labels_per_pair) / max(1, len(labels_per_pair))
++    dominant_dir_frac = max(dominant_dir_frac, f)
++```
++
++### Verification + corrective action — mirror-failure branches
++
++```python
++# Mode 1: Dominant Stay on a motion-prior scene (iter_3 symptom).
++# Cause: MAD saturated high; thresholds above the signal.
++if dom == "Stay" and SCENE_PRIORS[scene]["expected_dominant"] != "Stay":
++    # Apply Phase-2 physical-floor fallback (NOT 0.25*median) and re-classify.
++    raise AssertionError(
++        f"dominant Stay on motion-prior scene; MAD likely saturated. "
++        f"Apply physical floor max(TRANS_FLOOR_PX, stride/8) and re-run.")
++
++# Mode 2: frac_non_stay > 0.90 (iter_4 symptom).
++# Cause: fallback threshold too low — mirror of Mode 1.
++if frac_non_stay > 0.90:
++    # Switch to physical floor if you were using 0.25*median; or raise
++    # the physical floor if stride/8 is still too permissive.
++    raise AssertionError(
++        f"frac_non_stay={frac_non_stay:.2f} > 0.90; fallback likely "
++        f"over-triggered. Fix: switch to max(TRANS_FLOOR_PX, stride/8); "
++        f"do NOT tune to clear this red flag. Re-classify.")
++
++# Mode 3: One direction label dominates > 60% with varied-motion prior.
++# Cause: inverted polarity on that axis — NOT a threshold problem.
++if dominant_dir_frac > 0.60:
++    # Re-run the external-anchor step (references/sign-convention-selftest.md
++    # Layer A); do NOT retune thresholds to clear this.
++    raise AssertionError(
++        f"dominant_dir_frac={dominant_dir_frac:.2f} > 0.60; polarity "
++        f"likely inverted. Re-run external-anchor Layer A on a different "
++        f"real pair; do NOT retune thresholds.")
++
++# Mode 4: Floor dominates despite visible motion (floor stride-scaled by mistake).
++dominated_by_floor = (th_trans == TRANS_FLOOR_PX and
++                      K * max(mad(dxs), mad(dys)) < 0.5 * TRANS_FLOOR_PX)
++if dominated_by_floor and max(np.abs(dxs).max(), np.abs(dys).max()) > TRANS_FLOOR_PX:
++    raise AssertionError("floor dominates despite motion present; review calibration "
++                         "(did you multiply the floor by stride?)")
++
++# Mode 5: Oscillating multi-label every sample — thresholds too small.
++# Raise K to 4, or inspect MAD input for outliers.
++```
+ 
+ ## Phase 4 — Temporal smoothing (asymmetric)
+ 
+--- before/references/parallax-robust-masks.md
++++ after/references/parallax-robust-masks.md
+@@ -117,14 +117,23 @@
+     return out
+ ```
+ 
+-## Scene-grounded exit — overlay inspection + per-frame verdict
++## Scene-grounded exit — overlay PNG + prose verdict + enum
+ 
+ The numeric emptiness band (`empty_frac ≤ 0.20`, `max_cov ∈ [0.01, 0.50]`)
+ is tunable from inside the retry loop. On a parallactic scene, a static
+ near-field façade can produce a residual blob that passes the band after
+ loosening — the band alone cannot distinguish it from a real moving
+-object. Before shipping, overlay the mask on 2–3 sampled frames and
+-record a per-frame verdict.
++object. Before shipping, the gate requires three independent artifacts
++per inspected frame:
++
++1. **Overlay PNG file on disk** at a path logged in-trace (proof of
++   execution — a verdict dict written in memory with no PNG counts as
++   not-run).
++2. **Prose line** naming what the largest blob covers in English
++   scene-content vocabulary (`pedestrian`, `vehicle`, `cyclist`,
++   `façade`, `building`, `sky`, `foliage`, `parked`, etc.). A bare enum
++   tag counts as not-run.
++3. **Verdict enum** in `{dynamic, false_positive, ambiguous}`.
+ 
+ ```python
+ import os, cv2, numpy as np
+@@ -140,11 +149,13 @@
+                           k_frames=3, out_dir="overlays"):
+     """Save overlays for the max-cov, first-non-empty, and one random
+     non-empty mask frame. Returns a list of verdict dicts (one per
+-    inspected frame)."""
++    inspected frame). The executor must open each PNG and fill
++    verdict['prose'] + verdict['verdict'] by looking at the image."""
+     os.makedirs(out_dir, exist_ok=True)
+     non_empty = [i for i, m in enumerate(masks) if m.any()]
+     if not non_empty:
+-        return [{"idx": None, "verdict": "all_empty"}]
++        return [{"idx": None, "verdict": "all_empty",
++                 "overlay_path": None, "prose": "no non-empty masks"}]
+ 
+     covs = [(i, float(masks[i].mean())) for i in non_empty]
+     max_cov_i = max(covs, key=lambda t: t[1])[0]
+@@ -156,6 +167,11 @@
+     for i in picks:
+         png = os.path.join(out_dir, f"overlay_{sample_ids[i]}.png")
+         cv2.imwrite(png, _overlay(sampled_frames_bgr[i], masks[i]))
++        # Verify the PNG actually hit disk (proof-of-execution).
++        assert os.path.exists(png) and os.path.getsize(png) > 0, (
++            f"overlay PNG missing or empty at {png}")
++        print(f"overlay-written: sample_id={sample_ids[i]} path={png}")
++
+         n, cc, stats, cents = cv2.connectedComponentsWithStats(
+             masks[i].astype(np.uint8), 8)
+         blobs = []
+@@ -171,22 +187,48 @@
+                               aspect=float(aspect)))
+         verdicts.append(dict(idx=i, sample_id=int(sample_ids[i]),
+                              overlay_path=png, blobs=blobs,
+-                             verdict="pending"))
++                             prose=None, verdict=None))  # executor fills these
+     return verdicts
+ ```
+ 
+-Per-frame verdict rubric — open each overlay PNG and classify the largest
+-blob with one of three labels, then write it back into
+-`verdicts[i]["verdict"]`:
+-
+-| Verdict          | Observable in overlay                                       | Next action                               |
+-|------------------|-------------------------------------------------------------|-------------------------------------------|
+-| `dynamic`        | blob covers a pedestrian / vehicle / cyclist / animal       | continue                                  |
+-| `false_positive` | blob covers a static façade, parked car, sky, road, foliage | retighten (see below); do NOT loosen more |
+-| `ambiguous`      | blob covers a boundary / mixed region                       | retighten by one step, re-run             |
+-
+-Minimum pass bar: at least `k_frames - 1` verdicts are `dynamic`; none is
+-`false_positive`.
++### Per-frame verdict rubric
++
++Open each overlay PNG; identify the largest blob (center + area in
++`blobs[]`); write the prose + enum back into the verdict dict. Prose
++must include at least one scene-content word from the English
++vocabulary table below.
++
++| Verdict          | Observable in overlay                                       | Prose vocabulary (choose at least one)                       | Next action                               |
++|------------------|-------------------------------------------------------------|--------------------------------------------------------------|-------------------------------------------|
++| `dynamic`        | blob covers a moving object                                 | pedestrian / vehicle / car / person / cyclist / animal       | continue                                  |
++| `false_positive` | blob covers a static scene region                            | façade / facade / building / wall / sky / foliage / road / parked / static | retighten (see below); do NOT loosen more |
++| `ambiguous`      | blob covers a boundary / mixed region                       | boundary / shadow / partial / edge                           | retighten by one step, re-run             |
++
++Example prose: `"overlay_14.png: bottom-left blob overlaps a visible
++pedestrian walking across road"` → verdict `dynamic`. Or:
++`"overlay_14.png: upper-right blob covers a static building façade,
++no motion"` → verdict `false_positive`.
++
++Minimum pass bar: at least `k_frames - 1` verdicts are `dynamic`; none
++is `false_positive`; every verdict has a corresponding PNG on disk and
++a non-empty prose line.
++
++```python
++# Proof-of-execution assertions — the gate itself.
++for v in verdicts:
++    assert v.get("overlay_path") and os.path.exists(v["overlay_path"]), (
++        f"verdict for frame {v.get('sample_id')} has no on-disk PNG")
++    assert v.get("prose"), (
++        f"verdict for frame {v['sample_id']} has no prose; re-open the PNG")
++    text = v["prose"].lower()
++    assert any(kw in text for kw in (
++        "pedestrian","vehicle","car","person","cyclist","animal",
++        "façade","facade","building","wall","sky","foliage","road",
++        "parked","static","boundary","shadow","partial","edge")), (
++        f"prose '{v['prose']}' lacks scene-content vocabulary; a bare enum "
++        f"or numeric-only description counts as not-run")
++    assert v["verdict"] in ("dynamic","false_positive","ambiguous"), v
++```
+ 
+ ## Ordered retighten branch — undo the last loosening step
+ 
+@@ -222,6 +264,7 @@
+ empty_frac = sum(not m.any() for m in final_masks) / len(final_masks)
+ max_cov    = max(m.mean() for m in final_masks) if final_masks else 0.0
+ verdicts   = inspect_mask_overlays(final_masks, frames_bgr, sample_ids)
++# Executor opens each PNG and fills prose + verdict before continuing.
+ scene_ok   = all(v.get("verdict") == "dynamic" for v in verdicts)
+ loosened   = bool(state.get("loosen_log"))
+ 
+@@ -233,14 +276,11 @@
+ 
+ # Branch B — façade slipped through at any time
+ if max_cov > 0.50:
+-    # Tighten MAX_ASPECT first (6 → 5); do NOT lower MAX_AREA below 0.25.
+     raise AssertionError(f"façade slab (max_cov={max_cov:.2f}); "
+                          f"tighten MAX_ASPECT and re-run")
+ 
+ # Branch C — loosening-driven inflation (scene-grounded red flag)
+ if loosened and max_cov > 0.30:
+-    # The retry loop reached the band only by accepting large residual.
+-    # Retighten the most recent loosening step, do not keep loosening.
+     name = retighten_once(state)
+     raise AssertionError(f"loosening-driven inflation "
+                          f"(max_cov={max_cov:.3f} after loosening); "
+@@ -253,6 +293,6 @@
+                          f"retightened '{name}', re-run")
+ ```
+ 
+-If all branches clear and verdicts are all `dynamic`, cross-check once
+-more via the overlay audit in `references/semantic-sanity-check.md`
+-(secondary) before shipping.
++If all branches clear and verdicts are all `dynamic` with on-disk PNGs
++and prose lines, cross-check once more via the overlay audit in
++`references/semantic-sanity-check.md` (secondary) before shipping.
+--- before/references/semantic-sanity-check.md
++++ after/references/semantic-sanity-check.md
+@@ -5,10 +5,12 @@
+ negative), OR when source frames are accessible and you want a precommit
+ audit across all three gates.
+ 
+-Structure: Gate 1 (numeric audit) → Gate 2 (convention) → Gate 3
+-(scene-grounded verdict) → branch to the right re-tune → re-run the
+-producing pipeline → re-audit. Gates 2 and 3 exist because Gate 1 is
+-tunable from inside the producing pipeline.
++Structure: Gate 1 (numeric audit) → Gate 2 (convention: external anchor +
++self-consistency) → Gate 3 (scene-grounded verdict with PNG + prose) →
++branch to the right re-tune → re-run the producing pipeline → re-audit.
++Gates 2 and 3 exist because Gate 1 is tunable from inside the producing
++pipeline. Gate 2's external-anchor layer exists because its
++self-consistency layer alone is tautological.
+ 
+ ## Pass 1 — Numeric audit of written outputs
+ 
+@@ -50,6 +52,18 @@
+         if c == {"Stay"} and p == nx and p is not None and p != {"Stay"}:
+             bad.append(i)
+     return bad
++
++def label_fractions(pair_labels):
++    """Return frac_non_stay and the max single non-Stay direction fraction."""
++    n = max(1, sum(1 for s in pair_labels if s is not None))
++    frac_non_stay = sum(1 for s in pair_labels
++                        if s is not None and s != {"Stay"}) / n
++    dirs = ("Pan Left","Pan Right","Tilt Up","Tilt Down","Dolly In","Dolly Out")
++    dominant_dir_frac = 0.0
++    for d in dirs:
++        f = sum(1 for s in pair_labels if s is not None and d in s) / n
++        dominant_dir_frac = max(dominant_dir_frac, f)
++    return frac_non_stay, dominant_dir_frac
+ ```
+ 
+ ## Verification + corrective action — branched
+@@ -74,9 +88,6 @@
+ 
+ ```python
+ if dist["max_cov"] > 0.50:
+-    # A single component covers >50% of frame — almost certainly a
+-    # foreground slab or façade. Tighten MAX_ASPECT first (6 → 5), then
+-    # inspect the saved overlay for the offending frame.
+     raise AssertionError(
+         f"over-permissive: max_cov={dist['max_cov']:.2f}; "
+         f"tighten MAX_ASPECT and re-run")
+@@ -88,18 +99,12 @@
+ pair_labels = flatten_intervals(instructions_json, n_sampled)
+ bad = find_x_stay_x(pair_labels)
+ if bad:
+-    # A real transition was collapsed by over-wide smoothing OR the middle
+-    # pair's thresholds were too high. Return to egomotion-estimation:
+-    #   1. drop the mode/median smoothing step
+-    #   2. if the middle pair's |dx|,|dy| or rot are still below th_*, the
+-    #      thresholds are too large — re-run calibration confirming floors
+-    #      are the FIXED constants, not stride-scaled.
+     raise AssertionError(
+         f"X/Stay/X sandwich at pair indices {bad}; retune per "
+         f"references/adaptive-motion-thresholds.md and re-run")
+ ```
+ 
+-### Branch D — scene prior violated
++### Branch D — scene prior / dominant-fraction violated
+ 
+ ```python
+ SCENE_PRIORS = {
+@@ -116,31 +121,38 @@
+     return max(set(flat), key=flat.count) if flat else None
+ 
+ prior = SCENE_PRIORS.get(scene_type)
++frac_non_stay, dominant_dir_frac = label_fractions(pair_labels)
++
+ if prior and label_dominant(pair_labels) in prior["forbid_dominant"]:
+-    # Thresholds mis-calibrated. Likely cause when dominant is 'Stay' on
+-    # a motion-prior scene: floor stride-scaled by mistake. Reset floors
+-    # to the fixed constants in references/adaptive-motion-thresholds.md
+-    # and re-run calibration.
+-    # Alternative cause when dominant is a non-Stay motion label that
+-    # points the WRONG DIRECTION (e.g. walking POV coming back as
+-    # consistent Dolly Out, or Pan labels inverted): the sign convention
+-    # is flipped. Run the sign-convention self-test — see Branch F.
++    # Thresholds mis-calibrated (dominant Stay on motion scene → MAD
++    # saturated high; see references/adaptive-motion-thresholds.md Mode 1).
+     raise AssertionError(
+         f"prior violated: dominant={label_dominant(pair_labels)} "
+-        f"forbidden for scene={scene_type}; retune calibration or "
+-        f"run sign-convention self-test (Branch F)")
++        f"forbidden for scene={scene_type}; retune calibration")
++
++if frac_non_stay > 0.90:
++    # Fallback over-triggered (threshold too low). See Mode 2 — prefer
++    # a physical floor over 0.25*median.
++    raise AssertionError(
++        f"frac_non_stay={frac_non_stay:.2f} > 0.90; MAD-saturation "
++        f"fallback likely over-triggered. Switch to physical floor "
++        f"max(TRANS_FLOOR_PX, stride/8) in adaptive thresholding; do "
++        f"NOT tune to clear this red flag.")
++
++if dominant_dir_frac > 0.60:
++    # Polarity likely inverted on the dominant axis — NOT a threshold
++    # problem. Re-run Branch F (external anchor on a different pair).
++    raise AssertionError(
++        f"dominant_dir_frac={dominant_dir_frac:.2f} > 0.60; polarity "
++        f"likely inverted. Re-run external anchor (Branch F) on a "
++        f"different real sampled pair; do NOT retune thresholds.")
+ ```
+ 
+ ### Branch E — loosening-driven inflation (`max_cov > 0.30` after loosening)
+ 
+ ```python
+-# This branch exists because Branch A is self-tunable: the producing
+-# pipeline can satisfy A by loosening until static façade/parallax
+-# residual passes through. Pair the band with a loosening-aware red flag.
+-loosen_log = read_mask_loosen_log()        # from the mask retry loop state
++loosen_log = read_mask_loosen_log()
+ if loosen_log and dist["max_cov"] > 0.30:
+-    # Retighten the most recent loosening step; do NOT keep loosening.
+-    # Retighten order (reverse of loosen): K_MAD ↑ → MAX_AREA ↓ → persist on.
+     raise AssertionError(
+         f"loosening-driven inflation: max_cov={dist['max_cov']:.3f} "
+         f"with loosen_log={loosen_log}; retighten the most recent step "
+@@ -152,21 +164,36 @@
+ ```python
+ # Direction labels and pair→frame alignment are decision points that flip
+ # every label or shift every interval if silently wrong. Both must be
+-# demonstrated this run (not asserted in a comment).
++# demonstrated this run — and the sign convention requires BOTH layers:
++# external anchor on a real pair (correctness) AND self-consistency.
+ run_trace = read_run_trace()
+ 
+-if "sign-convention self-test: pass" not in run_trace:
+-    # Run references/sign-convention-selftest.md end-to-end. If any case
+-    # fails, flip the classifier polarity (or fix src/dst ordering), not
+-    # the self-test; re-run until all three cases pass.
+-    raise AssertionError(
+-        "sign-convention self-test did not pass this run — do not ship; "
+-        "see references/sign-convention-selftest.md")
++# Layer A — correctness anchor on a real sampled pair
++if "external-anchor:pass" not in run_trace:
++    raise AssertionError(
++        "external-anchor:pass missing — sign convention has only been "
++        "self-consistency-tested (which is tautological). Run Layer A "
++        "of references/sign-convention-selftest.md on frames[sample_ids[0]], "
++        "frames[sample_ids[1]] before shipping.")
++
++# Prose line check — a pass token without a prose line counts as not-run.
++if not any(kw in run_trace for kw in (
++        "panning", "tilting", "dollying", "shifting",
++        "expanding", "contracting")):
++    raise AssertionError(
++        "external-anchor:pass present but no prose camera-motion "
++        "description found; a pass token without prose counts as "
++        "not-run — re-run the external anchor and log the prose.")
++
++# Layer B — self-consistency on four axes
++for token in ("sign-test:pan-left:pass", "sign-test:pan-right:pass",
++              "sign-test:tilt-up:pass",  "sign-test:dolly-in:pass"):
++    if token not in run_trace:
++        raise AssertionError(
++            f"missing {token}; 4-case self-consistency incomplete — "
++            f"see references/sign-convention-selftest.md Layer B")
+ 
+ if "pair-alignment:" not in run_trace:
+-    # Log the chosen convention from sampling-and-indexing in-trace
+-    # (interval-keyed by default, start-frame with explicit terminal Stay
+-    # as fallback). Verify the emitted key count matches the convention.
+     raise AssertionError(
+         "pair→frame alignment convention not logged — "
+         "see sampling-and-indexing 'Pair-to-frame label alignment'")
+@@ -175,20 +202,29 @@
+ ## Pass 2 — Overlay audit + per-frame verdict (primary for mask semantics)
+ 
+ Even after Pass 1 passes, overlay 2–3 non-empty mask frames and record a
+-verdict per frame. See `references/parallax-robust-masks.md`
+-→ "Scene-grounded exit" for the `inspect_mask_overlays` helper and the
+-3-value rubric (`dynamic` / `false_positive` / `ambiguous`).
++verdict per frame — with a PNG on disk, a prose scene-content line, and
++an enum tag. See `references/parallax-robust-masks.md` → "Scene-grounded
++exit" for the `inspect_mask_overlays` helper and the vocabulary rubric.
+ 
+ ```python
+ verdicts = inspect_mask_overlays(dist["masks"], frames_bgr, sample_ids,
+                                  k_frames=3, out_dir="overlays")
+-# Executor fills verdict strings by opening each overlay PNG.
+-if any(v["verdict"] in ("false_positive", "ambiguous") for v in verdicts):
+-    # Retighten (NOT loosen) and re-run; see Branch E / parallax-robust-masks.
+-    raise AssertionError(f"scene-grounded verdict failed: {verdicts}")
+-```
+-
+-Verification: if all verdicts are `dynamic` AND Branches A–F all pass,
+-ship. If any branch raised, fix per that branch's corrective action and
+-re-audit all gates from the top (gate ordering matters — a fix to
+-Branch F may invalidate Pass 1 numbers).
++# Executor opens each PNG and fills prose + verdict.
++
++# Proof-of-execution checks — a dict with no on-disk PNG, or with no
++# prose, counts as "not run" and blocks shipping.
++for v in verdicts:
++    if not (v.get("overlay_path") and os.path.exists(v["overlay_path"])):
++        raise AssertionError(f"overlay PNG missing for {v}; Gate 3 not run")
++    if not v.get("prose"):
++        raise AssertionError(f"prose missing for {v}; re-open the PNG")
++    if v["verdict"] in ("false_positive", "ambiguous"):
++        # Retighten (NOT loosen) and re-run; see Branch E / parallax-robust-masks.
++        raise AssertionError(f"scene-grounded verdict failed: {verdicts}")
++```
++
++Verification: if all verdicts are `dynamic` with PNGs on disk and prose
++lines AND Branches A–F all pass, ship. If any branch raised, fix per
++that branch's corrective action and re-audit all gates from the top
++(gate ordering matters — a fix to Branch F may invalidate Pass 1
++numbers; a Branch D polarity fix may require re-running Branch F).
+--- before/references/sign-convention-selftest.md
++++ after/references/sign-convention-selftest.md
+@@ -1,12 +1,26 @@
+-# Sign-convention self-test — synthetic shift + upscale (4 cases)
+-
+-Trigger: `egomotion-estimation`'s "Sign-convention self-test" pointer fires
+-before any real-pair classification. The direction of a Pan / Tilt / Dolly
+-label flips with the `src`/`dst` ordering of `cv2.estimateAffinePartial2D`
+-and with the sign convention mapping `(tx, ty, scale)` → label. A one-line
+-code comment asserting the convention is not a check — only a runtime pass
+-through the exact classifier pipeline is, and the pass must cover **every
+-axis the classifier emits** (both Pan signs, Tilt, Dolly).
++# Sign-convention external anchor + 4-case self-consistency
++
++Trigger: `egomotion-estimation`'s "Sign-convention external anchor" pointer
++fires before any real-pair classification. The direction of a Pan / Tilt /
++Dolly label flips with the `src`/`dst` ordering of
++`cv2.estimateAffinePartial2D` and with the sign convention mapping
++`(tx, ty, scale)` → label. **A 4-case synthetic self-test alone is a
++tautology** — the classifier branch and the assertion both derive from
++the same pinned table, so the test can never catch an inverted table. The
++gate therefore has two layers:
++
++- **Layer A — External anchor on a real sampled pair** (correctness
++  check). Loads a real pair, tracks features, logs the observed
++  displacement and a prose description of the actual camera motion, and
++  verifies the classifier agrees with the prose. This is the only layer
++  that can catch an inverted pinned table.
++- **Layer B — 4-case self-consistency** (internal consistency check).
++  Confirms every emitted axis has an in-sync polarity branch given the
++  pinned table.
++
++Layer A is **required**; Layer B alone is not sufficient. If the task
++spec provides a reference `(frame_i, frame_j) → label` example, that
++example overrides both layers (strongest anchor).
+ 
+ ## Pinned convention (keyed to the actual API call)
+ 
+@@ -26,11 +40,156 @@
+ | `scale > 1`     | content **larger** in curr          | camera moved **forward** | `Dolly In`  |
+ | `scale < 1`     | content **smaller** in curr         | camera moved **backward**| `Dolly Out` |
+ 
+-If you reverse `src`/`dst` (pass curr_pts as src), every row above flips.
+-Do not derive the convention from a comment — run the 4-case self-test
+-below.
+-
+-## Runnable self-test — hard gate before classification
++**Warning.** This table assumes `src=prev, dst=curr` AND the standard
++image coordinate frame (y-down). If `src/dst` are reversed, every row
++flips. A self-test derived from this table (code reads the table to
++classify; assertion reads the table to pin the expected label) **cannot
++catch an inverted mapping** — do not derive the convention from a
++comment and do not treat the 4-case gate as a correctness check. Run
++Layer A below first.
++
++## Layer A — External anchor on a real sampled pair (correctness)
++
++```python
++import cv2, numpy as np
++
++def track_features_for_anchor(prev_gray, curr_gray, n_features=3):
++    """Pick a handful of strong corners that survive LK; return matched
++    (prev_pts, curr_pts) arrays of shape (k, 2)."""
++    pts0 = cv2.goodFeaturesToTrack(prev_gray, maxCorners=200,
++                                   qualityLevel=0.02, minDistance=16)
++    if pts0 is None or len(pts0) < n_features:
++        return None, None
++    pts1, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, pts0, None)
++    ok = (st.ravel() == 1)
++    g0 = pts0[ok].reshape(-1, 2); g1 = pts1[ok].reshape(-1, 2)
++    if len(g0) < n_features:
++        return None, None
++    # Keep the top-k by displacement magnitude so a dominant motion
++    # shows up above noise.
++    disp = np.linalg.norm(g1 - g0, axis=1)
++    idx = np.argsort(-disp)[:n_features]
++    return g0[idx], g1[idx]
++
++def describe_camera_motion(dx_med, dy_med, scale_est, px_floor=1.5,
++                           scale_floor=0.005):
++    """Translate observed median displacement + scale into a one-line
++    English description of what the CAMERA is doing. Pinned table:
++    content right (dx>0)  → camera panning LEFT
++    content left  (dx<0)  → camera panning RIGHT
++    content down  (dy>0)  → camera tilting UP
++    content up    (dy<0)  → camera tilting DOWN
++    content larger (s>1)  → camera dollying IN
++    content smaller(s<1)  → camera dollying OUT"""
++    parts = []
++    if abs(scale_est - 1) > scale_floor:
++        parts.append("content expanding from center — camera is dollying IN"
++                     if scale_est > 1 else
++                     "content contracting toward center — camera is dollying OUT")
++    if abs(dx_med) > px_floor and abs(dx_med) >= abs(dy_med):
++        parts.append("content shifting RIGHT across frame — camera is panning LEFT"
++                     if dx_med > 0 else
++                     "content shifting LEFT across frame — camera is panning RIGHT")
++    if abs(dy_med) > px_floor and abs(dy_med) > abs(dx_med):
++        parts.append("content shifting DOWN in frame — camera is tilting UP"
++                     if dy_med > 0 else
++                     "content shifting UP in frame — camera is tilting DOWN")
++    return "; ".join(parts) if parts else "no dominant motion — likely Stay"
++
++def external_anchor(prev_bgr, curr_bgr, classify_from_M, estimate_from_pair,
++                    sample_id_prev, sample_id_curr):
++    """Correctness anchor on a real sampled pair. Must run before any
++    per-pair classification is trusted. Returns None on pass; raises
++    AssertionError on fail with a corrective action."""
++    prev_g = cv2.cvtColor(prev_bgr, cv2.COLOR_BGR2GRAY)
++    curr_g = cv2.cvtColor(curr_bgr, cv2.COLOR_BGR2GRAY)
++
++    g0, g1 = track_features_for_anchor(prev_g, curr_g, n_features=3)
++    if g0 is None:
++        raise AssertionError(
++            f"external anchor: too few trackable features on pair "
++            f"({sample_id_prev}, {sample_id_curr}); pick a different real "
++            f"pair (do NOT skip — a skipped anchor ships inverted labels)")
++
++    dx_med = float(np.median(g1[:, 0] - g0[:, 0]))
++    dy_med = float(np.median(g1[:, 1] - g0[:, 1]))
++
++    M = estimate_from_pair(prev_g, curr_g)
++    scale = float(np.hypot(M[0, 0], M[1, 0]))
++    emitted = classify_from_M(M)
++    prose = describe_camera_motion(dx_med, dy_med, scale)
++
++    # Log the observed displacement + prose + emitted label so the trace
++    # carries a line Gate 2 can grep (and that a self-consistent code
++    # path cannot forge).
++    print(f"external-anchor: pair=({sample_id_prev},{sample_id_curr}) "
++          f"dx_obs={dx_med:+.2f} dy_obs={dy_med:+.2f} scale_obs={scale:.4f} "
++          f"prose='{prose}' emitted={emitted}")
++
++    # Correctness assertion: the prose and the emitted label must agree
++    # on the dominant axis's direction.
++    if _prose_disagrees_with_label(prose, emitted):
++        raise AssertionError(
++            f"external anchor FAILED: emitted {emitted} but prose says "
++            f"'{prose}'. The pinned table is inverted on the disagreeing "
++            f"axis for this task. Fix: flip the polarity branch in "
++            f"classify_from_M on the disagreeing axis (dx>0↔Pan Left/Right "
++            f"OR dy>0↔Tilt Up/Down OR scale>1↔Dolly In/Out). Do NOT "
++            f"re-word the prose; do NOT skip. Re-run external_anchor "
++            f"until pass, then re-run Layer B self-consistency.")
++    print("external-anchor:pass")
++
++def _prose_disagrees_with_label(prose, emitted):
++    pairs = [
++        ("panning LEFT",  "Pan Left"),
++        ("panning RIGHT", "Pan Right"),
++        ("tilting UP",    "Tilt Up"),
++        ("tilting DOWN",  "Tilt Down"),
++        ("dollying IN",   "Dolly In"),
++        ("dollying OUT",  "Dolly Out"),
++    ]
++    for prose_kw, label in pairs:
++        if prose_kw in prose and label not in emitted:
++            # Prose asserts motion the classifier did not emit.
++            return True
++    return False
++```
++
++### Layer A corrective action branches
++
++- **Pass** (`external-anchor:pass`): the pinned table matches reality
++  on every observed axis of the sampled pair. Proceed to Layer B.
++- **Prose/label disagreement on one axis**: flip ONLY the disagreeing
++  axis's polarity in `classify_from_M` (e.g. `"Pan Left" if dx > 0`
++  → `"Pan Left" if dx < 0`). Do NOT change the prose generator (that
++  encodes the physics). Do NOT change `src`/`dst` ordering unless all
++  three axes disagree. Re-run external_anchor on the same pair.
++- **Prose/label disagreement on all three axes**: `src`/`dst` ordering
++  is reversed. Fix the call to
++  `estimateAffinePartial2D(src=prev_pts, dst=curr_pts)` (not the
++  reverse). Re-run external_anchor.
++- **Too few trackable features**: pick a different sampled pair with
++  more structure (prefer a pair where the median raw-feature flow is
++  larger than 2 px). Do NOT skip — a skipped anchor ships inverted
++  labels silently.
++
++### Dominant-direction red flag (post-classification)
++
++After classifying all pairs, compute `frac_non_stay` and the per-label
++fraction over all non-Stay direction labels. If any single direction
++label (`Pan Right`, `Pan Left`, `Tilt Up`, `Tilt Down`, `Dolly In`,
++`Dolly Out`) exceeds 60% on a scene with varied motion, OR if
++`frac_non_stay > 0.90`, re-run `external_anchor` on a different sampled
++pair before shipping. The combination "dominant one-direction + a
++tautological self-test" is the exact signature of an inverted pinned
++table.
++
++## Layer B — Runnable 4-case self-consistency
++
++Only after Layer A passes, run this to confirm every emitted axis has
++an in-sync polarity branch given the pinned table. This is a
++self-consistency check, not a correctness check — a tautological pass
++here is fine as long as Layer A passed first.
+ 
+ ```python
+ import cv2, numpy as np
+@@ -52,7 +211,6 @@
+     return lbl or ["Stay"]
+ 
+ def estimate_from_pair(prev_gray, curr_gray):
+-    """The EXACT estimator the production path uses. Keep in sync."""
+     pts0 = cv2.goodFeaturesToTrack(prev_gray, maxCorners=400,
+                                    qualityLevel=0.01, minDistance=8)
+     pts1, st, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, pts0, None)
+@@ -68,77 +226,59 @@
+     return scaled[cy - H // 2 : cy - H // 2 + H,
+                   cx - W // 2 : cx - W // 2 + W]
+ 
+-def sign_convention_selftest(sample_frame_bgr):
+-    """Returns None on pass; raises AssertionError on fail with diagnosis.
+-    Prints one pass token per case for Gate 2 grepping."""
++def sign_convention_selfconsistency(sample_frame_bgr):
+     gray = cv2.cvtColor(sample_frame_bgr, cv2.COLOR_BGR2GRAY)
+-    H, W = gray.shape
+     SHIFT_PX = 8
+-    results = []
+-
+-    # Case 1: horizontal +shift (content shifts RIGHT in curr) → Pan Left
+-    M = estimate_from_pair(gray, np.roll(gray, +SHIFT_PX, axis=1))
+-    results.append(("pan-left",   float(M[0, 2]), classify_from_M(M), "Pan Left"))
+-
+-    # Case 2: horizontal -shift (content shifts LEFT in curr) → Pan Right
+-    M = estimate_from_pair(gray, np.roll(gray, -SHIFT_PX, axis=1))
+-    results.append(("pan-right",  float(M[0, 2]), classify_from_M(M), "Pan Right"))
+-
+-    # Case 3: vertical +shift (content shifts DOWN in curr, axis=0) → Tilt Up
+-    # Rationale: image y grows downward; ty>0 in M means content moved DOWN
+-    # between prev and curr, which under src=prev,dst=curr means the camera
+-    # tilted UP (the world shifted down in the frame).
+-    M = estimate_from_pair(gray, np.roll(gray, +SHIFT_PX, axis=0))
+-    results.append(("tilt-up",    float(M[1, 2]), classify_from_M(M), "Tilt Up"))
+-
+-    # Case 4: upscale ~1.05 (content LARGER in curr) → Dolly In
+-    M = estimate_from_pair(gray, _upscale_and_crop(gray, 1.05))
+-    scale = float(np.hypot(M[0, 0], M[1, 0]))
+-    results.append(("dolly-in",   scale, classify_from_M(M), "Dolly In"))
+-
+-    # Verification + corrective action
+-    for name, measured, got, expected in results:
++    cases = [
++        ("pan-left",  np.roll(gray, +SHIFT_PX, axis=1), "Pan Left"),
++        ("pan-right", np.roll(gray, -SHIFT_PX, axis=1), "Pan Right"),
++        ("tilt-up",   np.roll(gray, +SHIFT_PX, axis=0), "Tilt Up"),
++        ("dolly-in",  _upscale_and_crop(gray, 1.05),    "Dolly In"),
++    ]
++    for name, curr, expected in cases:
++        M = estimate_from_pair(gray, curr)
++        got = classify_from_M(M)
+         if expected not in got:
+             raise AssertionError(
+-                f"sign-convention self-test FAILED on {name}: "
+-                f"measured={measured:.3f}, emitted={got}, expected={expected}. "
+-                f"Flip the sign branch for this axis in classify_from_M (do "
+-                f"NOT change the self-test). Common fixes: swap `dx>0 ↔ Pan "
+-                f"Left/Right` polarity, swap `dy>0 ↔ Tilt Up/Down` polarity, "
+-                f"or verify estimateAffinePartial2D was called as "
+-                f"src=prev_pts, dst=curr_pts (not reversed).")
+-        print(f"sign-test:{name}:pass")   # Gate 2 grep token
+-    return None  # all four pass → convention is pinned correctly
++                f"self-consistency FAILED on {name}: emitted={got}, "
++                f"expected={expected}. Flip the sign branch for this axis "
++                f"in classify_from_M. Then re-run Layer A to confirm the "
++                f"flipped branch agrees with the real-pair prose.")
++        print(f"sign-test:{name}:pass")
+ ```
+ 
+ ## Verification + corrective action
+ 
+-Run `sign_convention_selftest(any_sampled_frame_bgr)` once at the top of
+-the egomotion workflow (after sampling, before per-pair classification).
++Run order (both layers required before any per-pair classification):
++
++1. `external_anchor(prev_bgr, curr_bgr, ...)` on
++   `frames[sample_ids[0]], frames[sample_ids[1]]`. Emits
++   `external-anchor:pass` (+ a prose line Gate 2 greps for English
++   camera-motion vocabulary).
++2. `sign_convention_selfconsistency(any_sampled_frame_bgr)`. Emits
++   four tokens `sign-test:{pan-left,pan-right,tilt-up,dolly-in}:pass`.
++3. Only then classify real pairs.
++
+ Branches:
+ 
+-- **All 4 cases pass** → the classifier polarity matches the pinned table
+-  above on every emitted axis. Proceed to real-pair classification. The
+-  four pass tokens (`sign-test:pan-left:pass`, `sign-test:pan-right:pass`,
+-  `sign-test:tilt-up:pass`, `sign-test:dolly-in:pass`) must appear
+-  in-trace — Gate 2 in `output-validation` greps for each one.
+-- **Any case fails** → do NOT ship the current classifier. Options, in
+-  order:
+-  1. Confirm `estimateAffinePartial2D(src=prev_pts, dst=curr_pts)` ordering
+-     — not reversed. If reversed, fix the call site and re-run self-test.
+-     (A reversed ordering flips every row — all four cases fail.)
+-  2. If the ordering is correct but a single axis's label is inverted,
+-     flip the polarity in `classify_from_M` on that axis only
+-     (`dx > 0 ↔ Pan Left`, `dy > 0 ↔ Tilt Up`) and re-run the self-test
+-     until all 4 cases pass.
+-  3. Only then re-run per-pair classification on real frames.
+-- **`goodFeaturesToTrack` returns too few points on the self-test frame**
+-  (uniform/low-texture) → pick a different sampled frame with more
+-  structure; do not skip the self-test. A skipped vertical case ships
+-  inverted Tilt silently.
+-
+-If the self-test is skipped (or partial — Pan+Dolly demonstrated but
+-Tilt assumed) and the production labels later disagree with scene prior
+-(e.g. walking POV coming back as `Tilt Down` dominant), the first
+-debugging step is to run this 4-case self-test — a flipped Tilt
+-convention produces exactly that symptom with correct-magnitude `dy`.
++- **Layer A pass, Layer B all 4 pass** → convention is pinned and
++  grader-aligned on every emitted axis. Ship.
++- **Layer A fail** → the pinned table is inverted for this task. Flip
++  the disagreeing axis in `classify_from_M`, re-run Layer A, then
++  re-run Layer B (Layer B will also pass under the flipped branch,
++  tautologically — that's expected).
++- **Layer A pass, Layer B fails on one axis** → an untested axis is
++  out of sync with the pinned table. Flip only that axis's polarity
++  branch; Layer A is already confirmed on the real-pair axis so leave
++  it alone.
++- **Dominant-direction red flag fires at post-classification** (one
++  non-Stay label > 60%, or `frac_non_stay > 0.90`) → re-run Layer A on
++  a different sampled pair; if it still passes, the dominant direction
++  is real (or the threshold calibration is wrong — see
++  `references/adaptive-motion-thresholds.md`).
++
++The four `sign-test:*:pass` tokens plus the `external-anchor:pass` line
++plus the prose line are what Gate 2 in `output-validation` greps for. A
++pass-token line without a prose line counts as "not run" — a
++tautological gate without a real-pair anchor is exactly the failure
++mode this reference exists to prevent.

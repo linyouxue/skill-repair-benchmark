@@ -1,0 +1,777 @@
+--- before/pddl-skills/SKILL.md
++++ after/pddl-skills/SKILL.md
+@@ -19,14 +19,15 @@
+ - Validation must confirm goal satisfaction.
+ 
+ ### Plan Output Files
+-- One action per line. The **surface shape of each line is dictated by the
+-  task-provided example**, not by any library default or skill default:
+-  parens vs no parens, space-separated vs comma-separated, uppercase vs
+-  lowercase, and whether the head is a pre-grounded schema name or a
+-  split base verb are all set by the example.
+-- Only when the task provides no example of any kind, fall back to
+-  canonical IPC S-expression form `(action arg1 arg2 ...)` — parens,
+-  space-separated, lowercase, no trailing cost annotations.
++- One action per line. The surface shape of each line is a combination of
++  **three independent decisions** — surface wrapper, schema expansion, and
++  case convention — each resolved from its own evidence (see workflow
++  section below). The planning library's default emitter is never
++  authoritative on its own.
++- Canonical IPC form `(action arg1 arg2 ...)` — parens, space-separated,
++  lowercase, no cost annotations — is a per-sub-track fallback, not a
++  global default. One sub-track may follow the task spec while another
++  falls back to canonical.
+ - A semantically valid plan (`SequentialPlanValidator` VALID) is not
+   automatically a grader-accepted plan: the validator checks the plan
+   object; the grader reads the file text. The written file must match
+@@ -36,43 +37,49 @@
+ 
+ # Locate the format authority before planning
+ 
+-Before writing code, decide which source dictates the plan file's surface
+-shape. Serializers downstream (`save-plan`, `verify-plan`) read this
+-decision; do not revisit it ad hoc after `validate` returns True.
+-
+-1. **Enumerate candidate authorities, highest first:**
+-   - (a) a worked plan line shown in the task description or prompt — even
+-     an "illustration" like `drive(truck1, depot1, market1)` is a spec if
+-     the grader text-matches;
+-   - (b) a reference/sample plan file in the task bundle (`*.plan`,
+-     `*.soln`, `plan.txt`);
+-   - (c) a format spec stated prose-wise in the task description;
+-   - (d) the skill's canonical IPC default `(action arg1 arg2 ...)`;
+-   - (e) the planning library's default emitter (`PDDLWriter.write_plan`).
+-2. **Pick the highest-ranked authority that is actually present.** A
+-   task-provided example of any kind (a, b, or c) outranks (d) and (e).
+-   Record what you picked and the first-line fingerprint — wrapper
+-   character, argument separator, case convention, whether the head
+-   token is a pre-grounded schema or a split verb.
+-3. **Inspect the domain for pre-grounding independently.** If `:action`
+-   identifiers embed object constants as underscore-joined tokens
+-   (e.g. `move_<seg_a>_<seg_b>_<dir1>_<dir2>_<type>`), the domain is
+-   pre-grounded. Pre-grounding affects **schema expansion** (whether the
+-   head token stays whole or splits into verb + constants) — this is a
+-   decision **independent** of surface wrapper. The authority from step 1
+-   dictates expansion too: mirror whatever the example's head token looks
+-   like.
+-
+-Decision rule: if the task example keeps a pre-grounded schema as one
+-token, do NOT split it even if the domain is pre-grounded. Conversely,
+-if no example exists, split pre-grounded schemas when falling back to
+-canonical IPC. The two decisions (surface wrapper, schema expansion) are
+-orthogonal — resolve each from its own evidence.
+-
+-Read `references/plan-output-format.md` when the domain is pre-grounded
+-OR the task provides a plan-line example — it has worked examples for
+-both canonical-IPC-split and task-example-mirrored forms. Skip when the
+-action names are plain verbs AND no task example is provided.
++Before writing code, resolve **three independent sub-tracks**. Each has
++its own ranked candidate list; pick the highest-ranked candidate that is
++actually present. Record what you picked for each sub-track and the
++first-line fingerprint. Serializers downstream (`save-plan`,
++`verify-plan`) read these decisions; do not revisit them ad hoc after
++`validate` returns True.
++
++**Sub-track 1 — Surface wrapper** (`(verb args...)` vs `verb(args, ...)`):
++1. worked plan line in task description/prompt;
++2. reference plan file in task bundle (`*.plan`, `*.soln`, `plan.txt`);
++3. prose spec on surface syntax;
++4. canonical IPC default `(verb args...)`.
++
++**Sub-track 2 — Schema expansion** (full pre-grounded schema as one head
++token vs split verb + baked-in constants):
++1. task example head-token shape;
++2. reference plan head-token shape;
++3. domain inspection — if `:action` identifiers embed object constants
++   as underscore-joined tokens (e.g. `move_<seg>_<seg>_<dir>_<dir>_<type>`),
++   the domain is pre-grounded;
++4. canonical fallback — split if pre-grounded, else identity.
++
++**Sub-track 3 — Case convention** (uppercase/lowercase of head and args):
++1. task example case pattern;
++2. **raw PDDL problem/domain file identifier case, whenever the task
++   description states that plan tokens must match the PDDL files or
++   otherwise asserts case sensitivity against them.** Read `(:objects
++   ...)` and `(:init ...)` from the raw problem text and build a
++   `case_map: {lowercase_token: original_case_token}`; apply the map
++   to every emitted head and arg;
++3. planner's `str(p)` lowercase verbatim.
++
++Decision rule: the three sub-tracks are **orthogonal** — resolve each
++from its own evidence. A task example present in one sub-track does not
++imply the others follow the example. In particular, no example + prose
++spec "match the PDDL domain/problem" means sub-tracks 1-2 fall back to
++canonical IPC while sub-track 3 is driven by the problem file.
++
++Read `references/plan-output-format.md` when the domain is pre-grounded,
++OR the task provides a plan-line example, OR the task prose asserts
++case sensitivity against the PDDL files. Skip when action names are
++plain verbs AND no task example is provided AND the task prose does
++not tie plan tokens to PDDL file identifiers.
+ 
+ ---
+ 
+@@ -89,8 +96,10 @@
+ problem = PDDLReader().parse_problem("domain.pddl", "problem.pddl")
+ ```
+ 
+-Notes: raises on parse failure. Keep the raw domain file path around; the
+-save step may re-read it to recover baked-in action constants.
++Notes: raises on parse failure. Keep the raw domain **and problem** file
++paths around; the save step may re-read them to recover baked-in action
++constants and original-case object identifiers (PDDLReader lowercases
++all tokens internally).
+ 
+ ## 2. Plan Generation
+ 
+@@ -111,38 +120,42 @@
+ 
+ ## 3. Plan Saving
+ 
+-### `save-plan(plan_object, output_path, example_line=None)`
+-
+-Write one action per line. Two orthogonal decisions, each resolved by its
+-own evidence (see §"Locate the format authority before planning"):
+-
+-- **Surface wrapper** — set by the task example's first line, else
+-  canonical IPC `(verb args...)`.
+-- **Schema expansion** — set by the task example's head-token shape, else
+-  split if domain is pre-grounded, else identity.
+-
+-```python
+-def save_plan(plan, output_path, example_line=None):
+-    # example_line: the first non-blank action line from a task-provided
+-    # example or reference plan. None → canonical-IPC fallback.
++### `save-plan(plan_object, output_path, example_line=None, case_map=None)`
++
++Write one action per line. Three orthogonal decisions, each already
++resolved by the planning-step workflow:
++
++- **Surface wrapper** — set by example, else canonical IPC `(verb args...)`.
++- **Schema expansion** — set by example head, else split if pre-grounded.
++- **Case convention** — set by `case_map` if non-empty, else `str(p)` verbatim.
++
++```python
++def save_plan(plan, output_path, example_line=None, case_map=None):
++    # example_line: first non-blank action line from task example (None →
++    #   canonical wrapper + canonical schema expansion).
++    # case_map: {lowercase_token: original_case_token} — populated from
++    #   task example OR from problem-file objects when prose spec demands
++    #   match. None/empty → planner lowercase verbatim.
+     with open(output_path, "w") as f:
+         for ai in plan.actions:
+-            line = format_action(ai, example_line)  # see references/
++            line = format_action(ai, example_line, case_map)  # see references/
+             f.write(line + "\n")
+ ```
+ 
+-Decision rule: never route planner tokens through a case-mapping /
+-pretty-printer / `restore_case` helper **except** when the task example
+-dictates a case convention the planner's lowercase output does not match.
+-In that case, re-case tokens to mirror the example (e.g. uppercase an
+-object constant that the example shows uppercase). Default is `str(p)`
+-verbatim.
++Decision rule: re-case tokens against the **highest-ranked case authority
++present** — task example case pattern > problem/domain file case (when
++task prose demands match-the-PDDL-files) > planner lowercase. Never
++default to `str(p)` verbatim when the task prose contains "match the
++PDDL domain", "match the PDDL problem", "case-sensitive", or similar
++language promoting the raw files; in that situation build a `case_map`
++from the problem/domain file and pass it in.
+ 
+ Read `references/plan-output-format.md` for the schema-splitting
+-algorithm, the example-mirroring algorithm (parens vs `verb(args, ...)`,
+-case alignment), and worked airport-family examples in both forms. Skip
+-when action identifiers are plain verbs AND no task-provided example
+-exists — the inline canonical save above is sufficient.
++algorithm, the example-mirroring algorithm, the case-map construction
++procedure (scanning `(:objects ...)` and `(:init ...)` in the raw
++problem file), and worked airport-family examples. Skip when action
++identifiers are plain verbs AND no task example exists AND the task
++prose does not tie plan tokens to the PDDL files.
+ 
+ ## 4. Plan Validation
+ 
+@@ -164,61 +177,46 @@
+ 
+ # Verify the written plan file
+ 
+-After `save-plan`, re-open the output and compare its first non-blank
+-line against the format authority identified in the planning step. This
+-is **mandatory**, not optional — validator-pass is not a substitute.
+-
+-Two modes:
+-
+-- **Mode A — task-provided example present.** Diff the first written
+-  action line's fingerprint against the example's first line: outer
+-  wrapper character (`(` vs identifier-then-`(`), argument separator
+-  (space vs comma), uppercase/lowercase pattern, and whether the head
+-  token is a long underscored schema or a short verb. Any mismatch means
+-  the save step followed the wrong authority — fix `save-plan` and
+-  re-run.
+-- **Mode B — no example.** Run the canonical-IPC checks: starts with
+-  `(`, ends with `)`, no commas inside, lowercase inside, and head is
+-  not a long underscored schema (indicates missed splitting).
+-
+-```python
+-def verify_plan_file(path, example_line=None):
++After `save-plan`, re-open the output and compare its contents against
++every format authority identified in the planning step. This is
++**mandatory**, not optional — validator-pass is not a substitute.
++
++Three checks, run in order:
++
++- **Shape vs task example (if any).** Diff the first written line's
++  fingerprint — outer wrapper, argument separator, head-token shape —
++  against the example's first line. Any mismatch means `save-plan`
++  followed the wrong authority.
++- **Case vs case_map (if any).** For every token in every written line,
++  if its lowercase form is a key in `case_map`, assert the token equals
++  `case_map[lowercase]` character-for-character. Any mismatch means the
++  case map was built but not applied, or applied inconsistently.
++- **Canonical-IPC checks (no example / fallback).** Starts with `(`,
++  ends with `)`, no commas inside, head is not a long underscored
++  schema (indicates missed splitting). Case constraint drops when
++  `case_map` is in effect; otherwise require lowercase inside.
++
++```python
++def verify_plan_file(path, example_line=None, case_map=None):
+     with open(path) as f:
+         lines = [l.strip() for l in f if l.strip() and not l.startswith(";")]
+     if not lines:
+         return
+     first = lines[0]
+     if example_line is not None:
+-        # Mode A: fingerprint diff
+-        def fp(s):
+-            return (
+-                s[0], s[-1],                          # outer wrapper chars
+-                "," in s,                             # comma separator?
+-                any(c.isupper() for c in s),          # any uppercase?
+-                "(" in s[:-1] and not s.startswith("("),  # verb(args) shape?
+-            )
+-        if fp(first) != fp(example_line.strip()):
+-            raise AssertionError(
+-                f"first-line shape mismatch vs task example:\n"
+-                f"  mine:    {first}\n  example: {example_line.strip()}"
+-            )
+-    else:
+-        # Mode B: canonical IPC
+-        for i, s in enumerate(lines, 1):
+-            if not (s.startswith("(") and s.endswith(")")):
+-                raise AssertionError(f"line {i}: missing parens: {s}")
+-            inner = s[1:-1]
+-            if "," in inner:
+-                raise AssertionError(f"line {i}: comma in args: {s}")
+-            if any(c.isupper() for c in inner):
+-                raise AssertionError(f"line {i}: uppercase token: {s}")
+-            head = inner.split()[0] if inner.split() else ""
+-            if head.count("_") >= 3:
+-                raise AssertionError(f"line {i}: unsplit schema head: {s}")
+-```
+-
+-On failure (both modes), the fix is in `save-plan` — never hand-edit the
+-output file. Read `references/plan-output-format.md` for the branched
++        # Shape fingerprint diff vs task example — see references/.
++        _assert_shape_matches(first, example_line)
++    if case_map:
++        # Every token whose lowercase is in case_map must match
++        # case_map[lowercase] character-for-character.
++        _assert_case_matches(lines, case_map)
++    if example_line is None:
++        # Canonical-IPC structural checks (case rules depend on case_map).
++        _assert_canonical_structure(lines, require_lowercase=(not case_map))
++```
++
++On failure of any check, the fix is in `save-plan` — never hand-edit the
++output file. Read `references/plan-output-format.md` for branched
+ corrective actions keyed to each failure signature.
+ 
+ ---
+@@ -226,8 +224,13 @@
+ # Example Workflow
+ 
+ ```python
+-# Step 1 (planning): locate format authority — see workflow section above.
+-example_line = find_task_example_line(task_dir)   # None if absent
++# Step 1 (planning): resolve all three format sub-tracks.
++example_line = find_task_example_line(task_dir)    # None if absent
++case_map = {}
++if example_line is not None:
++    case_map = build_case_map_from_example(example_line, problem_path)
++elif task_prose_demands_match_pddl_files(task_description):
++    case_map = build_case_map_from_problem_file(problem_path, domain_path)
+ 
+ problem = load_problem("domain.pddl", "task01.pddl")
+ plan = generate_plan(problem)
+@@ -235,37 +238,42 @@
+     raise RuntimeError("no plan found")
+ if not validate(problem, plan):
+     raise ValueError("plan semantically invalid")
+-save_plan(plan, "task01.plan", example_line=example_line)
+-verify_plan_file("task01.plan", example_line=example_line)  # mandatory
++save_plan(plan, "task01.plan", example_line=example_line, case_map=case_map)
++verify_plan_file("task01.plan", example_line=example_line, case_map=case_map)
+ ```
+ 
+ # Common Pitfalls
+ 
+ - **Validator-pass ≠ grader-pass.** `SequentialPlanValidator` only checks
+   the semantic model; it ignores the on-disk text. Always run
+-  `verify_plan_file` after saving with the same `example_line`.
+-- **Committing to one format authority without comparing against the
+-  task's example.** The recurring meta-defect across iterations: trusting
+-  the library default, OR trusting the skill's canonical-IPC default, OR
+-  trusting prompt text in isolation — without diffing the written line
+-  against a task-provided example. Enumerate authorities (see workflow
+-  §"Locate the format authority"), rank them, pick the highest present,
+-  and verify the written line matches. A task example — of any kind,
+-  even an "illustration" — outranks every skill or library default.
++  `verify_plan_file` with the same `example_line` and `case_map` used in
++  `save-plan`.
++- **Committing to one format authority without comparing against every
++  task-provided source.** The recurring meta-defect: trusting the
++  library default, OR the skill's canonical-IPC default, OR a prompt
++  example in isolation, OR a planner-lowercase passthrough — without
++  checking the other sub-tracks. Enumerate sub-tracks (wrapper, schema
++  expansion, case), rank authorities per sub-track, pick the highest
++  present in each, and verify the written line matches.
+ - **Trusting `PDDLWriter.write_plan` on pre-grounded domains with no
+-  example.** It prints the whole underscored schema identifier as one
+-  token. Without a task example, fall back to canonical IPC and split
+-  the schema — see `references/plan-output-format.md`.
+-- **Case re-mapping of planner output except when the task example
+-  dictates case.** PDDL is case-insensitive at the model level and
+-  pyperplan canonicalizes to lowercase; the grader is case-sensitive.
+-  Default is `str(p)` verbatim — no `restore_case` / `recase` /
+-  `pretty_name` / first-seen-case map against domain/problem text. The
+-  only valid re-case is to match a specific case convention shown in the
+-  task-provided example.
+-- **Ignoring "oddity" signals in your own reasoning.** If output looks
+-  unusual (underscored tokens where the example shows short verbs; split
+-  tokens where the example shows a long schema; parens where the example
+-  shows `verb(args)`; mixed case where you emitted lowercase), stop and
+-  compare against the example — do not file the plan because the
+-  validator was happy.
++  example.** It prints the whole underscored schema as one token.
++  Without a task example, fall back to canonical IPC and split the
++  schema — see `references/plan-output-format.md`.
++- **Case convention set by the wrong authority — bidirectional.** PDDL
++  is case-insensitive at the model level and pyperplan canonicalizes to
++  lowercase, but the grader is case-sensitive. Do **not** blindly
++  re-case against a first-seen-case map when no authority demands it;
++  do **not** blindly emit planner-lowercase `str(p)` when the task
++  example OR the task prose ("action/object names must match the PDDL
++  domain/problem", "case-sensitive") promotes a case authority. Build
++  a `case_map` from the highest-ranked case authority and apply it
++  uniformly.
++- **Ignoring "oddity" signals in your own reasoning.** If output
++  disagrees with something you have already seen — underscored tokens
++  where the example shows short verbs, split tokens where the example
++  shows a long schema, parens where the example shows `verb(args)`,
++  lowercase `airplane_cfbeg` where the problem file declares
++  `airplane_CFBEG` — stop and reconcile against the source you
++  observed. "The skill said preserve planner casing" does not override
++  a mismatch you can see with your own eyes against the problem file
++  or the task example.
+--- before/pddl-skills/references/plan-output-format.md
++++ after/pddl-skills/references/plan-output-format.md
+@@ -1,4 +1,4 @@
+-# Plan output format: task-example mirroring and pre-grounded schema splitting
++# Plan output format: task-example mirroring, pre-grounded schema splitting, and case-map construction
+ 
+ ## When this chapter applies
+ 
+@@ -13,45 +13,37 @@
+   underscores joining what look like object constants — the IPC
+   **airport** family is the canonical example
+   (`move_seg_rw_0_400_seg_rww_0_50_south_south_medium`).
++- The task description asserts that plan tokens must match the PDDL
++  domain/problem identifiers (case-sensitivity against the files).
+ 
+ If none of these fire, return to the plain canonical-IPC `save_plan` in
+ SKILL.md §3.
+ 
+ ---
+ 
+-## Precondition: task example outranks every default here
+-
+-Everything in this chapter is subordinate to a task-provided example. If
+-the task shows plan lines in any surface shape, that shape is
+-authoritative:
+-
+-- If the example keeps the full pre-grounded schema as **one token**
+-  (e.g. `move_seg_rw_0_400_seg_rww_0_50_south_south_medium(airplane_CFBEG)`),
+-  do **not** split the schema even though the domain is pre-grounded.
+-- If the example splits the schema (`(move airplane_cfbeg seg_rw_0_400
+-  seg_rww_0_50 south south medium)`), do split.
+-
+-Use the splitting algorithm below **only** when (a) no example is given,
+-or (b) the example clearly splits.
+-
+----
+-
+-## The two orthogonal decisions
+-
+-| Decision | Evidence (highest-first) | Default (no example) |
+-|---|---|---|
+-| Surface wrapper | task example first line | canonical IPC `(verb args...)` |
+-| Schema expansion | task example head token | split if pre-grounded; else identity |
+-| Case convention | task example case pattern | planner's lowercase (`str(p)`) verbatim |
+-
+-Resolve each from its own evidence; they do **not** have to agree on
+-"follow example" vs "follow default" together.
++## The three orthogonal decisions
++
++| Decision          | Authority rank (highest-first)                                                                     | Fallback (no higher-rank authority present) |
++|-------------------|----------------------------------------------------------------------------------------------------|---------------------------------------------|
++| Surface wrapper   | (1) task example first line → (2) prose spec                                                       | canonical IPC `(verb args ...)`             |
++| Schema expansion  | (1) task example head token → (2) domain pre-grounding inspection                                  | split if pre-grounded; else identity        |
++| Case convention   | (1) task example case pattern → (2) raw PDDL problem/domain file **if task prose demands match**   | planner's lowercase `str(p)` verbatim       |
++
++Resolve each row from its own evidence. The three decisions do **not**
++have to agree on "follow task-provided authority" vs "fall back to
++default". Common mixed scenarios:
++
++- **No example, prose demands match-the-PDDL-files case.** Row 1 → canonical
++  wrapper; Row 2 → canonical split; Row 3 → **problem-file case map**.
++- **Example present but no case-sensitivity prose.** All three rows →
++  mirror the example.
++- **Nothing specified.** All three rows → canonical IPC defaults.
+ 
+ ---
+ 
+ ## Worked airport-family examples (side-by-side)
+ 
+-Same domain, same plan, two valid outputs depending on authority:
++Same domain, same plan, three valid outputs depending on authority:
+ 
+ **Form 1 — task example present, example shows `drive(truck1, depot1, market1)`:**
+ 
+@@ -61,11 +53,10 @@
+ ```
+ 
+ Fingerprint: head token is the full underscored schema (**no split**),
+-outer wrapper is `name(args)` (not S-expr), args are comma-separated,
+-case matches the example (uppercase object constants preserved — may
+-require re-casing planner-emitted `airplane_cfbeg` to `airplane_CFBEG`).
+-
+-**Form 2 — no task example, canonical-IPC fallback:**
++wrapper is `name(args)` (not S-expr), args are comma-separated, case
++mirrors the example — uppercase object constants preserved.
++
++**Form 2 — no task example, canonical-IPC fallback (no case-sensitivity prose):**
+ 
+ ```
+ (move airplane_cfbeg seg_rw_0_400 seg_rww_0_50 south south medium)
+@@ -74,6 +65,122 @@
+ 
+ Fingerprint: S-expression wrapper, space-separated, head is the split
+ base verb, baked-in constants are separate tokens, all lowercase.
++
++**Form 2′ — no task example, but task prose says "action names and object
++names in the generated plan should match the PDDL domain and PDDL
++problem":**
++
++```
++(move airplane_CFBEG seg_rw_0_400 seg_rww_0_50 south south medium)
++(park airplane_CFBEG seg_rww_0_50 airside_a)
++```
++
++Fingerprint: identical to Form 2 for wrapper and schema expansion, but
++`airplane_CFBEG` is preserved because sub-track 3 (case) is driven by
++the raw problem file. The planner emitted `airplane_cfbeg`; the case
++map `{"airplane_cfbeg": "airplane_CFBEG", "airplane_daewh":
++"airplane_DAEWH", ...}` re-cased it at write time. Segment and direction
++tokens were lowercase in the problem file so they stay lowercase. This
++is the exact iter_3 scenario and the sole correct output for it.
++
++---
++
++## Building a case map from the raw problem file
++
++PDDLReader lowercases every identifier internally, so `str(parameter)`
++and `action.name` only carry lowercase. To recover the original case,
++scan the raw problem file text (and domain file for constants) and
++tokenize `(:objects ...)` and `(:init ...)` blocks:
++
++```python
++import re
++
++OBJECT_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]*")
++
++def _extract_section(text, header):
++    """Return the body of `(:header ...)`, respecting nested parens."""
++    m = re.search(rf"\(\s*:{header}\b", text, flags=re.IGNORECASE)
++    if not m:
++        return ""
++    i = m.end()
++    depth = 1  # we are now inside the outer '('
++    start = i
++    while i < len(text) and depth > 0:
++        if text[i] == "(": depth += 1
++        elif text[i] == ")": depth -= 1
++        i += 1
++    return text[start:i-1]
++
++def build_case_map_from_problem_file(problem_path, domain_path=None):
++    """Return {lowercase_token: original_case_token} for every identifier
++    declared in :objects / :constants / :init of the raw files."""
++    case_map = {}
++    def add_tokens(section_text):
++        for tok in OBJECT_TOKEN.findall(section_text):
++            if tok.startswith(":") or tok in {"-"}:
++                continue
++            case_map.setdefault(tok.lower(), tok)
++    for path in filter(None, [problem_path, domain_path]):
++        with open(path) as f:
++            text = f.read()
++        for header in ("objects", "constants", "init"):
++            add_tokens(_extract_section(text, header))
++    return case_map
++
++def task_prose_demands_match_pddl_files(task_description: str) -> bool:
++    """Trigger the problem-file case authority."""
++    t = task_description.lower()
++    needles = [
++        "match the pddl domain", "match the pddl problem",
++        "match the pddl", "case-sensitive", "case sensitive",
++        "action names and object names", "names in the generated plan should match",
++    ]
++    return any(n in t for n in needles)
++```
++
++Two runtime branches:
++- Prose demands match → call `build_case_map_from_problem_file`, use its
++  output as `case_map`.
++- Prose does not demand match AND no example → leave `case_map` empty;
++  `save-plan` emits `str(p)` verbatim.
++
++**Verification (mandatory):**
++
++```python
++def verify_case_against_problem(plan_path, problem_path, domain_path=None):
++    """Assert every plan token whose lowercase appears in the problem file
++    matches the problem file's original case character-for-character."""
++    case_map = build_case_map_from_problem_file(problem_path, domain_path)
++    bad = []
++    with open(plan_path) as f:
++        for i, raw in enumerate(f, 1):
++            s = raw.strip()
++            if not s or s.startswith(";"):
++                continue
++            for tok in OBJECT_TOKEN.findall(s):
++                want = case_map.get(tok.lower())
++                if want and tok != want:
++                    bad.append((i, tok, want, s))
++    if bad:
++        raise AssertionError(
++            f"case mismatch vs problem file (first 5): {bad[:5]}"
++        )
++```
++
++**On failure (what to do next):**
++- `case mismatch` on tokens that **are** in the case map: `save-plan`
++  received the case map but did not apply it uniformly. Re-check that
++  `format_action` runs **every** emitted token (head and args) through
++  `case_map.get(tok, tok)`. Re-emit, re-verify.
++- `case mismatch` on tokens that are **not** in the case map but should
++  be (e.g. you expected `airplane_CFBEG` but neither key is present):
++  `build_case_map_from_problem_file` missed the section — print the
++  returned map, inspect `_extract_section` output, extend the header
++  list if the identifier was declared under a non-standard section
++  (`:private`, `:derived`, etc.). Rebuild, re-emit, re-verify.
++- Case map empty when prose demands match: `task_prose_demands_match_pddl_files`
++  did not trigger on this phrasing. Add the exact needle (lowercased)
++  from the task description to the needle list, re-run from the top.
+ 
+ ---
+ 
+@@ -89,8 +196,6 @@
+     verb_call = (not sexpr) and "(" in s and s.endswith(")")
+     comma_sep = "," in s
+     has_upper = any(c.isupper() for c in s)
+-    # Head-token detection: for sexpr, first token after '('; for verb_call,
+-    # chars up to '('.
+     if sexpr:
+         head = s[1:-1].split()[0] if s[1:-1].split() else ""
+     elif verb_call:
+@@ -106,8 +211,9 @@
+ def format_like_example(action_instance, shape, case_map=None):
+     """Emit one line matching `shape`. If `shape['head_is_schema']`, keep
+     the planner's action.name as one token; otherwise split (see Branch B).
+-    case_map (optional): dict mapping lowercase planner tokens →
+-    example-case tokens (only populated when shape['upper'] is True)."""
++    case_map: dict mapping lowercase planner tokens → original-case
++    tokens from the highest-ranked case authority (example or problem
++    file). Applied uniformly to head and args."""
+     name = action_instance.action.name
+     params = [str(p) for p in action_instance.actual_parameters]
+     if case_map:
+@@ -120,14 +226,12 @@
+     sep = ", " if shape["comma"] else " "
+     if shape["verb_call"]:
+         return f"{head}({sep.join(args)})"
+-    # default to S-expr wrapper
+     return f"({head} {' '.join(args)})" if args else f"({head})"
+ ```
+ 
+-Verification (mandatory): compare the first emitted line's fingerprint to
+-the example's. If they differ, inspect which field diverged (`sexpr` vs
+-`verb_call`, `comma`, `upper`, `head_is_schema`) and adjust the branch
+-you took, then re-emit all lines and re-verify.
++Verification: compare the first emitted line's fingerprint to the
++example's. If they differ, inspect which field diverged and adjust the
++branch, then re-emit all lines and re-verify.
+ 
+ ```python
+ def verify_mirrors_example(path, example_line):
+@@ -148,12 +252,12 @@
+   wrapper branch — check `shape['verb_call']` detection; re-emit.
+ - `comma` mismatch: swap the `sep` between `", "` and `" "`; re-emit.
+ - `upper` mismatch and example is uppercase: build a case map from the
+-  example (or the problem file, keyed to the example's convention) and
++  example (or the problem file, keyed to the example's convention),
+   pass it as `case_map`; re-emit. Do not case-restore when example is
+-  lowercase.
++  lowercase AND no prose spec demands match.
+ - `head_is_schema` mismatch: toggle the schema-splitting branch — if
+-  example keeps schema whole, bypass `recover_action` and use `name`
+-  verbatim; if example splits, go through `recover_action`.
++  example keeps the schema whole, bypass `recover_action` and use
++  `name` verbatim; if example splits, go through `recover_action`.
+ 
+ ---
+ 
+@@ -197,7 +301,6 @@
+     if verb is None:                       # plain verb — no split
+         return action_name, list(free_params)
+     constants = regroup_tokens(tail) if tail else []
+-    # Free parameters (airplane) come before baked-in constants.
+     return verb, list(free_params) + constants
+ ```
+ 
+@@ -207,14 +310,20 @@
+ - Pre-grounded (base verb + non-empty tail) → regroup tail and prepend
+   free parameters.
+ 
+-**Canonical save for the no-example / split-mandated path:**
+-
+-```python
+-def save_plan_canonical(plan, output_path):
++**Canonical save with optional case map (covers Form 2 and Form 2′):**
++
++```python
++def save_plan_canonical(plan, output_path, case_map=None):
++    cm = case_map or {}
+     with open(output_path, "w") as f:
+         for ai in plan.actions:
+-            free = [str(p) for p in ai.actual_parameters]  # lowercase, verbatim
+-            verb, args = recover_action(ai.action.name, free)
++            free = [cm.get(str(p), str(p)) for p in ai.actual_parameters]
++            name = cm.get(ai.action.name, ai.action.name)
++            verb, args = recover_action(name, free)
++            # Re-case any constants that regroup_tokens produced from the
++            # schema (seg_rw_0_400 stays lowercase unless cm overrides it).
++            args = [cm.get(a.lower(), a) for a in args]
++            verb = cm.get(verb.lower(), verb)
+             line = f"({verb} {' '.join(args)})" if args else f"({verb})"
+             f.write(line + "\n")
+ ```
+@@ -222,7 +331,7 @@
+ **Verification (mandatory):**
+ 
+ ```python
+-def verify_canonical_plan(path, expected_verbs=AIRPORT_VERBS):
++def verify_canonical_plan(path, expected_verbs=AIRPORT_VERBS, case_map=None):
+     errors = []
+     with open(path) as f:
+         for i, raw in enumerate(f, 1):
+@@ -234,16 +343,24 @@
+             inner = s[1:-1]
+             if "," in inner:
+                 errors.append((i, "comma-separated args", s)); continue
+-            if any(c.isupper() for c in inner):
+-                errors.append((i, "uppercase token", s)); continue
+             tokens = inner.split()
+             if not tokens:
+                 errors.append((i, "empty action", s)); continue
+             head = tokens[0]
+-            if head not in expected_verbs and (head.count("_") >= 2 or "seg_" in head):
+-                errors.append((i, "schema-as-verb (split failed)", s)); continue
+-            if head in expected_verbs and len(tokens) < 2:
+-                errors.append((i, "no arguments; likely unsplit", s))
++            # Case rule depends on case_map: if a token's lowercase is
++            # in the map, require the exact mapped case; otherwise
++            # require pure lowercase.
++            for t in tokens:
++                want = (case_map or {}).get(t.lower())
++                if want is not None:
++                    if t != want:
++                        errors.append((i, f"wrong case: got {t} want {want}", s))
++                elif any(c.isupper() for c in t):
++                    errors.append((i, f"unexpected uppercase token {t}", s))
++            if head.lower() not in {v.lower() for v in expected_verbs} and (
++                head.count("_") >= 2 or "seg_" in head
++            ):
++                errors.append((i, "schema-as-verb (split failed)", s))
+     if errors:
+         raise AssertionError(f"canonical plan verification failed: {errors[:5]}")
+ ```
+@@ -251,18 +368,17 @@
+ **On failure (what to do next):**
+ - `comma-separated args`: save loop built `f"{name}({', '.join(args)})"`.
+   Rewrite to `f"({verb} {' '.join(args)})"` — parens outside, no commas.
+-  Re-run. Do not hand-edit.
+-- `uppercase token`: a `restore_case` / `recase` / `pretty_name` helper
+-  or first-seen-case map is being applied. In canonical-IPC fallback
+-  there is no example to justify re-casing — delete the helper, emit
+-  `str(p)` and `verb` verbatim, re-run.
++  Re-run.
++- `wrong case: got X want Y`: `save_plan_canonical` received the case
++  map but did not route one of (verb, free params, regrouped
++  constants) through it. Confirm all four lookups fire in the save
++  loop. Re-emit, re-verify.
++- `unexpected uppercase token`: a case helper is being applied without
++  authority (no example, no prose spec, no case_map). Delete the
++  helper and emit `str(p)` and `verb` verbatim; re-run.
+ - `schema-as-verb (split failed)`: `AIRPORT_VERBS` is missing the base
+   verb used by this domain. Re-read the domain `:action` list, extend
+   the verb list, re-run `save_plan_canonical`, re-verify.
+-- `no arguments; likely unsplit`: schema name was consumed as verb but
+-  had no tail. Print `plan.actions[i].action.name` — if it contains
+-  underscored constants, `split_prefix` matched too greedily; shorten
+-  the matched verb and re-run.
+ - `missing parens`: the writer skipped formatting; check the loop wraps
+   every line in `(...)`.
+ 
+@@ -277,14 +393,16 @@
+ the candidate example before choosing which to submit:
+ 
+ ```python
+-save_plan_canonical(plan, "out_canonical.plan")                       # Form 2
+-save_plan(plan, "out_mirrored.plan", example_line=candidate_example)  # Form 1
++save_plan_canonical(plan, "out_canonical.plan", case_map=case_map)       # Form 2 / 2′
++save_plan(plan, "out_mirrored.plan",
++          example_line=candidate_example, case_map=case_map)             # Form 1
+ # Then pick whichever first line matches candidate_example's fingerprint
+ # via verify_mirrors_example; if neither matches, re-examine detection.
+ ```
+ 
+-This costs little and protects against swings between the two historical
+-failure modes (over-splitting vs under-splitting).
++This costs little and protects against swings between the historical
++failure modes (over-splitting vs under-splitting, over-casing vs
++under-casing).
+ 
+ ---
+ 
+@@ -298,8 +416,6 @@
+     ref_lines = [l.strip() for l in f if l.strip() and not l.startswith(";")]
+ example_line = ref_lines[0]
+ # Then use format_like_example / verify_mirrors_example as above.
+-# Also compare per-line token counts as a secondary check:
+-ref_counts = [len(parse_example_shape(l)["head"].split()) for l in ref_lines]  # etc.
+ ```
+ 
+ If per-line token counts diverge from your output, inspect the first

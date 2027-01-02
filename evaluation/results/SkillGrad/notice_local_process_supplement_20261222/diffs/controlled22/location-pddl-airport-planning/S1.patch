@@ -1,0 +1,240 @@
+--- before/pddl-skills/SKILL.md
++++ after/pddl-skills/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: pddl-skills
+-description: "Automated Planning utilities for loading PDDL domains and problems, generating plans using classical planners, validating plans, and saving plan outputs. Supports standard PDDL parsing, plan synthesis, and correctness verification."
++description: Load and solve PDDL planning problems, validate candidate plans, and save benchmark-compatible IPC plan text files.
+ license: Proprietary. LICENSE.txt has complete terms
+ ---
+ 
+@@ -22,120 +22,81 @@
+ 
+ # PDDL Skills
+ 
++## Plan / artifact workflow (do this every task)
++
++1. **Load → solve → branch on “no plan”.** Treat `plan is None` as a first-class outcome; decide whether to return explicit failure upstream or write an empty plan file (never a malformed plan).
++2. **Validate before saving/returning.** Run a validator against the same problem you solved; if invalid, retry with different planner/settings when available or propagate failure.
++3. **Save in evaluator-expected format, then re-open to sanity-check.** Most benchmarks expect an IPC-style text plan: one *grounded* action per line in a UTF-8 text file.
++
+ ## 1. Load Domain and Problem
+ 
+ ### `load-problem(domain_path, problem_path)`
+ 
+-**Description**:  
+-Loads a PDDL domain file and problem file into a unified planning problem object.
++Load a PDDL domain+problem pair into a unified planning `Problem`.
+ 
+-**Parameters**:
+-- `domain_path` (str): Path to PDDL domain file.
+-- `problem_path` (str): Path to PDDL problem file.
++```python
++from unified_planning.io import PDDLReader
+ 
+-**Returns**:
+-- `problem_object`: A `unified_planning.model.Problem` instance.
+-
+-**Example**:
+-```python
+-problem = load_problem("domain.pddl", "task01.pddl")
++reader = PDDLReader()
++problem = reader.parse_problem(domain_path, problem_path)
+ ```
+ 
+-**Notes**:
++## 2. Plan Generation
+ 
+-- Uses unified_planning.io.PDDLReader.
+-- Raises an error if parsing fails.
+-
+-## 2. Plan Generation
+ ### `generate-plan(problem_object)`
+ 
+-**Description**:
+-Generates a plan for the given planning problem using a classical planner.
+-
+-**Parameters**:
+-
+-- `problem_object`: A unified planning problem instance.
+-
+-**Returns**:
+-
+-- `plan_object`: A sequential plan.
+-
+-**Example**:
++Generate a sequential plan for a unified planning problem.
+ 
+ ```python
+-plan = generate_plan(problem)
++from unified_planning.shortcuts import OneshotPlanner
++
++with OneshotPlanner(name="pyperplan") as planner:
++    result = planner.solve(problem_object)
++plan = result.plan
+ ```
+ 
+-**Notes**:
++Decision rule: if `plan is None`, stop and follow the “no plan” branch in the workflow above.
+ 
+-- Uses `unified_planning.shortcuts.OneshotPlanner`.
+-- Default planner: `pyperplan`.
+-- If no plan exists, returns None.
++## 3. Plan Validation
+ 
+-## 3. Plan Saving
+-### `save-plan(plan_object, output_path)`
++### `validate(problem_object, plan_object)`
+ 
+-**Description**:
+-Writes a plan object to disk in standard PDDL plan format.
++Validate that a plan solves the given problem.
+ 
+-**Parameters**:
++```python
++from unified_planning.engines import SequentialPlanValidator
+ 
+-- `plan_object`: A unified planning plan.
+-
+-- `output_path` (str): Output file path.
+-
+-**Example**:
+-```python
+-save_plan(plan, "solution.plan")
++validator = SequentialPlanValidator()
++res = validator.validate(problem_object, plan_object)
++ok = (res.status.name == "VALID")
+ ```
+ 
+-**Notes**:
++Decision rule: if not valid, do not save/return the plan; retry with a different planner/settings or propagate failure.
+ 
+-- Uses `unified_planning.io.PDDLWriter`.
+-- Output is a text plan file.
++## 4. Plan Saving
+ 
+-## 4. Plan Validation
+-### `validate(problem_object, plan_object)`
++### `save-plan(problem_object, plan_object, output_path)`
+ 
+-**Description**:
+-Validates that a plan correctly solves the given PDDL problem.
++Write a plan to disk in benchmark-compatible IPC-style plan format (plain text, one grounded action per line).
+ 
+-**Parameters**:
++```python
++import os
+ 
+-- `problem_object`: The planning problem.
+-- `plan_object`: The generated plan.
++parent = os.path.dirname(output_path)
++if parent:
++    os.makedirs(parent, exist_ok=True)
+ 
+-**Returns**:
+-
+-- bool: True if the plan is valid, False otherwise.
+-
+-**Example**:
+-```python
+-ok = validate(problem, plan)
++lines = [str(ai).strip() for ai in getattr(plan_object, "actions", [])] if plan_object else []
++with open(output_path, "w", encoding="utf-8") as f:
++    f.write("\n".join(lines) + ("\n" if lines else ""))
+ ```
+ 
+-**Notes**:
++Read references/ipc_plan_format_and_sanity_checks.md when the evaluator expects an IPC-style plan file and failures mention “wrong format”, “not grounded”, “PDDLWriter”, or “expected one action per line”. Skip when the downstream consumer explicitly accepts a structured plan object (not a text artifact).
+ 
+-- Uses `unified_planning.shortcuts.SequentialPlanValidator`.
+-- Ensures goal satisfaction and action correctness.
++---
+ 
+-# Example Workflow
+-```python
+-# Load
+-problem = load_problem("domain.pddl", "task01.pddl")
++## Common Pitfalls
+ 
+-# Generate plan
+-plan = generate_plan(problem)
+-
+-# Validate plan
+-if not validate(problem, plan):
+-    raise ValueError("Generated plan is invalid")
+-
+-# Save plan
+-save_plan(plan, "task01.plan")
+-```
+-# Notes
+-
+-- This skill set enables reproducible planning pipelines.
+-- Designed for PDDL benchmarks and automated plan synthesis tasks.
+-- Ensures oracle solutions are fully verifiable.
++- Saving the **wrong artifact type** (e.g., full PDDL domain/problem serialization) instead of a text plan with one grounded action per line.
++- Skipping the **validate-before-save** step, which lets syntactically plausible but goal-invalid plans reach the evaluator.
++- Treating `plan is None` as an exception path and still writing partial output; handle “no plan” explicitly.
+--- before/references/ipc_plan_format_and_sanity_checks.md
++++ after/references/ipc_plan_format_and_sanity_checks.md
+@@ -0,0 +1,61 @@
++# IPC plan text format + sanity checks
++
++Use this chapter when you must emit a *plan file artifact* (not a plan object) and the evaluator expects IPC-style text: **one grounded action per line**.
++
++## Procedure
++
++### 1) Decide which output category you are producing
++
++- If the consumer expects a **text plan**, you must serialize the plan into lines (not write domain/problem PDDL, and not a JSON/pretty-printed object).
++- If the consumer accepts a **structured plan object**, skip file formatting and pass the object through.
++
++### 2) Serialize to “one action per line”
++
++```python
++from pathlib import Path
++
++def serialize_ipc_plan(plan):
++    # Unified Planning SequentialPlan exposes .actions (ActionInstance list).
++    if plan is None:
++        return []
++    return [str(ai).strip() for ai in getattr(plan, "actions", [])]
++
++out_path = Path("out.plan")
++lines = serialize_ipc_plan(plan)
++
++out_path.parent.mkdir(parents=True, exist_ok=True)
++out_path.write_text(("\n".join(lines) + ("\n" if lines else "")), encoding="utf-8")
++```
++
++### 3) Runtime branch: handle “no plan” explicitly
++
++```python
++if plan is None:
++    # Branch A: unsolvable / timeout / planner failure.
++    # Choose exactly one behavior based on caller contract:
++    #   - return an explicit failure flag/exception upstream, OR
++    #   - write an empty plan file (valid UTF-8, zero lines).
++    out_path.write_text("", encoding="utf-8")
++else:
++    # Branch B: plan exists.
++    lines = [str(ai).strip() for ai in plan.actions]
++    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
++```
++
++### 4) Verification: re-open and sanity-check
++
++```python
++text = out_path.read_text(encoding="utf-8")
++nonempty_lines = [ln for ln in text.splitlines() if ln.strip()]
++
++if plan is None:
++    assert text == "", "Expected empty plan file for no-plan case"
++else:
++    assert nonempty_lines, "Plan exists but output file is empty"
++    assert all("(" in ln or " " in ln for ln in nonempty_lines), "Lines do not look like grounded actions"
++```
++
++If the verification fails:
++1. **Do not** switch to writing PDDL with a domain/problem writer.
++2. Re-serialize using `plan.actions` / action-instance strings.
++3. Re-run the validator on the plan; if the plan is invalid, go back to solving with a different planner/settings.

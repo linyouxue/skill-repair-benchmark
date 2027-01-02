@@ -1,0 +1,662 @@
+--- before/references/conveyor-feasibility.md
++++ after/references/conveyor-feasibility.md
+@@ -1,9 +1,11 @@
+ # Conveyor feasibility — grounded derivation
+ 
+ Use this reference when the handbook does not spell out a direct
+-`oven_model → required_speed` mapping, or when `L_eff_cm` / dwell bounds must
+-be derived rather than read verbatim. Skip when the handbook contains an
+-explicit speed table keyed by the oven model in use.
++`oven_model → required_speed` mapping, when `L_eff_cm` / dwell bounds must
++be derived rather than read verbatim, OR when the handbook sentence used
++arithmetic operators (`×`, `÷`, parentheses) that may have drifted during
++PDF OCR. Skip when the handbook contains an explicit speed table keyed by
++the oven model in use.
+ 
+ ## The only sanctioned formulas
+ 
+@@ -51,6 +53,62 @@
+ 
+ Branch 3 — neither branch succeeds: dwell bound is `None`.
+ 
++## Operator-precedence / dimensional check (OCR drift guard)
++
++PDF OCR routinely drops or misreads `×`, `÷`, parentheses, and superscripts.
++A grounding-comment check confirms the *source sentence* is quoted; it does
++NOT confirm the *operator arrangement* in code matches the handbook. After
++translating any handbook formula to code, run a dimensional check with
++sample values.
++
++### Dimensional-balance table
++
++Every input carries a unit; the formula output must reduce to the expected
++unit on both sides. For `required_min_speed_cm_min` the expected output is
++`cm/min`.
++
++| Input | Unit |
++|---|---|
++| `L_eff_cm` | cm |
++| `t_min_s`, `t_max_s` | s |
++| `zone_length_cm` | cm |
++| `boards_per_min` | boards/min |
++| `board_length_cm` | cm/board |
++| `loading_factor` | dimensionless |
++
++Check: `(L_eff_cm / t_max_s) * 60` → `cm / s × s/min` → `cm/min` ✓.
++
++### Worked example — ambiguous OCR operator
++
++Handbook sentence (quoted correctly): *"the minimum conveyor speed is given
++by boards per minute times board length divided by the loading factor."*
++OCR drops the explicit "divided by" symbol in some extractions; the agent
++must distinguish:
++
++```python
++# Arrangement A — loading_factor as divisor
++speed_A = (boards_per_min * board_length_cm) / loading_factor
++# units: (boards/min × cm/board) / 1 = cm/min  ✓
++
++# Arrangement B — loading_factor as multiplier
++speed_B = boards_per_min * board_length_cm * loading_factor
++# units: (boards/min × cm/board) × 1 = cm/min  ✓  (also balances!)
++```
++
++Both arrangements produce `cm/min`, so units alone don't disambiguate.
++Secondary test: instantiate with representative values and check which
++magnitude is *plausible*. If `loading_factor ∈ [0.5, 1.0]`, arrangement A
++yields a *larger* required speed (dividing by < 1 scales up); arrangement B
++yields a smaller one. Combine with the pre-ship pass-rate heuristic: if
++every run clears trivially under one arrangement, swap and re-check.
++
++### Hard rule
++
++If the dimensional check does not balance in your coded formula, the
++operator placement is drifted — re-read the handbook source for the exact
++sentence, consider both "divide by" and "multiply by" arrangements for each
++dimensionless parameter, and record both candidate magnitudes before shipping.
++
+ ## Compute, with explicit null-fallback
+ 
+ ```python
+@@ -58,6 +116,7 @@
+     if L_eff_cm is None or t_max_s is None:
+         # ungrounded input — do not fabricate
+         return None
++    # dimensional check: cm / s * 60(s/min) = cm/min  ✓
+     return (L_eff_cm / t_max_s) * 60
+ 
+ def feasibility_record(oven_model, cfg, actual_speed_cm_min):
+@@ -66,7 +125,6 @@
+     t_max = cfg.get("t_max_s")
+     req   = required_min_speed_cm_min(L_eff, t_max)
+     if req is None:
+-        # record WHY the input was ungrounded for the sanity-check reviewer
+         reason = []
+         if L_eff is None: reason.append("L_eff_cm")
+         if t_max is None: reason.append("t_max_s")
+@@ -79,31 +137,50 @@
+ 
+ ## Verification
+ 
+-Two post-write checks:
++Three post-write checks:
+ 
+ ```python
+-# 1. Sanity-check magnitude. If required_min_speed is tiny enough that
+-#    every run passes trivially, the formula is probably fabricated.
++# 1. Dimensional-balance check — instantiate with sample values.
++sample_L_eff = 240.0   # cm
++sample_t_max = 90.0    # s
++sample_speed = required_min_speed_cm_min(sample_L_eff, sample_t_max)
++assert sample_speed is not None and 50 < sample_speed < 500, (
++    f"required_min_speed sample value {sample_speed} cm/min is outside the "
++    f"plausible 50–500 range for typical reflow ovens — operator "
++    f"precedence may be drifted; re-check the handbook arrangement."
++)
++
++# 2. Sanity-check magnitude on actual records.
+ req_values = [r["required_min_speed_cm_min"] for r in records
+               if r["required_min_speed_cm_min"] is not None]
+ pass_rate = sum(r["meets"] for r in records) / max(len(records), 1)
+ if req_values and max(req_values) < 50 and pass_rate > 0.95:
+-    print("[warn] required_min_speed looks suspiciously permissive — re-derive")
++    print("[warn] required_min_speed looks suspiciously permissive — "
++          "swap divisor/multiplier arrangement and re-derive")
++if req_values and min(req_values) > 500 and pass_rate < 0.05:
++    print("[warn] required_min_speed looks suspiciously restrictive — "
++          "swap divisor/multiplier arrangement and re-derive")
+ 
+-# 2. Null-fallback consistency. If required_min_speed is null, meets must be False.
++# 3. Null-fallback consistency.
+ for r in records:
+     if r["required_min_speed_cm_min"] is None:
+         assert r["meets"] is False, "null speed must imply meets=False"
+ ```
+ 
+-**If check 1 warns:** re-open the handbook. Search for "heated length", "zone
+-length", "time-in-oven", "dwell". Re-check that `L_eff_cm` is the heated
+-length (not the board length) and that `t_max_s` is the correct dwell bound.
+-Re-run the feasibility step before shipping.
++**If check 1 fires:** the formula produces an implausible magnitude for
++typical sample inputs. The operator arrangement is drifted — re-read the
++handbook source, swap each dimensionless parameter between divisor and
++multiplier, and re-run until the sample magnitude lands in the plausible
++range AND matches an arrangement that balances units.
+ 
+-**If check 2 fires:** fix the record — a null required_min_speed cannot be
++**If check 2 warns:** re-open the handbook. Search for "heated length",
++"zone length", "time-in-oven", "dwell", "loading factor". Try the
++alternative operator arrangement (divisor ↔ multiplier for `loading_factor`
++or any similar dimensionless parameter) and compare pass rates.
++
++**If check 3 fires:** fix the record — a null required_min_speed cannot be
+ paired with `meets=True`.
+ 
+ **If your own narrative contains "this seems suspicious" or "probably all
+-runs pass this":** that is itself a stop signal — treat it as a check-1
++runs pass this":** that is itself a stop signal — treat it as a check-1/2
+ failure and re-derive before writing output.
+--- before/references/representative-tc-selection.md
++++ after/references/representative-tc-selection.md
+@@ -20,32 +20,98 @@
+ | TAL — upper bound (overshoot) | hottest / longest-above-liquidus | exposed / smallest-mass |
+ | TAL — lower bound (minimum dwell) | coolest channel | largest-mass |
+ 
+-Two symmetric failure modes have both occurred:
++Four symmetric failure modes have occurred across iterations — all share one
++root mechanism (the handbook contains placement language syntactically close
++to a reducer policy; the agent locks on the first mapping that compiles; no
++alternative TC-selection policy is trialled):
+ 
+ - **Under-use of handbook (iter_0):** generic `max`/`min` across all TCs
+-  while the handbook named a placement; wrong `tc_id` for the metric the
+-  handbook *did* govern.
+-- **Over-use of handbook (iter_2):** the handbook named `largest_mass` as a
+-  measurement site, and that one TC was then applied uniformly to ramp,
+-  TAL, and peak. Ramp was understated (only 4/60 flagged a 2 °C/s limit —
+-  the slowest-heating channel can't catch ramp overshoot). TAL was mass-
+-  failed (51/60; a single TC can't answer a two-sided window). Peak was
+-  roughly correct. The agent then rationalised the asymmetric distribution
+-  as a "real production anomaly" and shipped.
++  while the handbook named a placement.
++- **Over-use of handbook (iter_2):** one named placement applied uniformly
++  to ramp, TAL, and peak.
++- **Fabricated per-metric rule (iter_3):** per-metric placement invented
++  from memory with no handbook quote.
++- **Setup-prose misread as reducer prose (iter_4):** the handbook sentence
++  "may be measured by thermocoupling a lead on the largest and smallest
++  device" (a *measurement-setup* instruction) was read as a *per-metric
++  reducer policy*, producing smallest_mass for ramp + largest_mass for
++  TAL/peak. Resulted in 51/60 TAL non-compliance and 13/60 peak failures;
++  the agent flagged the numbers as "unusually extreme" and shipped after a
++  cursory per-TC arithmetic spot check.
+ 
+ **Consistency across questions is NOT required.** The handbook naming one
+ location for one metric does not license using it for all metrics.
+ 
+-## Pre-coding enumeration (do this before writing reduction code)
++## Setup prose vs. reducer prose — classifier
++
++Before mapping any handbook sentence to `cfg["<metric>_rep_location"]`,
++classify it. Only *reducer prose* licenses setting a per-metric location.
++
++### Setup prose — a noun phrase listing placements
++
++Tells the operator where to physically place probes during a thermal survey.
++Does **not** designate any single TC as the per-metric representative.
++
++Signatures:
++- lists multiple locations without pointing at a single metric;
++- verbs like "measured by", "placed at", "attached to", "thermocoupling a
++  lead on" (describing the *setup act*, not a per-metric reduction);
++- the surrounding paragraph is a *survey / measurement* paragraph, not a
++  *compliance / verdict* paragraph.
++
++Worked examples:
++- *"non-uniformity from thermal mass differential may be measured by
++  thermocoupling a lead on the largest and smallest device"* → setup prose.
++  Six channels exist because probes were placed at various mass positions;
++  downstream reducers still pick the per-metric physical worst case. Do NOT
++  infer `peak_rep_location = largest_mass` or `ramp_rep_location =
++  smallest_mass` from this sentence.
++- *"thermocouples shall be placed on exposed and shielded locations
++  throughout the thermal profile"* → setup prose.
++- *"the oven survey uses probes at both the coldest and hottest points of
++  the fixture"* → setup prose.
++
++Action: leave `cfg["<metric>_rep_location"] = None`; fall back to generic
++per-TC max/min reduction via the per-metric worst-case table above.
++
++### Reducer prose — imperative verb + one metric + one location
++
++Explicitly designates one TC as the representative for one specific metric.
++
++Signatures:
++- imperative verb ("use", "report", "evaluate", "apply", "report from");
++- names ONE metric (ramp / TAL / peak / dwell);
++- names ONE location.
++
++Worked examples:
++- *"use the coldest TC for the peak check"* → reducer prose for peak;
++  licenses `peak_rep_location = "coldest_point"` (or equivalent).
++- *"the ramp-rate limit applies to the fastest-heating thermocouple"* →
++  reducer prose for ramp; licenses `ramp_rep_location = "smallest_mass"`
++  (or the handbook's named fast-heating location).
++- *"TAL is reported from the largest-mass sensor"* → reducer prose for TAL
++  lower bound.
++
++Action: set `cfg["<metric>_rep_location"] = <location>` for that one metric
++only; the other `*_rep_location` keys stay `None` unless they too have a
++reducer sentence.
++
++### Classifier shortcut
++
++If the quoted sentence contains the word *and* joining two locations
++(`"<loc A> and <loc B>"`), it is almost certainly setup prose — a single
++reducer sentence names a single governing TC, not a pair.
++
++## Pre-coding enumeration
+ 
+ For each per-run question, write a comment stating:
+ 
+ 1. What does "worst case" mean physically for this metric? (fastest-heating,
+    hottest-above-liquidus, coolest-at-peak, longest-above-liquidus, …)
+ 2. Which TC location satisfies it according to the handbook text?
+-3. If the handbook does not name a location for *this* metric specifically,
+-   does it name a location for a *different* metric that happens to match?
+-   If not, fall back to generic per-TC reduction.
++3. Is the quoted handbook sentence *reducer prose* (imperative + one metric +
++   one location) or *setup prose* (noun list of placements)? If setup, the
++   location is `None` for this metric and generic fallback applies.
+ 
+ Only after this enumeration, write the reducer.
+ 
+@@ -53,23 +119,24 @@
+ 
+ ### Ramp (upper-limit question)
+ 
+-- **Branch A — handbook names an exposed / smallest-mass / fast-heating
+-  location AND it exists in the TC data.** Filter to that location; compute
+-  per matching TC; take the max. Tie-break by `tc_id` ascending.
+-- **Branch B — handbook names only a cool / large-mass location (not a
+-  fast-heating one).** Do NOT use that cool location for ramp. Fall back to
+-  generic: compute max ramp per TC across all TCs, then `(max_value,
+-  smallest_tc_id)`.
+-- **Branch C — handbook offers no placement for ramp.** Generic fallback as
+-  in Branch B.
++- **Branch A — handbook has a REDUCER sentence naming a fast-heating /
++  exposed / smallest-mass location AND it exists in the TC data.** Filter
++  to that location; max ramp across matching TCs; tie-break `tc_id` asc.
++- **Branch B — handbook has only SETUP prose, or names only a cool / large-
++  mass location.** Generic fallback: max ramp per TC across all TCs,
++  `(max_value, smallest_tc_id)`. Do NOT use a cool-location placement for
++  ramp.
++- **Branch C — handbook offers no placement statement at all.** Generic
++  fallback as in Branch B.
+ 
+ ### Peak (minimum-peak-above-liquidus question)
+ 
+-- **Branch A — handbook names a cool / largest-mass / cold-spot location.**
+-  Filter to that location; compute max temp per matching TC; take the min
+-  across those TCs (the coolest-at-peak). Tie-break by `tc_id` ascending.
+-- **Branch B — handbook offers no cool-spot placement.** Compute peak per
+-  TC; take `(min_value, smallest_tc_id)` across all TCs.
++- **Branch A — handbook has a REDUCER sentence naming a cool / largest-mass
++  / cold-spot location.** Filter to that location; max temp per matching
++  TC; min across those TCs (coolest-at-peak); tie-break `tc_id` asc.
++- **Branch B — handbook has only SETUP prose, or names only a fast-heating
++  location.** Generic fallback: `(min peak_tc, smallest_tc_id)` across all
++  TCs.
+ 
+ ### TAL (window with upper and/or lower bound)
+ 
+@@ -77,17 +144,78 @@
+ - Apply each bound to its governing channel:
+   - Upper (overshoot) bound → max TAL across TCs (`tal_upper = max`).
+   - Lower (minimum-dwell) bound → min TAL across TCs (`tal_lower = min`).
+-- A single-TC collapse for TAL is only correct when the handbook explicitly
+-  names one TC as the TAL representative.
+-
+-## Code
++- A single-TC collapse for TAL is only correct when the handbook has
++  REDUCER prose explicitly naming one TC for TAL.
++
++## Trial alternative TC-selection policies before shipping
++
++**When the pre-ship mechanical anomaly scan reports any metric with `< 10 %`
++or `> 80 %` violators, do NOT ship on the first interpretation.** An
++arithmetic re-check of the already-chosen policy only verifies computation,
++not interpretation — it is tautological against the policy that produced the
++anomaly. Re-compute Q1/Q2/Q3 violator counts under at least two additional
++policies and compare distributions.
++
++Three plausible policies to trial (plus whatever the first attempt was):
++
++| Policy | Ramp | TAL | Peak |
++|---|---|---|---|
++| α — single consistent channel | handbook-named | handbook-named | handbook-named |
++| β — per-metric physical worst case | fastest-heating | max/min TAL across TCs | coolest-at-peak |
++| γ — run-level reduction (no filter) | max across all TCs | max/min TAL across all TCs | min across all TCs |
++
++Code:
+ 
+ ```python
+ import pandas as pd
+ 
++def violator_counts(df_tc, runs, policy: str, cfg: dict,
++                    max_slope_fn, tal_fn) -> dict:
++    """Return (q1_viol, q2_viol, q3_viol) under one policy label."""
++    q1 = q2 = q3 = 0
++    for run_id, run in runs.iterrows():
++        tc_run = df_tc[df_tc["run_id"] == run["run_id"]]
++        # ramp
++        if policy == "alpha":
++            pool_ramp = tc_run[tc_run["location"] == cfg["ramp_rep_location"]]
++        elif policy == "beta":
++            pool_ramp = tc_run[tc_run["location"] == "smallest_mass"] \
++                        if "smallest_mass" in tc_run["location"].values \
++                        else tc_run
++        else:  # gamma
++            pool_ramp = tc_run
++        ramps = [max_slope_fn(g) for _, g in pool_ramp.groupby("tc_id")]
++        ramps = [r for r in ramps if r is not None]
++        if ramps and max(ramps) > cfg["ramp_limit_c_per_s"]:
++            q1 += 1
++        # peak and tal — analogous branches, policy-indexed
++        # ...
++    return {"q1": q1, "q2": q2, "q3": q3}
++
++def choose_policy(df_tc, runs, cfg, max_slope_fn, tal_fn,
++                  N: int) -> str:
++    """Pick the policy whose violator distribution is most plausible."""
++    results = {p: violator_counts(df_tc, runs, p, cfg, max_slope_fn, tal_fn)
++               for p in ("alpha", "beta", "gamma")}
++    # plausibility: 5–30 % non-compliance per metric is a healthy band
++    def plausible(d):
++        return all(0.05 * N <= v <= 0.30 * N for v in d.values())
++    plausible_policies = [p for p, d in results.items() if plausible(d)]
++    if len(plausible_policies) == 1:
++        return plausible_policies[0]
++    # tie-break: prefer the policy whose placement is backed by REDUCER prose
++    # (classifier above); otherwise prefer beta (physical worst case).
++    return plausible_policies[0] if plausible_policies else "beta"
++```
++
++## Code (per-metric reducers)
++
++```python
++import pandas as pd
++
+ def ramp_representative(tc_rows: pd.DataFrame, cfg: dict, max_slope_fn) -> tuple:
+     """Fastest-heating TC governs. tc_rows: all TCs for one run."""
+-    fast_loc = cfg.get("ramp_rep_location")   # e.g. "smallest_mass" or None
++    fast_loc = cfg.get("ramp_rep_location")   # only set if REDUCER prose
+     pool = tc_rows
+     if fast_loc is not None:
+         matched = tc_rows[tc_rows["location"] == fast_loc]
+@@ -105,7 +233,7 @@
+ 
+ def peak_representative(tc_rows: pd.DataFrame, cfg: dict) -> tuple:
+     """Coolest-at-peak TC governs."""
+-    cool_loc = cfg.get("peak_rep_location")       # e.g. "largest_mass" or None
++    cool_loc = cfg.get("peak_rep_location")       # only set if REDUCER prose
+     pool = tc_rows
+     if cool_loc is not None:
+         matched = tc_rows[tc_rows["location"] == cool_loc]
+@@ -121,9 +249,6 @@
+     per_tc = [(v, t) for (v, t) in per_tc if v is not None]
+     if not per_tc:
+         return {"tal_upper": (None, None), "tal_lower": (None, None)}
+-    upper = max(per_tc, key=lambda x: (x[0], -ord(str(x[1])[-1])))   # max TAL
+-    lower = min(per_tc, key=lambda x: (x[0], x[1]))                  # min TAL
+-    # tidy tie-break
+     per_tc.sort(key=lambda x: (-x[0], x[1])); upper = per_tc[0]
+     per_tc.sort(key=lambda x: (x[0],  x[1])); lower = per_tc[0]
+     return {"tal_upper": upper, "tal_lower": lower}
+@@ -131,45 +256,76 @@
+ 
+ ## Verification
+ 
+-Three post-reduction checks:
++Four post-reduction checks:
+ 
+ ```python
+-# 1. Per-metric paired-anomaly check (the strongest signal that one TC was
+-#    applied uniformly across metrics with different physical worst cases).
++# 1. Setup-vs-reducer classifier check — for every non-None rep_location,
++#    confirm the quoted handbook sentence is REDUCER prose, not SETUP prose.
++for key in ("ramp_rep_location", "peak_rep_location", "tal_rep_location"):
++    if cfg.get(key) is not None:
++        quote = cfg_quotes.get(key, "")
++        # setup-prose heuristic: lists two locations joined by "and" without
++        # an imperative verb for this metric
++        has_imperative = any(v in quote.lower()
++                             for v in ("use ", "report", "apply", "evaluate",
++                                       "the ... check", "is reported from"))
++        has_metric_name = any(m in quote.lower()
++                              for m in ("ramp", "tal", "peak", "dwell",
++                                        "liquidus")) and key.split("_")[0] in quote.lower()
++        if not (has_imperative and has_metric_name):
++            raise AssertionError(
++                f"cfg[{key}]={cfg[key]!r} is backed by SETUP prose "
++                f"({quote!r}), not REDUCER prose. Set to None and fall "
++                f"back to generic per-TC reduction for this metric."
++            )
++
++# 2. Per-metric paired-anomaly check (the strongest signal that one TC was
++#    applied uniformly across metrics with different physical worst cases,
++#    OR that a setup-prose sentence was misread as per-metric reducer).
+ n = len(runs)
+-ramp_viol = sum(not r["ramp_ok"] for r in runs); ramp_rate = ramp_viol / n
+-tal_viol  = sum(not r["tal_ok"]  for r in runs); tal_rate  = tal_viol  / n
+-peak_viol = sum(not r["peak_ok"] for r in runs); peak_rate = peak_viol / n
+-rates = {"ramp": ramp_rate, "tal": tal_rate, "peak": peak_rate}
++rates = {}
++for metric in ("ramp", "tal", "peak"):
++    viol = sum(not r[f"{metric}_ok"] for r in runs)
++    rates[metric] = viol / n
+ near_zero = [k for k, v in rates.items() if v < 0.10]
+ mass_fail = [k for k, v in rates.items() if v > 0.80]
+ if near_zero and mass_fail:
+     raise AssertionError(
+         f"paired anomaly: {near_zero} < 10% violators alongside {mass_fail} "
+         f">80% violators — the shared TC-selection rule is miscalibrated per "
+-        f"metric, not a data anomaly. Re-run per-metric selection before "
+-        f"shipping."
++        f"metric. Trial alternative policies (alpha/beta/gamma above) "
++        f"before shipping."
+     )
+ 
+-# 2. Consistency check is NOT asserted. If ramp_tc_id, tal_tc_id, peak_tc_id
+-#    differ, that is expected under per-metric selection; do not patch it.
+-# But if the handbook explicitly names ONE TC for all three, assert equality.
++# 3. Trial-alternative-policies audit when any metric is anomalous.
++if any(v < 0.10 or v > 0.80 for v in rates.values()):
++    trial_results = {p: violator_counts(df_tc, runs, p, cfg, max_slope_fn, tal_fn)
++                     for p in ("alpha", "beta", "gamma")}
++    print("trial policies:", trial_results)
++    assert any(all(0.05*n <= cnt <= 0.30*n for cnt in d.values())
++               for d in trial_results.values()), (
++        "no alternative policy produced a plausible distribution — "
++        "re-check thresholds (grounding), then re-read handbook for "
++        "reducer prose on each metric."
++    )
++
++# 4. Consistency assertion only in the handbook-single-TC branch.
+ if cfg.get("single_tc_for_all_metrics_handbook_stated"):
+     tc_ids = {ramp_tc_id, peak_tc_id, tal_upper_tc_id, tal_lower_tc_id} - {None}
+     assert len(tc_ids) <= 1, f"handbook names one TC but got {tc_ids}"
+-
+-# 3. Rationalisation hedge check — did the agent explain the mass-fail away?
+-#    See the main L2 pre-ship hedge list; "real production anomaly" and
+-#    "the data is just unusual" are rationalisations, not explanations.
+ ```
+ 
+-**If check 1 fires:** the shared TC-selection rule is the suspect, not the
+-data. Re-enumerate "worst case" per metric (section above) and re-run the
+-reducers. Do NOT dismiss the asymmetry as a production anomaly and ship.
+-
+-**If check 2 fires (only in the handbook-single-TC branch):** branch A was
+-skipped for at least one metric. Re-run that metric through the filter.
+-
+-**If the agent's own reasoning contains "real production anomaly", "the data
+-is just unusual", or similar:** treat as a rationalisation hedge. Re-check
+-the TC-selection rule per metric before shipping.
++**If check 1 fires:** the per-metric `rep_location` is backed by setup prose,
++not reducer prose. Set it to `None`, re-run the reducer with generic fallback,
++and re-compute the per-run verdict before shipping.
++
++**If check 2 fires:** the shared TC-selection rule is the suspect, not the
++data. Re-enumerate "worst case" per metric and re-run the reducers under at
++least two alternative policies (check 3).
++
++**If check 3 fires with no plausible alternative:** the thresholds are the
++next suspect — re-run the handbook-grounding check (`handbook-retrieval.md`
++verification) on the specific threshold driving each anomalous metric.
++
++**If check 4 fires (handbook-single-TC branch only):** branch A was skipped
++for at least one metric. Re-run that metric through the filter.
+--- before/reflow-machine-maintenance-guidance/SKILL.md
++++ after/reflow-machine-maintenance-guidance/SKILL.md
+@@ -11,11 +11,11 @@
+ 
+ TAL interpretation. "Time above liquidus / melting point" has two defensible readings — integral (sum of every above-threshold segment, including after cooling discontinuities) and contiguous (first upward crossing to last downward crossing, one window per run). Pick the reading the handbook endorses; if the integral reading causes > 80 % of runs to fall outside the handbook's TAL window, treat that as a signal to re-check the interpretation AND to confirm the window itself is handbook-grounded (not a memory-prior) before letting the verdict cascade into downstream ranking.
+ 
+-Representative-TC selection (per metric, not per run). Different metrics have different governing worst-case channels; the handbook naming a location (e.g. `largest_mass`) governs only the metric whose physical worst case matches that location. Default direction per metric: **ramp → fastest-heating** TC (exposed / smallest-mass); **peak** (minimum peak above liquidus) → **coolest-at-peak** TC (largest-mass / cold spot); **TAL** → compute per-TC and apply the handbook's upper bound to max-TAL and lower bound to min-TAL. Consistency of `tc_id` across ramp/TAL/peak is NOT a goal — only enforce one TC across all metrics when the handbook explicitly says so. Before writing any reducer, for each per-run question write a one-line comment stating what "worst case" means physically AND quoting the handbook sentence that names the location (if any). If no handbook sentence can be quoted, the per-metric location is `None` and the reducer falls back to generic per-TC max/min — do NOT invent a per-metric placement from memory even if directionally plausible. See `../references/representative-tc-selection.md` for the per-metric decision table and branched procedure.
++Representative-TC selection (per metric, not per run). Different metrics have different governing worst-case channels; the handbook naming a location (e.g. `largest_mass`) governs only the metric whose physical worst case matches that location. Default direction per metric: **ramp → fastest-heating** TC (exposed / smallest-mass); **peak** (minimum peak above liquidus) → **coolest-at-peak** TC (largest-mass / cold spot); **TAL** → compute per-TC and apply the handbook's upper bound to max-TAL and lower bound to min-TAL. Consistency of `tc_id` across ramp/TAL/peak is NOT a goal — only enforce one TC across all metrics when the handbook explicitly says so. Before writing any reducer, for each per-run question write a one-line comment stating what "worst case" means physically AND quoting the handbook sentence that names the location (if any). **Classify the quoted sentence before using it:** a *noun phrase listing placements* ("thermocouple a lead on the largest and smallest device", "probes on exposed and shielded locations") is **setup prose** — it tells the operator where to place probes, NOT which TC governs a metric; leave `cfg["<metric>_rep_location"] = None` and fall back to generic per-TC max/min. Only a sentence with an *imperative verb pointing at one metric and one location* ("use the coldest TC for peak", "the ramp limit applies to the fastest-heating thermocouple") is **reducer prose** and licenses setting `cfg["<metric>_rep_location"]`. Do NOT invent a per-metric placement from memory even if directionally plausible. **When the pre-ship anomaly scan reports any metric with `< 10 %` or `> 80 %` violators, trial at least two additional TC-selection policies (single consistent channel; per-metric physical worst case; run-level max/min/mean) and compare distributions before shipping — a cursory arithmetic spot-check on the already-chosen policy is tautological.** See `../references/representative-tc-selection.md` for the setup-vs-reducer classifier, worked examples, and the trial-alternative-policies branched algorithm.
+ 
+-Conveyor feasibility (no fabrication). The grounded templates `(L_eff_cm / t_min_s) * 60` and `(L_eff_cm / t_max_s) * 60` are the only sanctioned formulas. When `oven_model` is not directly mapped in the handbook, derive `L_eff_cm` from zone count × zone length (the leading digit prefix in oven_model names the zone count, e.g. `8Z`, `10Z`). Every input to the chosen formula (`L_eff_cm`, `t_min_s`, `t_max_s`, `zone_length_cm`, any `loading_factor`) must have an adjacent code comment quoting the handbook sentence that defines it; if any input is ungrounded, emit `required_min_speed_cm_min = null` and `meets = false` — never ship a self-admitted "suspicious" formula and never fabricate a parameter from memory. See `../references/conveyor-feasibility.md`.
++Conveyor feasibility (no fabrication). The grounded templates `(L_eff_cm / t_min_s) * 60` and `(L_eff_cm / t_max_s) * 60` are the only sanctioned formulas. When `oven_model` is not directly mapped in the handbook, derive `L_eff_cm` from zone count × zone length (the leading digit prefix in oven_model names the zone count, e.g. `8Z`, `10Z`). Every input to the chosen formula (`L_eff_cm`, `t_min_s`, `t_max_s`, `zone_length_cm`, any `loading_factor`) must have an adjacent code comment quoting the handbook sentence that defines it; if any input is ungrounded, emit `required_min_speed_cm_min = null` and `meets = false` — never ship a self-admitted "suspicious" formula and never fabricate a parameter from memory. **PDF OCR routinely drops or misreads arithmetic operators (`×`, `÷`, parentheses); after translating any handbook formula to code, instantiate with sample values and verify units reduce to the expected output (`cm/min` for `required_min_speed_cm_min`). If the computed magnitude is implausibly tiny or huge (every run clears or every run fails trivially), swap the arrangement of each dimensionless parameter (divisor ↔ multiplier) and compare before shipping.** See `../references/conveyor-feasibility.md`.
+ 
+-"Best run" questions. The prompt wording decides the policy. **Strict scope** (prompt says "compliant", "meets all specs"): rank only runs where `ramp_ok AND tal_ok AND peak_ok AND feasibility_ok`; emit `null` for groups with no compliant run. **Soft scope** (prompt says "quality and efficiency", "recommended", unqualified "best"): rank ALL runs in the group by a composite score (yield desc, throughput desc, compliance-violation-count asc as tie-break, `run_id` asc); only emit `null` when the group has zero runs at all. A per-group sanity log reading `0/N compliant` is a stop signal — re-read the prompt and pick the mode before shipping. See `../references/best-run-ranking.md`.
++"Best run" questions. The prompt wording decides the policy. **Strict scope** (prompt says "compliant", "meets all specs"): rank only runs where `ramp_ok AND tal_ok AND peak_ok AND feasibility_ok`; emit `null` for groups with no compliant run. **Soft scope** (prompt says "quality and efficiency", "recommended", unqualified "best"): rank ALL runs in the group by a composite score (yield desc, throughput desc, compliance-violation-count asc as tie-break/penalty, `run_id` asc); only emit `null` when the group has zero runs at all. A per-group sanity log reading `0/N compliant` is a stop signal — re-read the prompt and pick the mode before shipping. See `../references/best-run-ranking.md`.
+ 
+ 
+ Here are reference codes.
+@@ -39,8 +39,8 @@
+     # Handbook §X.Y: "<verbatim peak-margin sentence>"
+     "peak_margin_c": None,
+     # Per-metric representative-TC locations — independent, each may be None.
+-    # If the handbook names a placement ONLY for one metric, leave the others
+-    # at None; do NOT reuse the named placement across metrics.
++    # Only a REDUCER sentence (imperative verb + one metric + one location)
++    # licenses a value here; SETUP prose (noun list of placements) does NOT.
+     "ramp_rep_location": None,
+     "peak_rep_location": None,
+     "tal_rep_location":  None,
+@@ -107,7 +107,7 @@
+ 
+ Pre-ship checks. In addition to mechanical checks (string IDs, sorted arrays, 2dp, no NaN), run five semantic checks in this order:
+ (1) **Threshold-grounding check (precedes everything else).** For every numeric threshold used in a verdict (`ramp_limit_c_per_s`, `tal_min_s`, `tal_max_s`, `peak_margin_c`, `preheat_region`, feasibility `t_min_s`/`t_max_s`/`L_eff_cm`/`loading_factor`), confirm there is an adjacent code comment quoting the handbook sentence that defines it. If any threshold is a bare number with no quote, that threshold is ungrounded — set it to `None` and change the per-metric output to `null`. On ANY mass-fail (> 80 %) or near-zero (< 10 %) signal below, re-run this check *first* on the specific threshold driving the verdict: if the threshold is ungrounded, the threshold is the suspect, not the TC-selection rule or TAL interpretation. Do NOT branch into (3) or (4) until (1) is clean.
+-(2) **Hedge scan.** If your reasoning contains "this seems suspicious", "probably", "I'll assume", "the handbook doesn't say directly", **or rationalisations like "real production anomaly", "systemic production pattern", "the data is just unusual", "that's just how reflow works"**, stop and re-open the handbook on the specific concept. Rationalisation hedges count as hedges with extra steps.
+-(3) **Isolated quantitative-anomaly scan.** If your own sanity logs show `0/N` per group, a filter removing > 80 % of rows, ≥ 50 % null answers in a grouped output, **or a metric with < 10 % violators where some non-compliance is realistic**, stop and re-read the prompt to confirm it licenses that outcome — AFTER confirming (1) is clean for the threshold driving the verdict.
+-(4) **Paired quantitative-anomaly scan.** When two metrics share a selection rule (same TC-selection, same interpretation) and show *asymmetric* flag rates (one < 10 %, the other > 80 %), the shared rule is miscalibrated per metric, not the data. Hard stop: re-examine the shared rule per metric before shipping — but only after (1) confirms both thresholds are handbook-grounded; if either threshold is a memory-prior, the apparent "shared rule" asymmetry is an artifact of the wrong constant.
+-(5) **Per-question spot-check.** Hand-verify one representative cell for each question type, not only Q1; cross-reference violator counts across Q1–Q3 for mutual plausibility; for "best run" picks, confirm either the chosen run is marked compliant in the Q1–Q4 outputs (strict scope) or that every expected group has a non-null pick (soft scope).
++(2) **Hedge scan — class, not phrase list.** Match any phrase in three classes: (a) outside-expectation adjectives (synonym family of "suspicious": "surprising", "unusual", "unusually extreme", "unexpected", "weird", "strange", "odd", "off", "implausible"); (b) hedging modals / memory-prior substitutions ("probably", "I'll assume", "I think", "typical reflow is …", "the standard limit is …"); (c) rationalisations that explain away an anomaly ("real production anomaly", "systemic production pattern", "the data is just unusual", "that's just how reflow works", "genuine over-cooked profiles"). A near-synonym from (a) counts even if the exact word differs. Any match → re-open the handbook, re-run the policy decision.
++(3) **Mechanical quantitative-anomaly scan — no judgement call.** Immediately after per-run verdicts are computed, emit a one-line summary of violator counts, e.g. `Q1: X/N, Q2: Y/N, Q3: Z/N violators`. If any count is `< 0.10 * N` or `> 0.80 * N`, the scan has fired — first re-run (1) on the driving threshold, then proceed to (4).
++(4) **Paired quantitative-anomaly scan.** When two metrics share a selection rule (same TC-selection, same interpretation) and show *asymmetric* flag rates (one < 10 %, the other > 80 %), the shared rule is miscalibrated per metric, not the data. Hard stop: trial alternative TC-selection policies per `../references/representative-tc-selection.md` before shipping. Prerequisite: (1) is clean for both thresholds.
++(5) **Per-question spot-check must compare against an alternative interpretation.** An arithmetic re-check of the already-chosen policy is tautological. For each question type, re-compute the same representative cell under at least ONE alternative interpretation (different TC-selection policy for Q1/Q2/Q3; integral vs. contiguous for TAL; divisor vs. multiplier arrangement for feasibility) and compare. If the two outputs differ dramatically (e.g. 5/N vs. 51/N violators), the policy is driving the verdict and must be re-examined before shipping. For "best run" picks, verify compliance (strict) or non-null emission (graded) per section 7.
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -205,7 +205,12 @@
+ 
+ **Default: different metrics have different governing worst-case TCs; use the same TC across metrics only when the handbook explicitly says so.** The handbook naming one location (e.g. `largest_mass`) is not a license to apply that one TC to every metric — it only governs the metric whose physical worst case matches the named location.
+ 
+-**Grounding prerequisite:** `cfg["ramp_rep_location"]`, `cfg["peak_rep_location"]`, and `cfg["tal_rep_location"]` must each carry an adjacent code comment quoting the handbook sentence that names the placement for *that specific metric*. If no sentence can be produced, the location is `None` for that metric and the reducer falls back to generic per-TC max/min. Do NOT fabricate a per-metric placement from memory — even a directionally-correct guess (e.g. "ramp uses smallest_mass") is unauditable and ships as section 0 fabrication.
++**Setup prose vs. reducer prose — classify every handbook sentence before mapping to `cfg["<metric>_rep_location"]`.** A handbook sentence can be either (i) a *measurement-setup* instruction naming where probes should be *placed* during a thermal survey, or (ii) a *reducer* instruction naming which TC should *govern* a specific metric. Only (ii) licenses setting `cfg["<metric>_rep_location"]`.
++
++- **Setup prose — a noun phrase listing placements.** Signature: lists multiple locations without an imperative verb; often "may be measured by thermocoupling a lead on …", "probes shall be placed at …", "thermocouples on <loc A> and <loc B>". Examples: *"may be measured by thermocoupling a lead on the largest and smallest device"*, *"thermocouples on exposed and shielded locations"*. This tells the operator **where to place probes**; it does NOT designate any single TC as the representative for any single metric. Leave `cfg["<metric>_rep_location"] = None` and fall back to generic per-TC reduction.
++- **Reducer prose — an imperative verb pointing at one metric and one location.** Signature: single location + metric name + imperative verb. Examples: *"use the coldest TC for the peak check"*, *"the ramp limit applies to the fastest-heating thermocouple"*, *"TAL is reported from the largest-mass sensor"*. This DOES license `cfg["<metric>_rep_location"] = <location>` for that one metric only.
++
++If the only quotable sentence is setup prose, every `*_rep_location` stays `None`; the per-metric physical worst case (ramp → fastest-heating, peak → coolest-at-peak, TAL → both bounds via per-TC max/min) governs instead. See `../references/representative-tc-selection.md` for the full classifier with worked positive and negative examples.
+ 
+ Per-metric worst-case direction (quick table):
+ 
+@@ -216,7 +221,7 @@
+ | TAL upper bound (overshoot) | hottest / longest-above-liquidus | `max` TAL across TCs |
+ | TAL lower bound (minimum dwell) | coolest | `min` TAL across TCs |
+ 
+-Pre-coding enumeration: before writing any reducer, for each per-run question write a one-line comment stating (i) what "worst case" means physically for this metric, (ii) which handbook-named TC location (if any) satisfies it, and (iii) the verbatim handbook sentence that supports (ii). If (iii) is empty, use generic per-TC reduction and leave `cfg["<metric>_rep_location"] = None`.
++Pre-coding enumeration: before writing any reducer, for each per-run question write a one-line comment stating (i) what "worst case" means physically for this metric, (ii) which handbook-named TC location (if any) satisfies it via a *reducer* sentence (not setup prose), and (iii) the verbatim handbook sentence that supports (ii). If (iii) is empty OR is setup prose, use generic per-TC reduction and leave `cfg["<metric>_rep_location"] = None`.
+ 
+ ```python
+ # generic sketch — one reducer per metric, not one TC for the whole run
+@@ -235,6 +240,8 @@
+     return per_tc[0]
+ ```
+ 
++**Trial alternative policies when any red-flag fires.** When the pre-ship scan reports any metric with `< 10 %` or `> 80 %` violators, do NOT ship on the first interpretation. Re-compute Q1/Q2/Q3 violator counts under at least two additional TC-selection policies — e.g. (α) a single consistent channel across metrics (handbook-named placement applied to all); (β) per-metric physical worst case per the table above; (γ) run-level max/min/mean across all TCs. The policy that both quotes a *reducer* sentence AND produces a plausible distribution (roughly 5–30 % non-compliance per metric for typical reflow data) is the one to ship. Record the three distributions in a comment next to the final choice.
++
+ Decision rule: if the handbook names `largest_mass`/"coldest point" only, use it ONLY for peak (and TAL lower bound if applicable). Do NOT reuse it for ramp or TAL upper bound — those need the fastest-heating / hottest channel. Consistency of `tc_id` across ramp/TAL/peak is NOT a goal.
+ 
+ Read `../references/representative-tc-selection.md` when the handbook mentions any TC-placement by name OR when the task has questions for more than one of ramp/TAL/peak. Skip when the handbook makes no placement statement anywhere and only one of ramp/TAL/peak is asked.
+@@ -254,6 +261,8 @@
+ - Use TAL min/max as the dwell bound only when the handbook ties conveyor dwell to TAL; otherwise find the handbook's own dwell/time-in-oven bound.
+ 
+ **Parameter-grounding prerequisite (applies to every variable in the chosen formula — `L_eff_cm`, `zone_length_cm`, `t_min_s`, `t_max_s`, any `loading_factor` / `boards_per_min` term):** each must have an adjacent code comment quoting the handbook sentence that defines it. If any variable is a bare number with no quote, treat the whole formula as fabricated: emit `required_min_speed_cm_min = null` and `meets = false`.
++
++**Operator-precedence / dimensional check (PDF OCR is a source of operator drift — `×`, `÷`, parentheses are routinely dropped or misread).** After translating the handbook sentence to code, instantiate with one or two sample values and verify the units reduce to the expected output (`cm/min` for `required_min_speed_cm_min`). A dimensionless parameter (e.g. `loading_factor`) must enter as a divisor or multiplier such that the units balance. If `(boards/min) × cm / loading_factor` → `cm/min` only when `loading_factor` is dimensionless and placed as a divisor — if the computed magnitude is implausibly tiny or implausibly large with every run clearing/failing trivially, re-read the handbook and try the opposite arrangement (divisor ↔ multiplier) before shipping.
+ 
+ ```python
+ # generic sketch — every input must carry a handbook quote in a comment
+@@ -263,7 +272,7 @@
+ t_max_s = ...
+ zone_count = int(re.match(r"(\d+)Z", oven_model).group(1))
+ L_eff_cm   = zone_count * zone_length_cm
+-speed_min  = (L_eff_cm / t_max_s) * 60   # cm/min
++speed_min  = (L_eff_cm / t_max_s) * 60   # cm/min — dimensional check: cm / s * 60 = cm/min ✓
+ ```
+ 
+ Hard rule — do NOT invent a formula. If `L_eff_cm` or the dwell bound cannot be grounded in the handbook or in oven_model geometry, emit:
+@@ -273,12 +282,12 @@
+ 
+ Decision rule: if your own narrative contains "I'll assume…", "this seems suspicious", "probably all runs clear this", or "typical loading factor is …", that is a stop signal — the formula is fabricated. Return to the handbook (section 0 retry queue) or emit null.
+ 
+-Read `../references/conveyor-feasibility.md` when the handbook does not spell out a speed rule for the oven_model in use, or when `L_eff_cm`/dwell bounds must be derived. Skip when the handbook gives a direct `oven_model → required_speed` mapping.
++Read `../references/conveyor-feasibility.md` when the handbook does not spell out a speed rule for the oven_model in use, when `L_eff_cm`/dwell bounds must be derived, OR when the handbook sentence used arithmetic operators (`×`, `÷`, parentheses) that may have drifted during OCR. Skip when the handbook gives a direct `oven_model → required_speed` mapping in plain-text table form.
+ 
+ 7. Ranking / "best run" questions
+ When the task asks for the best / top / recommended / highest-yielding run (per family or overall), the prompt wording decides whether compliance is a hard gate or a quality signal:
+ 
+-- **Strict scope** ("best **compliant** run", "top performer that meets all specs"): rank only the mask=True subset where `ramp_ok AND tal_ok AND peak_ok AND feasibility_ok`; emit `null` for groups with zero compliant runs.
++- **Strict scope** ("best **compliant** run", "top performer that meets all specs"): rank only the mask=True subset where `ramp_ok AND tal_ok AND peak_ok AND feasibility_ok`; emit `null` for groups with no compliant runs.
+ - **Soft scope** ("best based on **quality and efficiency**", "recommended run", unqualified "top performer"): rank ALL runs in the group by a composite score (yield desc, throughput desc, `compliance_violation_count` asc as tie-break/penalty, `run_id` asc). Compliance is a signal, not a gate. Only emit `null` when the group has zero runs at all.
+ 
+ ```python
+@@ -371,20 +380,24 @@
+ 
+ Semantic — run in this order; do not skip:
+ 
+-- **(1) Handbook-grounding check (precedes everything else).** For every numeric threshold used in a verdict in this run's outputs (`ramp_limit_c_per_s`, `tal_min_s`, `tal_max_s`, `peak_margin_c`, `preheat_region` tmin/tmax, feasibility inputs `L_eff_cm` / `t_min_s` / `t_max_s` / `zone_length_cm` / any `loading_factor`), confirm there is an adjacent code comment quoting the handbook sentence that defines it. If any threshold is a bare number with no quote, set it to `None` and change the per-metric output to `null`. **On ANY mass-fail or near-zero signal flagged in checks 3/4 below, re-run this check first on the specific threshold driving the verdict** — if that threshold is ungrounded, it is the suspect, not the TC-selection rule or TAL interpretation; do NOT branch into (4) until (1) is clean. The signature failure this prevents: shipping a mass TAL non-compliance (e.g. 51/60) and rationalising it as "systemic production pattern" when the TAL window itself was a memory-prior.
+-
+-- **(2) Narrative hedge check.** Scan your own reasoning for phrases like "this seems suspicious", "probably", "I'll assume", "I'm not sure", "the handbook doesn't say directly", **"typical reflow is …", "the standard limit is …", "real production anomaly", "systemic production pattern", "the data is just unusual", "that's just how reflow works"**. Natural-language hedges, memory-prior substitutions ("typical reflow …"), AND rationalisations that *explain away* an unexpected distribution all count. Each phrase is a stop signal — re-open the handbook (section 0 retry queue if needed), search for the exact concept, resolve it, and only then write the output.
+-
+-- **(3) Quantitative anomaly in sanity logs — isolated.** Any `0/N` or "100 % fail" line per group; any filter that removes > 80 % of rows; any output file where ≥ 50 % of grouped answers are `null`; **OR any metric with < 10 % violators where some non-compliance is realistic.** Both near-zero and mass-fail directions matter. First re-run check (1) on the threshold driving the verdict; only after (1) is clean, re-read the task prompt and ask whether its wording licenses this outcome.
+-
+-- **(4) Quantitative anomaly in sanity logs — paired across metrics.** When two metrics share a selection rule (same TC-selection policy, same TAL interpretation) and show *asymmetric* flag rates — one metric < 10 % violators AND another > 80 % violators — the shared rule is miscalibrated per metric, not the data. Hard stop: re-examine the shared rule per metric (see `../references/representative-tc-selection.md`) before shipping. **Prerequisite:** confirm via (1) that both metrics' thresholds are handbook-grounded; if either is a memory-prior, the apparent asymmetry is an artifact of the wrong constant and TC-rule-blame is a dead end.
+-
+-- **(5) Per-question spot-check.** Hand-compute one representative cell for **each** question type (not just Q1 ramp). Cross-reference violator counts across Q1–Q3 for mutual plausibility — asymmetric rates under a shared TC assumption indicate per-metric mis-selection (after (1) rules out ungrounded thresholds). For ranking / "best run" answers, verify that (i) the chosen top pick is flagged compliant in the earlier Q1–Q4 outputs when the prompt is in strict scope, and (ii) `best_run_id` is non-null for every expected group unless the prompt explicitly licenses null.
++- **(1) Handbook-grounding check (precedes everything else).** For every numeric threshold used in a verdict in this run's outputs (`ramp_limit_c_per_s`, `tal_min_s`, `tal_max_s`, `peak_margin_c`, `preheat_region` tmin/tmax, feasibility inputs `L_eff_cm` / `t_min_s` / `t_max_s` / `zone_length_cm` / any `loading_factor`), confirm there is an adjacent code comment quoting the handbook sentence that defines it. If any threshold is a bare number with no quote, set it to `None` and change the per-metric output to `null`. **On ANY mass-fail or near-zero signal flagged in checks 3/4 below, re-run this check first on the specific threshold driving the verdict** — if that threshold is ungrounded, it is the suspect, not the TC-selection rule or TAL interpretation; do NOT branch into (4) until (1) is clean.
++
++- **(2) Narrative hedge check — scan for a class, not a fixed phrase list.** The hedge is any phrase in one of three classes, not a literal match from a catalogue:
++    - *Outside-expectation adjectives* (synonym family of "suspicious"): "suspicious", "surprising", "unusual", "unusually extreme", "unexpected", "weird", "strange", "odd", "off", "implausible". A near-synonym from this family counts (e.g. "unusually extreme numbers" from iter_4 shares the mechanism with the catalogued "this seems suspicious" and must trip the scan).
++    - *Hedging modals / memory-prior substitutions*: "probably", "might", "I'll assume", "I think", "typical reflow is …", "the standard limit is …", "the handbook doesn't say directly".
++    - *Rationalisations that explain away an anomaly*: "real production anomaly", "systemic production pattern", "the data is just unusual", "that's just how reflow works", "the process is just running hot", "genuine over-cooked profiles".
++   Any match: stop, re-open the handbook on the specific concept, and re-run the policy / interpretation decision — do NOT ship behind the hedge.
++
++- **(3) Mechanical quantitative-anomaly scan (no judgement call).** Immediately after per-run verdicts are computed, emit a one-line summary of violator counts across the per-run questions, e.g. `Q1: X/N violators, Q2: Y/N violators, Q3: Z/N violators`. If any count is `< 0.10 * N` (near-zero) or `> 0.80 * N` (mass-fail), the scan has fired — no judgement call. First re-run check (1) on the threshold driving the fired verdict; only after (1) is clean, proceed to check (4).
++
++- **(4) Paired quantitative-anomaly scan.** When two metrics share a selection rule (same TC-selection policy, same TAL interpretation, same feasibility arrangement) and show *asymmetric* flag rates — one metric `< 10 %` violators AND another `> 80 %` violators — the shared rule is miscalibrated per metric, not the data. Hard stop: re-examine the shared rule per metric (see `../references/representative-tc-selection.md` for the trial-alternative-policies procedure) before shipping. **Prerequisite:** confirm via (1) that both metrics' thresholds are handbook-grounded; if either is a memory-prior, the apparent asymmetry is an artifact of the wrong constant.
++
++- **(5) Per-question spot-check must compare against an alternative interpretation.** An arithmetic spot check on the already-chosen policy only verifies *computation*, not *interpretation* — it is tautological against the policy that produced the number. For each per-run question type, re-compute the same representative cell under at least ONE alternative interpretation and compare: (α) different TC-selection policy for Q1/Q2/Q3 (fastest-heating vs. coolest vs. run-level max/min/mean); (β) different TAL window reading (integral vs. contiguous) for TAL; (γ) different operator arrangement (divisor ↔ multiplier) for feasibility. If the two outputs differ dramatically (e.g. 5/N vs. 51/N violators), the policy choice is driving the verdict and must be re-examined before shipping. For "best run" picks, verify compliance / non-null emission against the prompt mode (section 7).
+ 
+ ## Common pitfalls
+ 
+ - **Hard-coding handbook constants from memory after a failed PDF read.** A single reader failure (ImportError, FileNotFoundError, empty text, encryption) is NOT a license to fall back to "typical reflow" priors (TAL 30–60 s, ramp 2 °C/s, margin +20 °C, invented `loading_factor`). The retry queue (section 0) requires ≥ 3 reader attempts, and if all genuinely fail, every handbook-derived threshold is `None` and every dependent verdict is `null`. Any `cfg` value lacking an adjacent handbook-quote comment is suspect regardless of how plausible it looks. See `../references/handbook-retrieval.md`.
+-- **Wrong representative-TC rule (either direction).** Three failure modes share one mechanism: (a) generic `max`/`min` across all TCs when the handbook names a placement for the metric; (b) applying one handbook-named TC uniformly to ramp *and* TAL *and* peak when the handbook only names it as a measurement site, not a per-metric representative; (c) *inventing* a per-metric placement from memory ("ramp uses smallest_mass") without a handbook quote — even if directionally correct, it is unauditable and fails the grounding-comment check. The fix is per-metric selection with a handbook quote per placement: ramp → fastest-heating, peak → coolest-at-peak, TAL → both bounds via per-TC max/min. See section 4 and `../references/representative-tc-selection.md`.
+-- **Inventing a conveyor feasibility formula or fabricating its parameters.** The grounded templates `(L_eff / t_bound) * 60` are the only sanctioned path; and every parameter inside the chosen formula (`L_eff_cm`, `zone_length_cm`, `t_min_s`, `t_max_s`, `loading_factor`) must carry a handbook quote. If any input is ungrounded, emit `null` + `meets=false`. "Suspiciously tiny thresholds that every run clears" AND "a plausible-looking formula whose parameters have no handbook quote" are both signatures of this failure.
++- **Wrong representative-TC rule — four flavours of one mechanism.** All four share the same root: the handbook contains placement language that is syntactically close to a reducer policy, the agent locks on the first mapping that compiles, and no alternative TC-selection policy is trialled. (a) generic `max`/`min` across all TCs when the handbook names a placement; (b) applying one handbook-named TC uniformly to ramp AND TAL AND peak; (c) *inventing* a per-metric placement from memory without a handbook quote; (d) reading a *measurement-setup* sentence ("thermocouple a lead on the largest and smallest device") as a *per-metric reducer policy*. Fix: per-metric selection with a quoted reducer sentence (not setup prose) per placement, plus trial-alternative-policies when the mechanical anomaly scan fires. See section 4 and `../references/representative-tc-selection.md`.
++- **Inventing a conveyor feasibility formula, fabricating its parameters, or shipping an OCR-drifted operator arrangement.** The grounded templates `(L_eff / t_bound) * 60` are the only sanctioned path; every parameter inside the chosen formula (`L_eff_cm`, `zone_length_cm`, `t_min_s`, `t_max_s`, `loading_factor`) must carry a handbook quote; AND the operator arrangement (divisor vs. multiplier) must survive a dimensional check (`cm/min` falls out of the formula with sample values). "Suspiciously tiny thresholds that every run clears", "a plausible-looking formula whose parameters have no handbook quote", and "a formula whose units don't balance when instantiated" are three signatures of the same failure. See `../references/conveyor-feasibility.md`.
+ - **Miscalibrated compliance filter in "best run" ranking.** Picking a violator from your own Q1–Q4 outputs (under-filter) and emitting `null` for most groups because a hard mask wiped them out (over-filter) are both failures of the same mechanism: not matching the filter strictness to the prompt wording. Section 7 names the two modes.
+-- **Shipping on an acknowledged anomaly (hedge, memory-prior, or paired distribution).** Natural-language hedges ("this seems suspicious", "probably"), memory-prior substitutions ("typical reflow …", "I'll assume the standard …"), rationalisation hedges ("real production anomaly", "systemic production pattern", "the data is just unusual"), isolated quantitative anomalies (`0/N compliant`, > 80 % filter removal, < 10 % violators where some are realistic, ≥ 50 % null answers), AND paired asymmetric anomalies across metrics sharing a rule are all stop signals of the same class: the threshold is ungrounded, the policy is miscalibrated, or the interpretation is wrong — not the data. Re-check (threshold-grounding first, then rule) before writing output.
++- **Shipping on an acknowledged anomaly without trialling an alternative interpretation.** Hedge-class phrases (adjectives / modals / rationalisations — see semantic check 2), isolated quantitative anomalies (near-zero or mass-fail from check 3), AND paired asymmetric anomalies across metrics sharing a rule (check 4) are all stop signals of one class: the threshold is ungrounded, the policy is miscalibrated, or the interpretation is wrong — not the data. The resolution is NOT an arithmetic re-check on the already-chosen policy (that is tautological) — it is re-computing the same cell under an alternative interpretation and comparing (check 5).

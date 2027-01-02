@@ -1,0 +1,299 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -172,6 +172,38 @@
+ Decision rule: if the deliverable file does not exist on disk, the next
+ action is a full end-to-end run that saves it — not another per-item
+ tweak.
++
++## OCR / scanned-document batch extraction
++
++When batch inputs are images or scanned PDFs that must be OCR'd into
++typed fields (dates, amounts, totals), **majority voting over a narrow
++OCR sweep is not a correctness mechanism**. When several variants share
++the same misread, voting cements the wrong answer. Use validity-aware
++scoring instead: a validator predicate per field type is the primary
++ranking signal; frequency only breaks ties among valid candidates.
++
++```python
++# Generic shape — specifics (PSM set, repair tables, verification loop)
++# live in references/ocr-batch-extraction.md
++from collections import Counter
++
++def pick_field(candidates, validator):
++    freq = Counter(c for c in candidates if c is not None)
++    ranked = sorted(freq.items(),
++                    key=lambda kv: (validator(kv[0]), kv[1]),
++                    reverse=True)
++    return ranked[0][0] if ranked else None   # None → row needs re-OCR
++```
++
++Decision rule: if any row in the first full pass has a `None` field or
++only invalid candidates, re-OCR that row with an augmented pipeline
++(additional PSM modes, upscaled preprocessing, digit-confusion repair)
++before the final save. Spot-checking a few rows is not verification.
++
++Read `references/ocr-batch-extraction.md` when the input is a batch of
++images/scanned PDFs requiring OCR into structured fields. Skip when
++inputs already have an extractable text layer (text PDFs, CSV, HTML) —
++plain parsing is sufficient.
+ 
+ ## Common Workflow
+ 1. **Choose tool**: pandas for data, openpyxl for formulas/formatting
+@@ -287,6 +319,7 @@
+ - [ ] **Wrong references**: Verify all cell references point to intended cells (#REF!)
+ - [ ] **Cross-sheet references**: Use correct format (Sheet1!A1) for linking sheets
+ - [ ] **No deliverable on disk**: On batch/per-item tasks, iteration budget is spent tuning edge cases while the output file was never saved — ship a baseline end-to-end first, then tune.
++- [ ] **Noisy-input consensus is not truth**: On OCR / scanned-document batches, majority voting across a narrow variant sweep cements shared misreads — rank variants by validator-pass first, frequency only as tie-break, and run a full-table verification pass (not a spot-check) before declaring done.
+ 
+ ### Formula Testing Strategy
+ - [ ] **Start small**: Test formulas on 2-3 cells before applying broadly
+--- before/xlsx/references/ocr-batch-extraction.md
++++ after/xlsx/references/ocr-batch-extraction.md
+@@ -0,0 +1,247 @@
++# OCR batch extraction → structured workbook
++
++**When to read this chapter.** The input to the workbook is a batch of
++images or scanned PDFs that must be OCR'd into typed fields (dates,
++amounts, ids, keyword-anchored totals). Skip when the inputs are already
++text (CSV, HTML, JSON, text PDFs with extractable text layers) — plain
++parsing is sufficient there.
++
++**Core problem.** A narrow OCR variant sweep plus majority voting cements
++shared misreads: if 5 of 6 variants render a `0` as `6`, the "majority"
++answer is wrong. The fix is **validity-aware** variant scoring plus a
++**wider sweep** plus **targeted repair** of fields that fail validation,
++plus a **mandatory all-rows verification pass** before the final save.
++
++---
++
++## 1. Sweep width — PSM modes × preprocessing
++
++Use the full cross product below as the default. Narrower sweeps are only
++justified by measured runtime pressure.
++
++```python
++import pytesseract
++from PIL import Image, ImageOps, ImageFilter
++
++PSM_MODES = [3, 4, 6, 11, 12]   # include 11 (sparse) and 3 (auto)
++
++def preprocess_variants(img):
++    gray = ImageOps.grayscale(img)
++    sharp = gray.filter(ImageFilter.SHARPEN)
++    up2 = gray.resize((gray.width * 2, gray.height * 2))
++    up3 = gray.resize((gray.width * 3, gray.height * 3))
++    return {"plain": img, "gray": gray, "sharp": sharp,
++            "up2": up2, "up3": up3}
++
++def ocr_all_variants(img):
++    out = {}
++    for pname, pimg in preprocess_variants(img).items():
++        for psm in PSM_MODES:
++            cfg = f"--psm {psm}"
++            out[(pname, psm)] = pytesseract.image_to_string(pimg, config=cfg)
++    return out   # 5 preprocessing × 5 PSM = 25 variants
++```
++
++**Why PSM 11 matters.** Block-mode PSMs (4, 6) read receipts as paragraphs
++and share systematic misreads on narrow digits. PSM 11 (sparse text)
++treats each glyph more independently and frequently rescues dates/amounts
++that all block-mode variants miss. If your sweep omits PSM 11, you are
++one blind spot away from a majority-wrong consensus.
++
++**Why upscaling matters.** Receipt JPGs are often shot at low resolution;
++2–3× bilinear upscale before OCR materially raises digit accuracy.
++Include at least one upscaled variant in the preprocessing axis.
++
++---
++
++## 2. Field validators
++
++Validators are per-field-type predicates. They are the primary scoring
++signal; frequency is only a tie-breaker.
++
++```python
++import re
++
++DATE_RE = re.compile(r"(\d{1,2})[/\-\.](\d{1,2})[/\-\.](\d{2,4})")
++AMOUNT_RE = re.compile(r"\d+\.\d{2}")
++
++def valid_date(s):
++    m = DATE_RE.search(s or "")
++    if not m: return False
++    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
++    if not (1 <= mo <= 12): return False
++    if not (1 <= d <= 31): return False
++    if y < 100: y += 2000
++    return 1990 <= y <= 2099     # tune per task plausibility window
++
++def valid_amount(s):
++    return bool(AMOUNT_RE.fullmatch((s or "").strip()))
++```
++
++Add validators for every typed field in the schema. A validator that
++returns `True` on anything is worse than no validator — the whole
++mechanism depends on validators actually rejecting malformed outputs.
++
++---
++
++## 3. Validity-aware variant scoring
++
++Replace raw-frequency majority voting with a two-key sort: **validity
++count desc, frequency desc**. A single valid variant beats a many-way
++invalid consensus.
++
++```python
++from collections import Counter
++
++def pick_field(candidates, validator):
++    """candidates: list[str] extracted from each variant for this field."""
++    freq = Counter(c for c in candidates if c is not None)
++    # (valid, frequency) — Python sort is stable so ties fall to insertion order
++    ranked = sorted(
++        freq.items(),
++        key=lambda kv: (validator(kv[0]), kv[1]),
++        reverse=True,
++    )
++    return ranked[0][0] if ranked else None
++```
++
++Runtime branch:
++- **All candidates invalid** → proceed to digit-confusion repair (§4).
++- **At least one valid candidate** → return the most frequent valid one.
++- **No candidates at all (all None)** → mark the row for re-OCR with
++  augmented pipeline (§5).
++
++---
++
++## 4. Digit-confusion repair for fields that fail validation
++
++Common Tesseract digit confusions on receipt-resolution scans:
++`0 ↔ 6`, `3 ↔ 8`, `0 ↔ O`, `2 ↔ Z`, `1 ↔ 7`. Apply targeted
++substitutions only on positions that are failing validation, then
++re-validate. Do not apply blindly across the whole string — that
++introduces new errors.
++
++```python
++DIGIT_SWAPS = {
++    "0": "6", "6": "0",
++    "3": "8", "8": "3",
++    "1": "7", "7": "1",
++    "2": "1",
++}
++
++def repair_date(raw):
++    m = DATE_RE.search(raw or "")
++    if not m: return None
++    d, mo, y = m.group(1), m.group(2), m.group(3)
++    # Try fixing the month if it's out of range.
++    if not (1 <= int(mo) <= 12):
++        for i, ch in enumerate(mo):
++            if ch in DIGIT_SWAPS:
++                cand_mo = mo[:i] + DIGIT_SWAPS[ch] + mo[i+1:]
++                cand = f"{d}/{cand_mo}/{y}"
++                if valid_date(cand):
++                    return cand
++    # Try fixing the day similarly.
++    if not (1 <= int(d) <= 31):
++        for i, ch in enumerate(d):
++            if ch in DIGIT_SWAPS:
++                cand_d = d[:i] + DIGIT_SWAPS[ch] + d[i+1:]
++                cand = f"{cand_d}/{mo}/{y}"
++                if valid_date(cand):
++                    return cand
++    return None
++
++def repair_amount(raw):
++    s = (raw or "").strip()
++    # Context-aware: if the containing line is a known-decimal field
++    # (e.g. GRAND TOTAL) and the match is an integer with ≥3 digits,
++    # try inserting '.' before the last two digits.
++    if re.fullmatch(r"\d{3,}", s):
++        cand = s[:-2] + "." + s[-2:]
++        if valid_amount(cand):
++            return cand
++    return None
++```
++
++Runtime branch:
++- **Repair yields a valid candidate** → use it, record that the field was
++  repaired (useful for the verification report).
++- **Repair fails** → leave the field as `None` and let §5 flag the row.
++
++---
++
++## 5. Mandatory all-rows verification pass
++
++After the first full run saves the workbook, iterate over **every** row
++(not a spot-check) and flag any row where a field is `None`, where the
++chosen candidate had `validator == False`, or where the top-two variants
++disagreed. Re-OCR those flagged rows with an **augmented pipeline**:
++additional PSMs you didn't try, additional preprocessing (binarization,
++contrast stretch, larger upscale), and the digit-confusion repair from
++§4. Then re-save.
++
++```python
++from openpyxl import load_workbook
++
++def verify_and_repair(xlsx_path, raw_inputs, extract_augmented):
++    wb = load_workbook(xlsx_path)
++    ws = wb.active
++    flagged = []
++    headers = [c.value for c in ws[1]]
++    for row in ws.iter_rows(min_row=2, values_only=False):
++        values = {h: c.value for h, c in zip(headers, row)}
++        if any(v is None for v in values.values()):
++            flagged.append(row[0].row)
++    for r in flagged:
++        row_id = ws.cell(row=r, column=1).value
++        fixed = extract_augmented(raw_inputs[row_id])
++        for col_idx, h in enumerate(headers, start=1):
++            if h in fixed and fixed[h] is not None:
++                ws.cell(row=r, column=col_idx).value = fixed[h]
++    wb.save(xlsx_path)
++    return flagged     # report which rows were re-processed
++```
++
++**Verification check — what to do on mismatch.**
++- Reopen the saved workbook with `openpyxl.load_workbook(path)` and
++  count rows where any field is still `None`. If count > 0:
++  **next corrective action** → widen the augmented pipeline further
++  (add PSM 13 raw-line, add adaptive-threshold binarization, 4× upscale)
++  and re-run `verify_and_repair`.
++- If a row still fails after two augmented re-OCR passes, accept the
++  current best candidate (do not loop indefinitely) and record it; the
++  baseline-deliverable rule from the main workflow applies — a saved
++  imperfect workbook beats budget exhaustion.
++
++---
++
++## 6. End-to-end skeleton tying §1–§5 together
++
++```python
++from pathlib import Path
++from openpyxl import Workbook
++
++def extract_one(img):
++    variants = ocr_all_variants(img)
++    date_cands  = [find_date(t)   for t in variants.values()]
++    amt_cands   = [find_amount(t) for t in variants.values()]
++    date = pick_field(date_cands, valid_date) or repair_date(
++        max(set(date_cands), key=date_cands.count, default="") or "")
++    amt  = pick_field(amt_cands, valid_amount) or repair_amount(
++        max(set(amt_cands), key=amt_cands.count, default="") or "")
++    return {"date": date, "amount": amt}
++
++out = Path("/app/workspace/output.xlsx")
++wb = Workbook(); ws = wb.active
++ws.append(["id", "date", "amount"])
++rows = {item.id: extract_one(item.image) for item in load_all_items()}
++for rid, fields in rows.items():
++    ws.append([rid, fields["date"], fields["amount"]])
++wb.save(out)
++assert out.exists()
++
++# Mandatory verification pass before declaring done.
++flagged = verify_and_repair(out, {i.id: i.image for i in load_all_items()},
++                            extract_augmented=extract_one)
++print(f"re-processed rows: {flagged}")
++```

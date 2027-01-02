@@ -1,0 +1,803 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -145,7 +145,12 @@
+ 3. **Bound per-item tuning.** Cap effort on any single hard input (a few
+    iterations), then accept the current result and move on. Measure
+    aggregate accuracy, not single-item perfection, when deciding whether
+-   more tuning is worth remaining budget.
++   more tuning is worth remaining budget. **Bounded means a small positive
++   number of attempts, not zero.** On a row your own reasoning has
++   already flagged as wrong (`"074 still fails"`, `"X is corrupted"`,
++   `"a couple of hard cases remain"`), one targeted re-extraction is
++   mandatory before saving — see the "degenerate / known-wrong row"
++   checklist bullet below.
+ 
+ ```python
+ # Generic shape for batch extraction → xlsx
+@@ -209,8 +214,10 @@
+ picked by scanning the extracted text for a keyword (e.g. "TOTAL",
+ "AMOUNT DUE", "INVOICE DATE") rather than by fixed position, especially
+ when a negative keyword list is used to skip tax/subtotal/summary rows.
+-Skip when the field has a fixed position in the input or a single
+-unambiguous regex suffices (no line-selection ambiguity).
++Do **not** re-implement substring exclusion or first-match-wins within
++a tier even if the chapter's code looks longer than yours — those are
++the exact failure modes it exists to prevent. Skip when the field has
++a fixed position or a single unambiguous regex suffices.
+ 
+ ## Common Workflow
+ 1. **Choose tool**: pandas for data, openpyxl for formulas/formatting
+@@ -326,7 +333,7 @@
+ - [ ] **Wrong references**: Verify all cell references point to intended cells (#REF!)
+ - [ ] **Cross-sheet references**: Use correct format (Sheet1!A1) for linking sheets
+ - [ ] **No deliverable on disk**: On batch/per-item tasks, iteration budget is spent tuning edge cases while the output file was never saved — ship a baseline end-to-end first, then tune.
+-- [ ] **A degenerate extraction output is a rule-bug signal, not an answer.** On noisy-input batch extraction (OCR, scraped text, keyword-anchored field pulls), *every* kind of degenerate output — a `None`/empty cell, a majority-vote consensus that is still wrong, an implausibly small value next to much larger sibling values on the same record — means the extraction *rule* is suspect, not the input. Diagnose before accepting: (1) rank variants by validator-pass first, frequency only as tie-break; (2) if a negative-keyword exclusion emptied the candidate set, the exclusion is almost certainly matching descriptors on valid lines — switch to whole-word regex and primary-keyword classification (see `references/keyword-anchored-field-selection.md`); (3) run a full-table verification pass that includes cross-field sanity (e.g. `cash − change ≈ total`), not just a spot-check; (4) read 2–3 flagged rows with your own eyes and confirm the rule picks what a human reader picks before declaring done.
++- [ ] **A degenerate OR self-identified-wrong extraction output is a rule-bug signal, not an answer.** On noisy-input batch extraction (OCR, scraped text, keyword-anchored field pulls), every form of "the output is suspect" means the extraction *rule* is suspect, not the input. This covers (a) `None`/empty-cell outputs; (b) a majority-vote consensus that is still wrong; (c) an implausibly small value next to much larger sibling values on the same record; AND (d) **any row your own reasoning trace has flagged as wrong** — before saving, scan your notes for phrases like `"wrong on X"`, `"X still fails"`, `"a couple of hard cases remain"`, `"X is corrupted"`. Each flagged row requires **one** targeted re-extraction attempt (relax exclusion, add OCR-noise fuzzy aliases, bump upscale from 1.5× to 2–3×, try the next-ranked same-record candidate from `references/keyword-anchored-field-selection.md` §3/§4, apply digit-confusion repair even when the value passes `AMOUNT_RE`) OR an explicit written reason why no fix is reachable within the budget. **Silently shipping a value you have already identified as wrong is forbidden** — this is the hard limit on the "cap effort on any single hard input" rule above. Diagnostic steps: (1) rank variants by validator-pass first, frequency only as tie-break; (2) if a negative-keyword exclusion emptied the candidate set, the exclusion is almost certainly matching descriptors on valid lines — switch to whole-word regex + OCR-noise alias classification (see `references/keyword-anchored-field-selection.md`); (3) run a full-table verification pass that includes cross-field sanity (e.g. `cash − change ≈ total`), not just a spot-check, and switch to the next-ranked same-record candidate before paying for a re-OCR; (4) read 2–3 flagged rows with your own eyes and confirm the rule picks what a human reader picks before declaring done.
+ 
+ ### Formula Testing Strategy
+ - [ ] **Start small**: Test formulas on 2-3 cells before applying broadly
+--- before/xlsx/references/keyword-anchored-field-selection.md
++++ after/xlsx/references/keyword-anchored-field-selection.md
+@@ -21,28 +21,55 @@
+ 
+ ---
+ 
+-## 1. Primary-keyword classification
++## 1. Primary-keyword classification (with OCR-noise aliases)
+ 
+ A line's identity is set by its **strongest-tier positive keyword**,
+ not by whether any negative substring appears anywhere on it. A
+ negative keyword appearing as a *descriptor* on a positive-primary
+ line does not disqualify the line.
+ 
++Negative keywords get **OCR-noise aliases** so that corrupted tokens
++(`GST → GBT`, `G8T`, `6ST`, `G5T`; `SUBTOTAL → SUB T0TAL`, `SUB-T07AL`;
++`TAX → T4X`) still trigger the exclusion test. Without aliases the
++whole-word regex of §2 under-matches on noisy scans and lets
++tax-summary rows through as candidates.
++
+ ```python
+ import re
+ 
+ POSITIVE_TIERS = [
+     ("grand_total", [r"\bGRAND\s+TOTAL\b", r"\bAMOUNT\s+DUE\b",
+-                     r"\bNETT?\s+TOTAL\b", r"\bTOTAL\s+SALES\b"]),
++                     r"\bNETT?\s+TOTAL\b", r"\bTOTAL\s+SALES\b",
++                     r"\bTOTAL\s+INCL(?:USIVE)?\b"]),
+     ("total",       [r"\bTOTAL\b"]),
+ ]
+-NEGATIVE_PRIMARY = [r"\bSUB[\s\-]?TOTAL\b", r"\bGST\s+SUMMARY\b",
+-                    r"\bTAX\s+SUMMARY\b", r"\bCHANGE\b",
+-                    r"\bROUNDING\b", r"\bCASH\b", r"\bTENDERED\b"]
++
++# OCR-noise aliases: canonical → set of observed variants (length ≥ 3
++# to avoid false positives on short tokens).
++NEGATIVE_ALIASES = {
++    "GST":      {"GST", "GBT", "G8T", "6ST", "G5T", "GS1", "G$T"},
++    "SUBTOTAL": {"SUBTOTAL", "SUB TOTAL", "SUB-TOTAL",
++                 "SUB T0TAL", "SUB-T07AL", "5UBTOTAL"},
++    "TAX":      {"TAX", "T4X", "7AX"},
++    "CHANGE":   {"CHANGE", "CHANG3", "CHAN6E"},
++}
++NEGATIVE_PRIMARY_PATTERNS = [
++    r"\bSUB[\s\-]?TOTAL\b", r"\bGST\s+SUMMARY\b",
++    r"\bTAX\s+SUMMARY\b", r"\bCHANGE\b",
++    r"\bROUNDING\b", r"\bCASH\b", r"\bTENDERED\b",
++]
++
++def _alias_hit(up_line, canonical):
++    """True if the line contains any OCR-noise alias of `canonical` as
++    a whole token. Edit-distance ≤ 1 is an alternative to the explicit
++    alias set, but only for tokens of length ≥ 3."""
++    for variant in NEGATIVE_ALIASES.get(canonical, {canonical}):
++        if re.search(rf"\b{re.escape(variant)}\b", up_line):
++            return True
++    return False
+ 
+ def classify_line(line):
+     up = line.upper()
+-    # Negative primary wins only if no positive-tier keyword is present.
+     pos_tier = None
+     for tier_name, patterns in POSITIVE_TIERS:
+         if any(re.search(p, up) for p in patterns):
+@@ -50,7 +77,11 @@
+             break
+     if pos_tier is not None:
+         return ("candidate", pos_tier)
+-    if any(re.search(p, up) for p in NEGATIVE_PRIMARY):
++    if any(re.search(p, up) for p in NEGATIVE_PRIMARY_PATTERNS):
++        return ("excluded", None)
++    # Secondary exclusion via OCR-noise aliases (catches "GST Summary"
++    # rendered as "GBT Summary").
++    if _alias_hit(up, "GST") and "SUMMARY" in up:
+         return ("excluded", None)
+     return ("ignore", None)
+ ```
+@@ -58,7 +89,8 @@
+ **Decision rule.** The strongest positive-tier keyword on the line
+ determines classification. "Incl GST", "Including GST", "Inclusive of
+ GST", "incl. of GST" on a `TOTAL`-primary line are descriptors — the
+-line stays a candidate.
++line stays a candidate. Negative-keyword hits (including OCR aliases)
++only exclude when there is no positive-tier keyword on the line.
+ 
+ ---
+ 
+@@ -71,16 +103,19 @@
+   so the valid total is excluded.
+ - They **under-match on OCR noise**: `"GST" in "Total (Excluding
+   GS1): 21.30"` is `False` because Tesseract rendered `T` as `1`,
+-  so the subtotal-excluding-tax line slips in as a candidate.
++  so the subtotal-excluding-tax line slips in as a candidate — this
++  is the gap §1's alias set closes.
+ 
+ ```python
+ GST_RE  = re.compile(r"\bGST\b", re.IGNORECASE)
+ TAX_RE  = re.compile(r"\bTAX\b", re.IGNORECASE)
+ 
+ def mentions_tax(line):
+-    # Whole-word; OCR variants like "GS1", "G5T", "6ST" won't match
+-    # (good — they'd need their own repair step first).
+-    return bool(GST_RE.search(line) or TAX_RE.search(line))
++    # Whole-word on canonical form; alias set from §1 catches noisy
++    # variants (GBT, G8T, 6ST, GS1).
++    up = line.upper()
++    return (bool(GST_RE.search(line) or TAX_RE.search(line))
++            or _alias_hit(up, "GST") or _alias_hit(up, "TAX"))
+ ```
+ 
+ Runtime branch:
+@@ -91,89 +126,164 @@
+ 
+ ---
+ 
+-## 3. Mandatory relaxation when the candidate set is empty
+-
+-An empty candidate set after exclusion is a **rule-bug signal**, not
+-a legitimate "no answer". Before accepting `None`, relax the rule by
+-one step and re-rank.
+-
+-```python
+-def select_target_line(lines, strict=True):
++## 3. Candidate ranking — tie-breaker ladder within a tier
++
++Candidates at the same tier are common on real receipts (e.g. a
++`Total Amt Rounded 702.000` line sits next to a `Total incl. of GST
++102.00` line, both at the TOTAL tier). First-match-wins by position
++lets a corrupted line win when the clean one happens to appear later.
++
++Apply this ladder, in order, to break ties within a tier:
++
++1. **Wording preference.** Prefer wordings that are rarely
++   digit-corrupted on scans:
++   `GRAND TOTAL`, `TOTAL INCL`, `TOTAL INCLUSIVE`, `AMOUNT DUE`
++   beat `TOTAL AMT ROUNDED`, `TOTAL AFTER ROUNDING`,
++   `TOTAL AFTER ADJUSTMENT` (the "rounded"/"after" wordings carry
++   extra digits and are more OCR-corruption-prone).
++2. **Sibling reconciliation.** If `cash`/`change`/`tendered` are
++   present on the same record, prefer the candidate whose amount
++   satisfies `cash − change ≈ amount` within rounding tolerance
++   (see §4 and the sibling cross-field check in
++   `references/ocr-batch-extraction.md` §5).
++3. **Cross-variant numeric frequency.** Prefer the numeric *value*
++   that appears in the most OCR variants (not the variant whose
++   tier won). See `references/ocr-batch-extraction.md` §3 for the
++   cross-variant voting shape; feed its vote back here.
++4. **Bottom-most line position** — final fallback only.
++
++Do **not** short-circuit the ladder at step 4; silently returning the
++first match within a tier is forbidden.
++
++```python
++PREFERRED_WORDINGS = [r"\bGRAND\s+TOTAL\b", r"\bTOTAL\s+INCL",
++                      r"\bTOTAL\s+INCLUSIVE\b", r"\bAMOUNT\s+DUE\b"]
++DEMOTED_WORDINGS   = [r"\bTOTAL\s+AMT\s+ROUND", r"\bTOTAL\s+AFTER\s+ROUND",
++                      r"\bTOTAL\s+AFTER\s+ADJ"]
++
++def _wording_rank(line):
++    up = line.upper()
++    if any(re.search(p, up) for p in PREFERRED_WORDINGS):
++        return 0
++    if any(re.search(p, up) for p in DEMOTED_WORDINGS):
++        return 2
++    return 1
++
++def rank_candidates(cands, lines, sibling=None, variant_vote=None):
++    """cands: list[(line, tier, amount)]. sibling: dict with
++    optional 'cash'/'change'. variant_vote: dict[amount → count]."""
++    def _reconciles(amt):
++        if sibling is None: return False
++        cash, change = sibling.get("cash"), sibling.get("change")
++        if cash is None or change is None or amt is None: return False
++        try:
++            return abs(float(cash) - float(change) - float(amt)) <= 0.05
++        except (TypeError, ValueError):
++            return False
++    def key(ct):
++        line, tier, amt = ct
++        return (
++            TIER_ORDER[tier],                 # 1. tier (strongest first)
++            _wording_rank(line),              # 2. wording preference
++            0 if _reconciles(amt) else 1,     # 3. sibling reconciliation
++            -(variant_vote or {}).get(amt, 0),# 4. cross-variant frequency
++            -lines.index(line),               # 5. bottom-most fallback
++        )
++    return sorted(cands, key=key)
++
++def select_target_line(lines, strict=True, sibling=None, variant_vote=None):
+     classified = [(ln, classify_line(ln)) for ln in lines]
+-    cands = [(ln, tier) for ln, (status, tier) in classified
+-             if status == "candidate"]
++    cands = []
++    for ln, (status, tier) in classified:
++        if status == "candidate":
++            m = AMOUNT_RE.search(ln)
++            amt = m.group(0) if m else None
++            cands.append((ln, tier, amt))
+     if cands:
+-        # Prefer highest tier; break ties by line order (bottom-most
+-        # on a receipt is usually the final total).
+-        tier_order = {name: i for i, (name, _) in enumerate(POSITIVE_TIERS)}
+-        cands.sort(key=lambda lt: (tier_order[lt[1]],
+-                                   -lines.index(lt[0])))
+-        return cands[0][0]
++        ranked = rank_candidates(cands, lines, sibling, variant_vote)
++        return ranked          # list — caller uses ranked[0], then
++                               # ranked[1] on reconcile failure (§4)
+     if strict:
+-        # Relaxation: drop the weakest negative (NEGATIVE_PRIMARY last
+-        # entries first) and retry once. Do NOT loop indefinitely.
+-        return select_target_line(lines, strict=False)
+-    return None   # genuine no-match after one relaxation step
+-```
++        return select_target_line(lines, strict=False,
++                                  sibling=sibling,
++                                  variant_vote=variant_vote)
++    return []
++```
++
++Runtime branch:
++- **Multiple candidates at the top tier** → apply the ladder; return
++  the full ranked list so §4 can walk it on reconciliation failure.
++- **Candidate set empty after exclusion** → relax the rule by one
++  step (drop the weakest negative, require negative-as-primary) and
++  retry once; do not loop indefinitely.
+ 
+ **Verification check — what to do on mismatch.** After running the
+-full batch, count rows where this function returned `None`. If
++full batch, count rows where this function returned an empty list. If
+ count > 0:
+-- **Next corrective action**: open 2–3 of the `None`-rows' raw text
+-  and read what a human eye picks as the answer. If a human can
+-  pick an answer the rule rejected, the rule is wrong — refine the
+-  positive-tier patterns or the negative-primary list, then re-run.
+-  Do **not** accept the `None` as the final value until this check
+-  passes.
+-
+----
+-
+-## 4. Cross-field reconciliation against sibling values
++- **Next corrective action**: open 2–3 of the empty-rows' raw text
++  and read what a human eye picks. If a human can pick an answer the
++  rule rejected, the rule is wrong — refine the positive-tier
++  patterns or the negative-alias list, then re-run. Do **not** accept
++  the empty result as the final value until this check passes.
++
++---
++
++## 4. Cross-field reconciliation — switch candidates before re-OCR
+ 
+ Many documents carry sibling values that constrain the target field.
+ Receipts: `cash − change ≈ total` within rounding. Invoices:
+-`line_subtotal + tax = grand_total`. Forms: cross-field arithmetic
+-in the schema. Run this check on every row and flag mismatches for
+-re-extraction — this catches both wrong-line selection (a 0.99 total
+-alongside 20.00 cash) and OCR digit corruption (`702.00` where the
+-cash row implies ~102).
++`line_subtotal + tax = grand_total`. Run this check on every row. On
++failure, **the fix is often already on the same record**: a
++same-tier candidate the ladder in §3 ranked lower will reconcile. Try
++that before paying for a re-OCR.
+ 
+ ```python
+ def reconcile_total(chosen_total, cash, change, tol=0.05):
+     if cash is None or change is None or chosen_total is None:
+-        return True   # no sibling evidence; cannot refute
++        return True
+     try:
+         return abs(float(cash) - float(change) - float(chosen_total)) <= tol
+     except (TypeError, ValueError):
+         return True
+ 
+-def flag_implausible(rows):
+-    bad = []
+-    for r in rows:
+-        if not reconcile_total(r["total"], r.get("cash"), r.get("change")):
+-            bad.append(r["id"])
+-    return bad
+-```
+-
+-Runtime branch:
+-- **Reconciliation passes or no sibling values present** → accept
+-  the chosen value.
+-- **Reconciliation fails** → re-run `select_target_line` with the
+-  next-ranked candidate from §3, and if the receipt also has
+-  digit-confusion-plausible neighbours (e.g. the chosen amount
+-  differs from `cash − change` by exactly a known digit swap like
+-  `7↔1`, `6↔0`), apply the digit-confusion repair from
+-  `references/ocr-batch-extraction.md` §4 to the chosen amount
+-  before re-selecting.
+-
+-**Verification check — what to do on mismatch.** After re-selection,
+-re-run `reconcile_total`. If it still fails on the same row:
++def resolve_with_siblings(ranked_candidates, sibling):
++    """ranked_candidates: list[(line, tier, amount)] from §3.
++    Walk the ranked list; return the first candidate that reconciles,
++    else return the top-ranked candidate (and let §5-level verification
++    decide whether to escalate to re-OCR)."""
++    cash, change = sibling.get("cash"), sibling.get("change")
++    for line, tier, amt in ranked_candidates:
++        if reconcile_total(amt, cash, change):
++            return (line, tier, amt, "reconciled")
++    if ranked_candidates:
++        return (*ranked_candidates[0], "unreconciled")
++    return (None, None, None, "no_candidate")
++```
++
++Runtime branch — in strict priority order:
++- **Reconciliation passes on the top-ranked candidate** → accept it.
++- **Top-ranked fails but a lower-ranked same-record candidate
++  reconciles** → switch to that candidate. Do **not** re-OCR yet; the
++  fix is already on the receipt (e.g. a corrupted
++  `Total Amt Rounded 702.000` sits next to a clean
++  `Total incl. of GST 102.00`).
++- **No candidate reconciles AND the chosen amount differs from
++  `cash − change` by exactly a known digit swap** (`7↔1`, `6↔0`,
++  `3↔8`) → apply the digit-confusion repair from
++  `references/ocr-batch-extraction.md` §4 to the chosen amount, then
++  re-check.
++- **Still unreconciled** → escalate to re-OCR with augmented
++  pipeline per `references/ocr-batch-extraction.md` §5.
++
++**Verification check — what to do on mismatch.** After re-selection
++and any repair, re-run `reconcile_total`. If it still fails:
+ - **Next corrective action**: dump the full OCR text for that row
+   and the current candidate ranking to stderr; manually confirm
+   which line a human reader would pick, then adjust either the
+-  tier patterns (§1) or the digit-swap table before re-running.
+-  Record the row as low-confidence rather than silently writing a
+-  value that fails reconciliation.
++  tier patterns (§1), the wording preference list (§3), or the
++  digit-swap table before re-running. Record the row as
++  low-confidence rather than silently writing a value that fails
++  reconciliation.
+ 
+ ---
+ 
+@@ -181,64 +291,74 @@
+ 
+ Walk through the mechanism on realistic OCR text that mixes valid
+ total lines (with "GST" as a descriptor) and genuine GST-summary
+-rows.
++rows, plus a digit-corruption trap.
+ 
+ ```python
+ RAW = """\
+ AEON CO (M) BHD
+ ...
+-Sub-total          17.70
+-Total After Adj Incl GST   17.70
+-Rounding Adj         0.00
+-Total Sales Incl GST       17.70
++Sub-total                   102.00
++Total Amt Rounded           702.000    # OCR corruption: 1 → 7
++Total incl. of GST          102.00
+ GST Summary
+-  S @ 6%   16.71   0.99
+-Cash                20.00
+-Change               2.30
++  S @ 6%   96.23   5.77
++Cash                        103.00
++Change                        1.00
+ """
+ 
+ lines = [ln.strip() for ln in RAW.splitlines() if ln.strip()]
+-chosen = select_target_line(lines)
+-# chosen → "Total Sales Incl GST  17.70"
+-#   - "Sub-total 17.70" → excluded (SUB-TOTAL negative primary)
+-#   - "Total After Adj Incl GST 17.70" → candidate (TOTAL primary;
+-#       "GST" is a descriptor, not primary)
+-#   - "Total Sales Incl GST 17.70" → candidate at higher tier
+-#       (TOTAL SALES matches grand_total tier) — this wins
+-#   - "GST Summary ... 16.71 0.99" → excluded (GST SUMMARY negative
+-#       primary, no positive-tier keyword)
+-#   - "Cash 20.00" / "Change 2.30" → excluded
+-
+-# Extract the amount from the chosen line:
+-amount = AMOUNT_RE.search(chosen).group(0)   # "17.70"
+-
+-# Cross-field reconciliation:
+-assert reconcile_total(17.70, 20.00, 2.30)   # 20.00 - 2.30 == 17.70 ✓
++ranked = select_target_line(
++    lines,
++    sibling={"cash": 103.00, "change": 1.00},
++    variant_vote={"102.00": 4, "702.000": 1},  # from §3 cross-variant
++)
++# ranked[0] → "Total incl. of GST 102.00"
++#   - Sub-total → excluded (SUB-TOTAL primary)
++#   - Total Amt Rounded 702.000 → candidate, TOTAL tier,
++#       wording_rank = 2 (demoted), reconcile = False, vote = 1
++#   - Total incl. of GST 102.00 → candidate, TOTAL tier,
++#       wording_rank = 0 (preferred), reconcile = True (103-1=102),
++#       vote = 4 → wins on wording + reconciliation + vote
++#   - GST Summary row → excluded (GST SUMMARY primary)
++
++chosen_line, tier, amount, status = resolve_with_siblings(
++    ranked, sibling={"cash": 103.00, "change": 1.00})
++assert amount == "102.00" and status == "reconciled"
+ ```
+ 
+ Contrast with the broken implementation:
+-`if "GST" in line: continue` — this drops both `Total ... Incl
+-GST` candidates, leaves only `Sub-total 17.70` (also excluded by
+-substring on "SUBTOTAL") and the GST-summary row's `0.99`, and
+-returns `0.99`.
++`if "GST" in line: continue` plus first-match-wins — drops both
++`Total ... Incl GST` candidates, leaves `Total Amt Rounded 702.000`
++as the only TOTAL match, and returns `702.00`.
+ 
+ ---
+ 
+ ## 6. Checklist before shipping a keyword-anchored extractor
+ 
+-- [ ] Negative keywords implemented as `\bWORD\b` regex, not
+-      `"WORD" in line`.
++- [ ] Negative-keyword tests use `\bWORD\b` regex **or** the OCR-noise
++      alias set from §1; `"WORD" in line` is forbidden anywhere on
++      the exclusion path.
++- [ ] NEGATIVE_ALIASES covers at least `GST`, `SUBTOTAL`, `TAX`,
++      `CHANGE` with observed OCR variants (`GBT`, `G8T`, `6ST`,
++      `SUB T0TAL`, …). Short tokens (< 3 chars) are not aliased.
++- [ ] Within a tier, the §3 tie-breaker ladder runs
++      (wording → reconciliation → cross-variant frequency →
++      bottom-most). **First-match-wins within a tier is forbidden.**
+ - [ ] At least one candidate line survives for every input in a
+       hand-picked sample of 3–5 inputs. If any sample yields an
+       empty candidate set, go back to §1 and refine before running
+       the full batch.
+ - [ ] A positive-primary line with a negative descriptor is
+       explicitly kept as a candidate in the test sample.
+-- [ ] Relaxation step from §3 is wired up — the production call
+-      path does **not** silently return `None`; it retries with
+-      the relaxed rule first.
+-- [ ] Cross-field reconciliation from §4 runs on every row and
+-      flagged rows are re-processed before the final save.
++- [ ] On reconciliation failure, the production path tries the
++      next-ranked same-record candidate (§4) **before** triggering
++      a re-OCR — re-OCR is the fallback, not the first move.
+ - [ ] After the full-batch run, grep the output for `None` /
+-      empty cells and apply the §3 verification check (human-eye
+-      spot read of 2–3 flagged rows) before declaring done.
++      empty cells **and** reconciliation-failing rows; apply the
++      §3 / §4 verification checks (human-eye spot read of 2–3
++      flagged rows) before declaring done.
++
++```python
++# Final tier-ordering map used by §3.
++TIER_ORDER = {name: i for i, (name, _) in enumerate(POSITIVE_TIERS)}
++```
+--- before/xlsx/references/ocr-batch-extraction.md
++++ after/xlsx/references/ocr-batch-extraction.md
+@@ -28,6 +28,7 @@
+ def preprocess_variants(img):
+     gray = ImageOps.grayscale(img)
+     sharp = gray.filter(ImageFilter.SHARPEN)
++    # Upscale is 2× MINIMUM. 1.5× / 1.75× is insufficient — see below.
+     up2 = gray.resize((gray.width * 2, gray.height * 2))
+     up3 = gray.resize((gray.width * 3, gray.height * 3))
+     return {"plain": img, "gray": gray, "sharp": sharp,
+@@ -48,9 +49,13 @@
+ that all block-mode variants miss. If your sweep omits PSM 11, you are
+ one blind spot away from a majority-wrong consensus.
+ 
+-**Why upscaling matters.** Receipt JPGs are often shot at low resolution;
+-2–3× bilinear upscale before OCR materially raises digit accuracy.
+-Include at least one upscaled variant in the preprocessing axis.
++**Upscale factor — 2× minimum, 3× recommended on receipt JPGs.**
++1.5× and 1.75× are **insufficient** for the digit confusions that
++dominate receipt-OCR failures (observed: `102.00` read as `702.000`
++persists at 1.5× but resolves at 2×/3×). Treat sub-2× upscale as an
++anti-pattern — include at least `up2` and `up3` in the preprocessing
++axis. Low-resolution JPGs (shorter edge < 800 px) warrant 3× as the
++default rather than 2×.
+ 
+ ---
+ 
+@@ -64,6 +69,9 @@
+ 
+ DATE_RE = re.compile(r"(\d{1,2})[/\-\.](\d{1,2})[/\-\.](\d{2,4})")
+ AMOUNT_RE = re.compile(r"\d+\.\d{2}")
++# Loosened amount regex — ONLY for the sliding-window fallback in §4b.
++# Do NOT use on the primary extraction path; false positives return.
++AMOUNT_RE_LOOSE = re.compile(r"\d+[.,]\d{2}|\d{3,}")
+ 
+ def valid_date(s):
+     m = DATE_RE.search(s or "")
+@@ -84,7 +92,7 @@
+ 
+ ---
+ 
+-## 3. Validity-aware variant scoring
++## 3. Validity-aware variant scoring (plus cross-variant numeric voting)
+ 
+ Replace raw-frequency majority voting with a two-key sort: **validity
+ count desc, frequency desc**. A single valid variant beats a many-way
+@@ -96,7 +104,6 @@
+ def pick_field(candidates, validator):
+     """candidates: list[str] extracted from each variant for this field."""
+     freq = Counter(c for c in candidates if c is not None)
+-    # (valid, frequency) — Python sort is stable so ties fall to insertion order
+     ranked = sorted(
+         freq.items(),
+         key=lambda kv: (validator(kv[0]), kv[1]),
+@@ -105,9 +112,38 @@
+     return ranked[0][0] if ranked else None
+ ```
+ 
++### 3b. Cross-variant numeric consistency for keyword-anchored amounts
++
++`pick_field` votes on the raw string extracted per variant. For
++keyword-anchored amounts (where each variant selects a *line* first
++and then an amount from it), picking the "best variant by tier" and
++then taking its amount is **arbitrary** when two variants both hit the
++top tier with different numeric values (`702.000` vs `102.00`). The
++choice collapses to dict/order dependence and OCR hallucinations
++propagate.
++
++Fix: after per-variant extraction of `(tier, amount)` pairs, bucket
++by the **numeric value** across variants that reached the top tier,
++and feed the vote back into the keyword-anchored ranker (see
++`references/keyword-anchored-field-selection.md` §3 step 3).
++
++```python
++def cross_variant_vote(per_variant_pairs):
++    """per_variant_pairs: list[(tier, amount)]. Returns dict[amount→count]
++    scoped to the strongest tier any variant reached."""
++    valid = [(t, a) for (t, a) in per_variant_pairs if t is not None and a]
++    if not valid:
++        return {}
++    top_tier = min(TIER_ORDER[t] for t, _ in valid)
++    top = [a for t, a in valid if TIER_ORDER[t] == top_tier]
++    return dict(Counter(top))
++```
++
+ Runtime branch:
+ - **All candidates invalid** → proceed to digit-confusion repair (§4).
+-- **At least one valid candidate** → return the most frequent valid one.
++- **At least one valid candidate** → return the most frequent valid one;
++  for keyword-anchored amounts, pass `cross_variant_vote(...)` to the
++  keyword chapter's ranker rather than returning here.
+ - **No candidates at all (all None)** → mark the row for re-OCR with
+   augmented pipeline (§5).
+ 
+@@ -133,29 +169,22 @@
+     m = DATE_RE.search(raw or "")
+     if not m: return None
+     d, mo, y = m.group(1), m.group(2), m.group(3)
+-    # Try fixing the month if it's out of range.
+     if not (1 <= int(mo) <= 12):
+         for i, ch in enumerate(mo):
+             if ch in DIGIT_SWAPS:
+-                cand_mo = mo[:i] + DIGIT_SWAPS[ch] + mo[i+1:]
+-                cand = f"{d}/{cand_mo}/{y}"
++                cand = f"{d}/{mo[:i] + DIGIT_SWAPS[ch] + mo[i+1:]}/{y}"
+                 if valid_date(cand):
+                     return cand
+-    # Try fixing the day similarly.
+     if not (1 <= int(d) <= 31):
+         for i, ch in enumerate(d):
+             if ch in DIGIT_SWAPS:
+-                cand_d = d[:i] + DIGIT_SWAPS[ch] + d[i+1:]
+-                cand = f"{cand_d}/{mo}/{y}"
++                cand = f"{d[:i] + DIGIT_SWAPS[ch] + d[i+1:]}/{mo}/{y}"
+                 if valid_date(cand):
+                     return cand
+     return None
+ 
+ def repair_amount(raw):
+     s = (raw or "").strip()
+-    # Context-aware: if the containing line is a known-decimal field
+-    # (e.g. GRAND TOTAL) and the match is an integer with ≥3 digits,
+-    # try inserting '.' before the last two digits.
+     if re.fullmatch(r"\d{3,}", s):
+         cand = s[:-2] + "." + s[-2:]
+         if valid_amount(cand):
+@@ -164,9 +193,61 @@
+ ```
+ 
+ Runtime branch:
+-- **Repair yields a valid candidate** → use it, record that the field was
+-  repaired (useful for the verification report).
++- **Repair yields a valid candidate** → use it; record that the field
++  was repaired (useful for the verification report).
+ - **Repair fails** → leave the field as `None` and let §5 flag the row.
++
++---
++
++## 4b. Line-splitting handling (sliding 2-line window)
++
++PSM 11 (and some sharpened variants) frequently split a keyword from
++its amount across adjacent lines — e.g. `Grand Total` on line N and
++`92.80` on line N+1. The strict `\d+\.\d{2}` on the keyword line
++returns no match and the extractor falls back to a brittle variant
++chain. Also observed: sharpened/PSM-4 produces garbled amount strings
++(`9280`, `SSCS 92.80`) that the strict regex misses.
++
++Fix: slide a 2-line window across the OCR text so a keyword on line N
++can match an amount on line N+1 (and N+2 for very sparse PSMs).
++**Loosen the amount regex ONLY on this fallback path** (use
++`AMOUNT_RE_LOOSE` from §2 and run decimal-insertion repair via §4);
++loosening on the primary path re-introduces false positives.
++
++```python
++def extract_amount_near_keyword(lines, keyword_rx, window=2):
++    """Primary path uses AMOUNT_RE on the keyword line; fallback walks
++    the window below it with AMOUNT_RE_LOOSE + decimal repair."""
++    for i, line in enumerate(lines):
++        if not keyword_rx.search(line):
++            continue
++        m = AMOUNT_RE.search(line)
++        if m:
++            return m.group(0), "primary"
++        # Fallback: look ahead up to `window` lines, loosened regex.
++        for j in range(1, window + 1):
++            if i + j >= len(lines):
++                break
++            m2 = AMOUNT_RE_LOOSE.search(lines[i + j])
++            if m2:
++                token = m2.group(0).replace(",", ".")
++                if valid_amount(token):
++                    return token, "window_strict"
++                repaired = repair_amount(token)
++                if repaired:
++                    return repaired, "window_repaired"
++    return None, "no_match"
++```
++
++Runtime branch:
++- **Primary path returns a valid amount** → use it.
++- **Primary empty, window finds a strict `\d+\.\d{2}`** → use it,
++  flag the row as `window_strict` (sibling reconciliation in §5
++  still applies).
++- **Primary empty, window finds only `\d{3,}` or `\d+,\d{2}`** →
++  apply decimal-insertion repair via `repair_amount`; use the
++  repaired value only if it passes `valid_amount`.
++- **Nothing found anywhere** → return `None`; §5 flags the row.
+ 
+ ---
+ 
+@@ -181,25 +262,34 @@
+ 4. **Cross-field sanity fails** — the chosen value is syntactically
+    valid but inconsistent with sibling fields on the same input
+    (receipts: `cash − change ≈ total` within rounding; invoices:
+-   `subtotal + tax = grand_total`). This catches both wrong-line
+-   selection and OCR digit corruption that §4's validator-driven
+-   repair misses (e.g. `702.00` where cash/change imply ~`102.00` —
+-   `702` and `102` are both syntactically valid amounts, so only
+-   sibling-value reconciliation flags it).
+-
+-Re-OCR flagged rows with an **augmented pipeline**: additional PSMs you
+-didn't try, additional preprocessing (binarization, contrast stretch,
+-larger upscale), and the digit-confusion repair from §4 — including
+-swap candidates that would bring the value into reconciliation (if the
+-chosen total differs from `cash − change` by exactly a known swap like
+-`7↔1`, try that swap first). Then re-save.
++   `subtotal + tax = grand_total`). Catches both wrong-line
++   selection and syntactically-valid OCR digit corruption (`702.00`
++   where cash/change imply ~`102.00`).
++
++On flagged rows, in **strict priority order**:
++
++1. **First try switching to the next-ranked keyword candidate on the
++   same record** — call the keyword-anchored chapter §3/§4 ranker
++   with the full ranked list and walk it until one reconciles. The
++   fix is often already on the receipt (e.g. 074's
++   `Total incl. of GST 102.00` sits right next to the corrupted
++   `Total Amt Rounded 702.000`). Re-OCR is **not** the first move.
++2. **If no same-record candidate reconciles**, apply the §4
++   digit-confusion repair to the chosen amount — including swap
++   candidates that would bring the value into reconciliation (if
++   the chosen total differs from `cash − change` by exactly a
++   known swap like `7↔1`, try that swap first).
++3. **If still unreconciled**, re-OCR with an augmented pipeline:
++   additional PSMs you didn't try, additional preprocessing
++   (binarization, contrast stretch, 3×/4× upscale), then re-run the
++   keyword-anchored line selector.
++
++Then re-save.
+ 
+ ```python
+ from openpyxl import load_workbook
+ 
+ def reconcile(row, tol=0.05):
+-    """Return True if sibling fields corroborate the chosen amount, or
+-    if there is no sibling evidence to refute it."""
+     total, cash, change = row.get("total"), row.get("cash"), row.get("change")
+     if cash is None or change is None or total is None:
+         return True
+@@ -208,7 +298,8 @@
+     except (TypeError, ValueError):
+         return True
+ 
+-def verify_and_repair(xlsx_path, raw_inputs, extract_augmented):
++def verify_and_repair(xlsx_path, raw_inputs, extract_augmented,
++                     rerank_same_record):
+     wb = load_workbook(xlsx_path)
+     ws = wb.active
+     headers = [c.value for c in ws[1]]
+@@ -219,12 +310,16 @@
+             flagged.append(row[0].row)
+     for r in flagged:
+         row_id = ws.cell(row=r, column=1).value
+-        fixed = extract_augmented(raw_inputs[row_id])
++        # Step 1: cheap — try the next-ranked same-record candidate.
++        fixed = rerank_same_record(raw_inputs[row_id])
++        if fixed is None or not reconcile(fixed):
++            # Step 2+3: expensive — digit-confusion repair + re-OCR.
++            fixed = extract_augmented(raw_inputs[row_id])
+         for col_idx, h in enumerate(headers, start=1):
+-            if h in fixed and fixed[h] is not None:
++            if h in (fixed or {}) and fixed[h] is not None:
+                 ws.cell(row=r, column=col_idx).value = fixed[h]
+     wb.save(xlsx_path)
+-    return flagged     # report which rows were re-processed
++    return flagged
+ ```
+ 
+ **Verification check — what to do on mismatch.**
+@@ -239,7 +334,11 @@
+ - If a row still fails after two augmented re-OCR passes, accept the
+   current best candidate (do not loop indefinitely) and record it; the
+   baseline-deliverable rule from the main workflow applies — a saved
+-  imperfect workbook beats budget exhaustion.
++  imperfect workbook beats budget exhaustion. **However** — a row the
++  reasoning trace has explicitly identified as wrong (e.g. notes say
++  "074 still fails") must get at least one targeted re-extraction
++  attempt before silently shipping; see the L2 "degenerate /
++  known-wrong row" checklist bullet.
+ 
+ ---
+ 
+@@ -251,12 +350,15 @@
+ 
+ def extract_one(img):
+     variants = ocr_all_variants(img)
+-    date_cands  = [find_date(t)   for t in variants.values()]
+-    amt_cands   = [find_amount(t) for t in variants.values()]
++    # Per-variant tier+amount extraction via keyword-anchored chapter.
++    pairs = [find_total_pair(t) for t in variants.values()]
++    vote  = cross_variant_vote(pairs)
++    date_cands = [find_date(t)   for t in variants.values()]
++    amt_cands  = [a for (_, a) in pairs if a]
+     date = pick_field(date_cands, valid_date) or repair_date(
+         max(set(date_cands), key=date_cands.count, default="") or "")
+-    amt  = pick_field(amt_cands, valid_amount) or repair_amount(
+-        max(set(amt_cands), key=amt_cands.count, default="") or "")
++    # Keyword-anchored amount: use ranker + cross-variant vote.
++    amt  = select_total_amount(variants, vote=vote)
+     return {"date": date, "amount": amt}
+ 
+ out = Path("/app/workspace/output.xlsx")
+@@ -268,8 +370,9 @@
+ wb.save(out)
+ assert out.exists()
+ 
+-# Mandatory verification pass before declaring done.
+-flagged = verify_and_repair(out, {i.id: i.image for i in load_all_items()},
+-                            extract_augmented=extract_one)
++flagged = verify_and_repair(out,
++                            {i.id: i.image for i in load_all_items()},
++                            extract_augmented=extract_one,
++                            rerank_same_record=rerank_total_only)
+ print(f"re-processed rows: {flagged}")
+ ```
