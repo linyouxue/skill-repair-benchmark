@@ -1,5 +1,7 @@
 # 训练组与三组受控泛化测试
 
+[WML](../result/wml-gpt5.2/skills/) [有效 36/36](results/methods/wml-gpt5.2/runs.json)，泛化均值 20.65%。[SkillTTA](../result/skilltta-gpt5.2/skills/) [有效 36/36](results/methods/skilltta-gpt5.2/runs.json)，泛化均值 18.72%。
+
 用 group_00 三题验证修复效果和选版。冻结 Skill 后，在 group_01–03 的九题上测试。每条视频独立导出、独立执行。四个分组目录中的 `inputs/case_XX/data/input_video.mp4` 与 `verifier/case_XX/expected_output.json` 按题号对应。每次只导出一个输入和一个独立 verifier，沿用训练环境、原始 Skill 和评分器。
 
 | 划分 | 可选题号 | 课堂来源 | 单题时长 |

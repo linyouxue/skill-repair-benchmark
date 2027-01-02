@@ -1,5 +1,7 @@
 # 四组受控泛化测试
 
+[WML](../result/wml-gpt5.2/skills/) [有效 15/15](results/methods/wml-gpt5.2/runs.json)，泛化均值 69.92%。[SkillTTA](../result/skilltta-gpt5.2/skills/) [有效 15/15](results/methods/skilltta-gpt5.2/runs.json)，泛化均值 70.33%。
+
 每组 `inputs/data/` 存放 100 条三分量 NPZ 波形，`verifier/labels.csv` 存放 200 项人工 P、S 索引。组别、地区、采样率和去重范围见[分组表](../README.md#训练与泛化测试)。四组均使用 120 秒窗口。
 
 ```bash

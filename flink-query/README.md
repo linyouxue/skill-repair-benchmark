@@ -1,5 +1,7 @@
 # Flink 作业阶段统计评测
 
+[WML](result/wml-gpt5.2/skills/) [有效 12/12](evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 69.96%。每组保留原有 1 次并补齐 2 次，四组均为 3/3。修复组第 1 次采用 [wml-flink-repair-12](result/wml-gpt5.2/evidence/repair/wml-flink-repair-12/run.json)，stages 第 3 次采用 `fwml0102-stages-r03-a02`。
+
 基于 SkillsBench 的 `flink-query`。任务要求用 Java/Flink 从 Google 集群日志中筛出正常结束且有提交活动的作业，再输出每个作业在单个活动阶段内的最高提交次数。任务包包含一组修复输入、三组受控泛化测试和已有的三类运行结果。
 
 | 目录 | 内容 |

@@ -1,8 +1,10 @@
 # WML + GPT-5.2 Flink 结果
 
+[WML](skills/) [有效 12/12](../../evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 69.96%。每组保留原有 1 次并补齐 2 次，四组均为 3/3。修复组第 1 次采用 [wml-flink-repair-12](evidence/repair/wml-flink-repair-12/run.json)，stages 第 3 次采用 `fwml0102-stages-r03-a02`。 以下单次成绩和缺项说明仅记录早期归档状态。
+
 本目录按 `flink-query/result` 交付约定保存冻结 Skill、repair 组尝试、环境参考验收和审计证据。
 
-## 状态
+## 早期状态
 
 | 数据集 | 采用 attempt | 审计状态 | 奖励 | 说明 |
 |---|---|---|---:|---|

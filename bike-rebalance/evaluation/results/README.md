@@ -1,5 +1,7 @@
 # 单车调度泛化结果
 
+[WML](../../result/wml-gpt5.2/skills/) [有效 40/40](methods/wml-gpt5.2/runs.json)，泛化均值 89.37%。[SkillTTA](../../result/skilltta-gpt5.2/skills/) [有效 40/40](methods/skilltta-gpt5.2/runs.json)，泛化均值 96.51%。 分组统计和逐次轨迹见[汇总](summary.json)。
+
 GPT-5.2 预载四份官方 Skill，在冻结的三个测试组上各运行 10 题。每组 210 项。
 
 | 冻结后使用的泛化组 | 官方 Skill 命中项 / 总项 |

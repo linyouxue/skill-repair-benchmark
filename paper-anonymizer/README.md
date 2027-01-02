@@ -1,5 +1,7 @@
 # 论文匿名化评测
 
+[WML](result/wml-gpt5.2/skills/) [有效 12/12](evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 81.44%。[SkillTTA](result/skilltta-gpt5.2/skills/) [有效 12/12](evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 83.33%。
+
 基于 SkillsBench 的 `paper-anonymizer`。题面沿用原题，要求遮盖可能揭示作者身份的信息，包括作者姓名、单位、预印本编号和录用会议信息。正文的一般自引和参考文献可以保留。
 
 | 目录 | 内容 |

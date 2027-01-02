@@ -1,5 +1,7 @@
 # 论文匿名化训练结果
 
+[WML](wml-gpt5.2/skills/) [有效 12/12](../evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 81.44%。[SkillTTA](skilltta-gpt5.2/skills/) [有效 12/12](../evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 83.33%。
+
 ## 原 Skill Baseline · GPT‑5.2
 
 训练组三次得分为 136/155、132/155、135/155，合计 **403/465（86.67%）**。三次均交齐 PDF。使用新版评分器重评全部原稿件，选第 2 次 `paper-nb1217-train-r02-a01` 作为诊断样本。

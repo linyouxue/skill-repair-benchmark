@@ -1,5 +1,7 @@
 # 地震波相位拾取评测
 
+[WML](result/wml-gpt5.2/skills/) [有效 15/15](evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 69.92%。[SkillTTA](result/skilltta-gpt5.2/skills/) [有效 15/15](evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 70.33%。
+
 基于 SkillsBench 的 `seismic-phase-picking`。任务要求从三分量地震波形中定位 P 波和 S 波首次到时，提交每条波形的采样索引。任务包包含原题训练集、四个 CEED 测试组和历史原 Skill 失败诊断材料。
 
 | 目录 | 内容 |
