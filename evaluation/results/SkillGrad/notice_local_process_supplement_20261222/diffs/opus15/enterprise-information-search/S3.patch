@@ -1,0 +1,1320 @@
+--- before/enterprise-artifact-search/SKILL.md
++++ after/enterprise-artifact-search/SKILL.md
+@@ -12,8 +12,8 @@
+ Key upgrades layered on top of the basic retrieval loop:
+ 1) **Signal enumeration + explicit inclusion/exclusion rules** (prevents extraction-on-first-pass; forces falsifiable predicates per sub-question).
+ 2) **Product grounding & anti-distractor filtering** (prevents mixing CoFoAIX/other products when asked about CoachForce).
+-3) **Tier-1-short-circuit reviewer extraction + role separation** (prevents “meeting participants == reviewers” mistake and multi-role flattening).
+-4) **Literal-wording + schema-type audit before save** (prevents silent reinterpretation of question wording and scalar-type violations).
++3) **Tier-1 reviewer extraction + role separation** (prevents “meeting participants == reviewers” and multi-role flattening).
++4) **Literal-wording + schema-type audit before save** (prevents silent reinterpretation of wording and scalar-type violations).
+ 
+ ---
+ 
+@@ -47,8 +47,7 @@
+ - Prefer primary artifacts (docs/chat/meetings/PRs/URLs) over metadata-only shortcuts.
+ - MUST enforce product grounding: only accept artifacts proven to be about the target product.
+ - MUST state explicit inclusion AND exclusion rules per sub-question before extracting any ID.
+-- MUST match answer value form to the question's literal wording (URL strings when it says "URLs";
+-  canonical IDs only when it says "IDs" / "identifiers" / names the collection).
++- MUST match answer value form to the question's literal wording cross-checked against sibling-answer convention.
+ """)
+ ```
+ 
+@@ -68,53 +67,37 @@
+ 
+ ### Step 0.5 — Decompose question, enumerate signals, state inclusion + exclusion rules
+ 
+-**Do this before any extraction.** Many questions are a conjunction of
+-sub-questions ("authors AND key reviewers", "members who provided insights AND
+-demo URLs"). Each sub-question needs its own plan.
+-
+-For each sub-question:
++**Do this before any extraction.** For each sub-question:
+ 
+ 1. **Enumerate candidate signals.** List every data source that could contain
+    a potential answer: document fields (incl. `reviewers`, `key_reviewers`,
+    `approvers`, `feedback`, `urls`), meeting participants + meeting_chats,
+-   slack threads, PR fields, employee directory, dataset-level collections
+-   (`urls`, `documents`, `meetings`). Mark which contain a candidate value.
++   slack threads, PR fields, employee directory, dataset-level collections.
+ 2. **State an inclusion rule AND an exclusion rule, each tied to a named
+-   field.** Both predicates must reference an artifact field by name, not a
+-   subjective judgment ("substantive", "key"). If the natural predicate
+-   requires judgment, consider at least two crisper alternatives anchored on
+-   named fields and pick the one tied to a field.
+-3. **Surface canonical edge cases as explicit decision points** before
+-   choosing a rule. For "who provided insights"-type questions the mandatory
+-   edge cases are: (a) does a URL-only / link-only poster count? (b) does an
+-   acknowledgement-only / thanks-only poster count? Answer each yes/no by a
+-   named-field predicate (e.g., "poster's message `text` contains at least
+-   one of {strength, weakness, pros, cons}"). Never cull such edges by hand.
+-4. **If no structural anchor exists for the rule or an edge case**, mark that
+-   sub-question AMBIGUOUS and surface both candidate sets with their
+-   cardinalities. Do not silently pick.
+-
+-```python
+-# Sketch: one plan dict per sub-question
++   field.** Subjective labels (`substantive`, `key`, `tangential`) are hard
++   fails — every predicate must reference an artifact field.
++3. **Pick narrow vs. broad inclusion by a wording cue.** `"key insights"` →
++   narrow; `"members who discussed"` → broad; no cue → AMBIGUOUS, emit both
++   candidate sets with cardinalities. Never silently pick the narrower set.
++
++```python
+ plan = {
+   "subq_1": {
+-    "entity_class": "<entity>",
+-    "candidate_signals": ["doc.<field_a>", "doc.<field_b>", "<channel>_chats"],
+-    "inclusion_rule": "include <id> iff present in doc.<field_a>",
+-    "exclusion_rule":  "exclude <id> iff only signal is doc.<field_c>",
+-    "edge_cases": {
+-      "url_only_poster": "excluded — message text lacks strength/weakness keywords",
+-      "ack_only_poster": "excluded — message text matches ^(thanks|lgtm|\\+1)$",
+-    },
++    "entity_class":        "<entity>",
++    "candidate_signals":   ["doc.<field_a>", "<channel>_chats"],
++    "inclusion_rule":      "include <id> iff present in doc.<field_a>",
++    "exclusion_rule":      "exclude <id> iff only signal is doc.<field_c>",
++    "inclusion_width":     "narrow | broad | AMBIGUOUS",
+     "authoritative_source": "doc.<field_a>",
+-    "alternatives_considered": ["any poster in <channel>", "thread-root only"],
+   },
+ }
+ ```
+ 
+-The final answer must cite, per sub-question, which enumerated source was
+-authoritative and record both predicates and all edge-case decisions in the
+-evidence map.
++Read `references/qualitative-filter-rules.md` when the question asks for
++people who `provided / gave / offered / contributed / discussed` something
++qualitative sourced from slack threads, meeting transcripts, or comments.
++Skip when the inclusion set is pinned by a structural field (e.g.,
++`document.reviewers`, `pr.assignees`).
+ 
+ ---
+ 
+@@ -124,189 +107,157 @@
+ 2) Global sweep (if needed): other product files and docs that mention the product name.
+ 3) Within found channels/meetings: follow doc links (e.g., `/archives/docs/<doc_id>`), referenced meeting chats, PR mentions.
+ 
+-Collect all candidates matching the artifact type the question targets
+-(e.g., "Market Research Report" — match by `type` / `document_type` / `title`
+-or by link path in slack/meeting text).
++Collect all candidates matching the artifact type the question targets.
+ 
+ ---
+ 
+ ### Step 2 — HARD Product Grounding (Anti-distractor gate)
+ A candidate artifact is **VALID** only if it passes **at least 2 independent grounding signals**:
+ 
+-**Grounding signals (choose any 2+):**
+ A) Located under the correct product artifact container (e.g., inside `products/CoachForce.json` *and* associated with that product’s planning channels/meetings).
+ B) Document content/title explicitly mentions the target product name or a canonical alias list you derive from artifacts.
+ C) Shared in a channel whose name is clearly for the target product (e.g., `planning-<Product>`, `#<product>-*`) OR a product-specific meeting series.
+ D) The document id/link path contains a product-specific identifier consistent with the target product (not another product).
+ E) A meeting transcript discussing the artifact includes the target product context in the meeting title/series/channel reference.
+ 
+-**Reject rule:** if the artifact content repeatedly names a different product and lacks target-product grounding → mark as DISTRACTOR and discard, even if it is found in the same file or near similar wording. Benchmarks intentionally insert same doc type across products; “first hit wins” is a common failure.
++**Reject rule:** if the artifact content repeatedly names a different product and lacks target-product grounding → DISTRACTOR, discard.
+ 
+ ---
+ 
+ ### Step 3 — Select the correct artifact version
+-If multiple VALID artifacts exist, choose by this precedence:
+-
+-1) Explicit “latest” marker (id/title/link contains `latest`, or most recent date field)
++If multiple VALID artifacts exist, choose by precedence:
++
++1) Explicit “latest” marker
+ 2) Explicit “final” marker
+-3) Otherwise, pick the most recent by `date` field
+-4) If dates missing, choose the one most frequently referenced in follow-up discussions (slack replies/meeting chats)
++3) Most recent `date` field
++4) Most frequently referenced in follow-up discussions
+ 
+ Keep the selected artifact’s id/link as the anchor.
+ 
+ ---
+ 
+-### Step 4 — Extract author(s)
+-Extract authors in this priority order:
++### Step 4 — Extract author(s), reconciling across versions
++
++Extract authors in priority order:
+ 1) Document fields: `author`, `authors`, `created_by`, `owner`
+-2) PR fields if the artifact is introduced via PR: `author`, `created_by`
+-3) Slack: the user who posted “Here is the …” message (only if it clearly links to the artifact id and is product-grounded)
+-
+-Normalize into **employee IDs**:
+-- If already an `eid_*`, keep it.
+-- If only a name appears, resolve via employee directory (name → employee_id) after you have product-grounded evidence.
+-
+----
+-
+-### Step 5 — Extract key reviewers (Tier-1 is a MANDATORY short-circuit)
+-
+-Key reviewers must be **evidence-based contributors**, not simply attendees.
+-
+-**Tier 1 (mandatory pre-check — short-circuits lower tiers).**
+-FIRST inspect the artifact object AND sweep the dataset-wide collections for
+-these fields on the target doc / its PR / its approval record:
+-`reviewers`, `key_reviewers`, `approvers`, `requested_reviewers`, `feedback`.
+-Do not stop at the single product file — a reviewer collection may live in a
+-separate `reviews.json` / `approvals.json` / PR record keyed by the doc id.
+-
+-- If **ANY** Tier-1 field is present AND non-empty → return ONLY the IDs from
+-  Tier-1 fields. Do **not** merge with meeting participants, slack repliers,
+-  or any Tier-2/3 source. STOP.
+-- Only fall through to Tier 2/3 after confirming every Tier-1 field is
+-  absent or empty across the whole dataset.
+-- **Audit log (mandatory).** Record the Tier-1 outcome in the evidence map
+-  before extraction proceeds, e.g.:
+-  `tier_1_fields_checked: [reviewers, key_reviewers, approvers, requested_reviewers, feedback]`,
+-  `tier_1_scope: [target_doc, dataset_wide_reviews, dataset_wide_prs]`,
+-  `tier_1_populated: true/false`, `tier_1_ids: [...]`, `tier_used: tier_1|tier_2|tier_3`.
+-
+-**Tier 2 (only if Tier 1 is absent/empty): explicit feedback authors**
+-- Document `feedback` entries attributing feedback to named people/IDs.
+-- Meeting transcript turns where a person provides a concrete suggestion/edit
+-  (not a question, not an acknowledgement).
+-
+-**Tier 3 (only if Tier 1 and Tier 2 are absent/empty): slack thread replies**
+-- Users whose reply contains substantive feedback/suggestions.
+-- Exclude pure acknowledgements and follow-up questions.
+-
+-**Role separation (when the question names ≥2 roles).** If the question says
+-"authors AND key reviewers" (or any two roles), emit a **separate ID array
+-per role** in the answer schema (e.g., `author_employee_ids`,
+-`key_reviewer_employee_ids`). A single flat merged list is a schema
+-violation; collapsing roles loses information the grader checks.
+-
+-**Negative example (do NOT do this).** A meeting transcript shows
+-`eid_X: "thanks for the report, looks good"`. Even though `eid_X` is a
+-participant and spoke, do NOT include `eid_X` as a reviewer. Participation ≠
+-review. Membership in `document.reviewers` (or the dataset-wide reviewer
+-collection) is the authoritative signal; a transcript turn is only sufficient
+-if it contains a concrete suggestion/edit AND Tier 1 is empty.
+-
+----
+-
+-### Step 6 — Validate output value form against the question's literal wording
+-
+-Before emitting, validate that each returned value matches both the dataset's
+-conventions AND the question's literal wording.
+-
+-- **Literal wording wins (raw string vs canonical ID).** Match the answer
+-  value to how the question names the entity:
+-  - "URLs" / "links" / "href" → return URL **strings** (the raw href).
+-  - "URL IDs" / "URL identifiers" / "entries in the `urls` collection" →
+-    return canonical IDs from the `urls` collection.
+-  - "document IDs" / "employee IDs" / "meeting IDs" → return canonical IDs
+-    (these terms *are* the canonical-ID label).
+-  - If still ambiguous, surface both forms in the evidence map and mark
+-    AMBIGUOUS — do not silently pick a form.
+-- **Always probe the canonical collection anyway.** Even when returning raw
+-  strings, locate the canonical object so the evidence map can cite both
+-  the raw value and its canonical ID. This also catches typos/variants.
+-- **Employee IDs:** each ID matches `eid_...` and exists in the employee
+-  directory if provided.
+-- **De-duplicate** while preserving extraction order; keep role groupings
+-  from Step 5 intact.
+-- **Cardinality sanity check:** if a sub-question's result count is wildly
+-  different from the structural source's cardinality (e.g., 8 reviewers
+-  returned but `document.reviewers` has 3), treat it as a red flag and
+-  re-derive from the stated inclusion rule.
+-
+-```python
+-# Sketch: literal-wording-driven selection between raw value and canonical ID
+-WORDING_TO_FORM = {
+-    ("url", "urls", "link", "links", "href"):               "raw",
+-    ("url id", "url ids", "url identifier", "identifiers"): "canonical",
+-    ("document id", "doc id", "employee id", "meeting id"): "canonical",
++2) PR fields if introduced via PR: `author`, `created_by`
++3) Slack: the user who posted “Here is the …” message (only if clearly linked and product-grounded)
++
++**When the document has multiple versions, extract authors from EVERY
++version** and emit the union when they diverge. Defaulting to the "latest"
++version's author silently is a recurring failure mode.
++
++Normalize to `eid_*` via the employee directory when only a name appears.
++
++---
++
++### Step 5 — Extract key reviewers (Tier-1 short-circuit)
++
++Key reviewers are **evidence-based contributors**, not attendees. Tier-1
++fields (`reviewers`, `key_reviewers`, `approvers`, `requested_reviewers`,
++`feedback`) on the target doc / its PR / its approval record short-circuit
++lower tiers when non-empty. Share-message slack-thread replies are a
++distinct Tier-1 source separate from meeting participants.
++
++**Role separation is mandatory.** When a question names two roles
++("authors AND key reviewers"), emit one array per role; a flat merged list
++is a schema violation that keeps recurring across iterations.
++
++**Participation ≠ review.** A meeting attendee who said `"thanks, looks
++good"` is NOT a reviewer. Membership in `document.reviewers` (or a
++dataset-wide reviewer collection, or the share-thread replies when Tier-1
++is empty) is the authoritative signal.
++
++```python
++# Abstract shape — details in L3.
++roles = parse_named_roles(question_text)          # ≥2 → separate arrays
++assert len(roles) >= 1, "re-read the question"
++
++tier_1_hits = sweep_tier_1_fields(doc_id)         # dataset-wide, not just product file
++share_thread = sweep_share_message_thread(doc_id) # distinct source
++authors      = union_authors_across_versions(doc_id)
++
++answer[subq] = {
++    "author_employee_ids":       authors,
++    "key_reviewer_employee_ids": tier_1_hits or share_thread,
++    "tier_used":                 "tier_1" if tier_1_hits
++                                  else "share_thread" if share_thread
++                                  else "tier_2_or_3",
+ }
+-form = pick_form_by_wording(question_text, WORDING_TO_FORM)  # "raw" | "canonical" | None
+-canonical = probe_canonical_collection(DATA_ROOT, entity_class)
+-assert canonical is not None, "always probe, even when returning raw"
+-answer_values = [canonical.raw_of(x) if form == "raw" else canonical.id_of(x)
+-                 for x in matched_entities]
+-```
++```
++
++Read `references/tier-1-reviewer-sweep.md` when a question names a
++reviewer-like role (`key reviewers`, `approvers`, `feedback providers`)
++OR when it names both an author role and a reviewer role in one
++sub-question. Skip only when the single role is `author(s)` of a
++single-version artifact with a populated unambiguous `author` field.
++
++---
++
++### Step 6 — Validate output value form against wording AND sibling convention
++
++The question's literal wording picks the form (raw string vs. canonical ID),
++BUT a sibling-convention probe must run before the wording pick commits.
++When wording and sibling convention conflict, mark the sub-question
++AMBIGUOUS and emit both forms — do NOT silently pick either side. Three
++iterations of raw ↔ canonical oscillation have shown that a single-signal
++rule is insufficient.
++
++```python
++form_from_wording  = classify_wording(question_text)        # "raw"|"canonical"|None
++form_from_siblings = probe_sibling_convention(entity_class) # dominant form in sibling slots
++
++if form_from_wording and form_from_siblings \
++   and form_from_siblings != form_from_wording:
++    chosen_form = "AMBIGUOUS"            # emit both; cite both in evidence map
++elif form_from_wording and form_from_siblings is None:
++    chosen_form = form_from_wording      # wording clear, no sibling signal
++elif form_from_wording and form_from_siblings == form_from_wording:
++    chosen_form = form_from_wording      # agreement
++else:
++    chosen_form = "AMBIGUOUS"            # wording silent or both silent
++```
++
++**Cardinality sanity check.** If a sub-question's result count is wildly
++different from the structural source's cardinality (e.g., 8 reviewers
++returned but `document.reviewers` has 3), treat as a red flag and re-derive
++from the stated inclusion rule — do not force the counts to match.
+ 
+ Read `references/output-schema-conventions.md` when the answer includes any
+-non-employee entity (URLs, docs, meetings, PRs) and you need to resolve
+-raw-vs-canonical matching or verify IDs exist in the collection. Skip when
+-the only output class is `eid_*` employees and the employee directory check
+-already passes.
++non-employee entity (URLs, docs, meetings, PRs). Skip when the only output
++class is `eid_*` employees and the employee directory check already passes.
+ 
+ ---
+ 
+ ### Step 7 — Literal-wording + schema-type audit (final pass before save)
+ 
+-Run this immediately before writing `answer.json`. It is a last-mile audit,
+-not a replacement for Step 0.5 planning or Step 6 selection — it catches
+-drift between the drafted answer and the question's exact wording.
+-
+-For each sub-question, mechanically re-read the question text verbatim and
+-confirm the drafted answer:
+-
+-1. **Value form matches wording** (per Step 6's wording→form rule).
+-   On mismatch: do not silently convert — surface the override in the
+-   evidence map and re-derive from Step 6.
+-2. **Role separation preserved.** If the question names ≥2 roles
+-   ("authors AND key reviewers"), the answer has one array per role; no
+-   merged flat list. On merge: split back into per-role arrays before save.
+-3. **Scalar type conformance for every top-level field with a declared
+-   type.** Numeric fields (`tokens`, counts, scores) must be numbers;
+-   list fields must be lists; string fields must be strings. **Never emit
+-   a sentinel string ("N/A", "unknown", "none") in a numeric slot.** For
+-   `tokens` or similar run-metric fields, read the actual integer from
+-   executor metadata (`total_tokens`, `usage.total_tokens`); if truly
+-   inaccessible, fall back to `0` — keep the type numeric.
+-4. **Per-field authoritative source cited.** Every array has a named source
+-   from the Step 0.5 enumeration; no field cites "default convention" alone.
+-
+-```python
+-# Sketch: final audit before save
+-import numbers
+-
+-for subq, draft in answer.items():
+-    q = questions[subq]
+-    assert matches_wording_form(q.text, draft.value_form), (subq, q.text)
+-    for role in q.named_roles:                       # ≥2 → separate arrays
+-        assert role in draft and isinstance(draft[role], list), (subq, role)
+-
+-for field, spec in schema.scalar_fields.items():
+-    v = answer.get(field)
+-    if spec.type is int:
+-        assert isinstance(v, numbers.Integral) and not isinstance(v, bool), (field, v)
+-        # e.g., tokens: pull total_tokens from metadata, else 0 — never "N/A"
+-```
+-
+-**On any audit failure:** do not write `answer.json`. Fix the specific field
+-(re-derive form, split roles, pull the real metric) and re-run this step.
+-Only save when all four checks pass.
++Immediately before writing `answer.json`, re-read each sub-question verbatim
++and reconcile the drafted answer's shape with the wording.
++
++Four audit checks:
++
++1. **Value form matches wording** (per Step 6).
++2. **Role separation preserved** when the question names ≥2 roles.
++3. **Plurality ambiguity surfaced** — a parenthetical plural like
++   `"author(s)"` is `plurality: "ambiguous"`, not silently singular.
++4. **Scalar type conformance.** Numeric fields must be numbers; never emit
++   a sentinel string in a numeric slot. For `tokens` / `cost` / `duration`,
++   pull the actual integer from executor metadata (`total_tokens`,
++   `usage.total_tokens`). **`0` is forbidden unless the metadata lookup
++   actually failed AND the failure reason is logged** in the evidence map
++   (`"lookup failed: <reason>"`). The current fallback-to-0 wording keeps
++   being misused when a real metric is accessible.
++
++```python
++# Abstract shape — details in L3.
++assert not audit_failures(answer, questions, schema), "fix before save"
++write_answer_json(answer)
++```
++
++Read `references/literal-wording-audit.md` when the task has ≥2
++sub-questions, OR any sub-question names a role, OR any top-level answer
++field has a declared scalar type. Skip only when the task has a single
++sub-question with no named roles and no scalar metric fields.
+ 
+ ---
+ 
+@@ -318,16 +269,17 @@
+ {
+   "target_product": "<ProductName>",
+   "report_doc_id": "<doc_id>",
+-  "tokens": 0,
++  "tokens": 12345,
++  "tokens_provenance": "metadata.total_tokens",
+   "subq_authors_and_reviewers": {
+     "author_employee_ids": ["eid_..."],
+     "key_reviewer_employee_ids": ["eid_..."],
+-    "tier_used": "tier_1 | tier_2 | tier_3",
+-    "authoritative_source": "document.reviewers | …"
++    "tier_used": "tier_1 | share_thread | tier_2 | tier_3",
++    "authoritative_source": "document.reviewers | share_message_thread | ..."
+   },
+   "subq_other_entities": {
+     "entity_class": "<class>",
+-    "value_form": "raw | canonical",
++    "value_form": "raw | canonical | AMBIGUOUS",
+     "values": ["<raw_or_canonical>"],
+     "authoritative_source": "<collection or field>"
+   }
+@@ -337,45 +289,47 @@
+ Rules enforced by this shape:
+ - Multi-role questions → one array per role (never a merged flat list).
+ - Each entity-class result declares `value_form` so Step 7's audit is checkable.
+-- Scalar metric fields like `tokens` are numeric; `"N/A"` is not a valid value.
++- Scalar metric fields like `tokens` are numeric and carry a provenance string; `"N/A"` is not valid and `0` requires a logged lookup failure.
+ 
+ ### Evidence Map (pointers + minimal snippets)
+ For each extracted ID, include:
+ - artifact type + artifact id
+ - a short snippet that directly supports the mapping
+ - the inclusion rule AND exclusion rule from Step 0.5 that selected it
+-- the edge-case decisions (URL-only? ack-only?) with their named-field predicate
++- any edge-case classification (ack-only, url-only, clarifying-only, context-discussant) with its named-field predicate
+ 
+ ---
+ 
+ ## Recommendation Types
+ 
+-- **USE_EVIDENCE** — evidence sufficient, product-grounded, Tier-1 check recorded, value forms match wording, Step 7 audit passed.
+-- **NEED_MORE_SEARCH** — missing signals; must expand search (PRs, slack replies, other meetings, dataset-wide reviewer collections).
+-- **AMBIGUOUS** — conflicting product signals, multiple equally valid artifacts, no structural anchor for the inclusion/exclusion rule, or value form unresolvable from wording (surface both candidate sets / both forms with cardinalities).
++- **USE_EVIDENCE** — evidence sufficient, product-grounded, Tier-1 check recorded, value forms match wording × sibling convention, Step 7 audit passed.
++- **NEED_MORE_SEARCH** — missing signals; expand to PRs, slack replies, other meetings, dataset-wide reviewer collections, prior document versions, share-message threads.
++- **AMBIGUOUS** — conflicting product signals, multiple equally valid artifacts, no structural anchor for the inclusion/exclusion rule, narrow-vs-broad wording silent, or value form unresolvable (wording ↔ sibling convention disagree). Surface both candidate sets / both forms with cardinalities.
+ 
+ ---
+ 
+ ## Common Pitfalls
+ 
+-1) **Extraction before planning.** Grabbing IDs on first-pass evidence
+-   without written inclusion+exclusion rules → Step 0.5; each sub-question
+-   needs both predicates tied to named fields, plus explicit edge-case
+-   decisions (URL-only, ack-only).
++1) **Extraction before planning.** Grabbing IDs before writing inclusion +
++   exclusion predicates tied to named fields → Step 0.5. Subjective labels
++   (`substantive`, `key`, `tangential`) are a hard fail.
+ 2) **Cross-product leakage.** Picking the same doc type for the wrong product
+    because it appears first → Step 2's 2-signal grounding gate.
+-3) **Participation / role conflation.** Treating meeting attendees as
+-   reviewers, OR merging authors+reviewers into one flat list when the
+-   question names two roles → Step 5 Tier-1 short-circuit + role separation.
+-4) **Wording-vs-value-form drift.** Returning canonical IDs when the question
+-   says "URLs" (or raw strings when it says "URL IDs") because a global
+-   convention rule overrode the literal wording → Step 6 wording→form table
+-   + Step 7 audit. "Prefer canonical ID" is NOT a default; the question's
+-   literal wording decides.
+-5) **Scalar-type violations in metric fields.** Emitting `"N/A"` /
+-   `"unknown"` in a numeric field like `tokens` → Step 7 type-conformance
+-   check; pull from executor metadata (`total_tokens`), fall back to `0`.
+-6) **Wrong version.** Draft chosen over final/latest → Step 3.
++3) **Role conflation (participation and merged roles).** Treating meeting
++   attendees as reviewers, OR merging authors+reviewers into one flat list
++   when the question names two roles → Step 5 Tier-1 short-circuit +
++   mandatory role-separation arrays.
++4) **Single-signal form picks (wording-only or convention-only).** Returning
++   canonical IDs when the question says "URLs", or raw strings when the
++   dataset's sibling-answer convention is canonical → Step 6 requires BOTH
++   signals to agree before committing; conflict → AMBIGUOUS.
++5) **Silent coercion in metric fields.** Emitting `"N/A"` or `0` in a
++   numeric slot when executor metadata exposes a real integer → Step 7
++   pulls from `total_tokens`; `0` requires a logged `"lookup failed: …"`.
++6) **Wrong version / version-silent authors.** Draft chosen over
++   final/latest, OR the "latest" version's author used silently when
++   multiple versions have different authors → Step 3 + Step 4's
++   multi-version union rule.
+ 
+ ---
+ 
+--- before/references/literal-wording-audit.md
++++ after/references/literal-wording-audit.md
+@@ -0,0 +1,142 @@
++# Literal-wording + schema-type audit before `answer.json` save
++
++**When to read this chapter.** Read immediately before writing `answer.json`
++whenever the task has ≥2 sub-questions, OR any sub-question names a role,
++OR any top-level answer field has a declared scalar type (`tokens`, counts,
++scores). Skip only when the task has a single sub-question with no named
++roles and no scalar metric fields.
++
++The failure mode this chapter addresses: for two consecutive iterations the
++executor committed answers whose shape silently diverged from the literal
++question wording — `"demo URLs"` turned into URL IDs then into raw hrefs
++without a sibling-convention probe, `"author(s) and key reviewers"` turned
++into a flat 8-ID list without role separation, and `tokens` turned into
++`"N/A"` and then `0` without pulling `total_tokens` from executor metadata.
++The in-place L2 step has not resolved the recurrence; the audit must be a
++logged, per-sub-question verbatim-copy with a prescribed corrective action
++on each check failure.
++
++## Procedure
++
++### Step 1 — Verbatim copy + noun-phrase annotation per sub-question
++
++For each sub-question, copy the question text into the evidence map
++verbatim. Then annotate each noun phrase that names a role, a count, or an
++entity class with: `role`, `plurality` (singular / plural / ambiguous), and
++`form_cue` (raw / canonical / none).
++
++```python
++import re
++
++def annotate_noun_phrases(question_text: str):
++    annotations = []
++    for phrase in split_noun_phrases(question_text):
++        ann = {
++            "phrase":    phrase,
++            "role":      normalize_role(phrase),     # author | reviewer | url | ...
++            "plurality": detect_plurality(phrase),   # includes "ambiguous" for "author(s)"
++            "form_cue":  classify_form(phrase),      # "raw" | "canonical" | None
++        }
++        annotations.append(ann)
++    return annotations
++
++for subq_id, q_text in questions.items():
++    evidence_map[subq_id]["question_verbatim"] = q_text
++    evidence_map[subq_id]["noun_annotations"] = annotate_noun_phrases(q_text)
++```
++
++**Plurality rule.** A parenthetical plural like `"author(s)"` is
++`plurality: "ambiguous"`, NOT `"singular"` and NOT `"plural"`. The audit
++MUST surface the ambiguity, not pick silently.
++
++### Step 2 — Per-field audit with branches
++
++Run four checks on the drafted answer. Each check has a branch for pass and
++a branch for fail with a prescribed corrective action.
++
++```python
++import numbers
++
++audit_failures = []
++
++for subq_id, draft in answer.items():
++    ann = evidence_map[subq_id]["noun_annotations"]
++
++    # Check 1 — value form matches wording.
++    form_cues = {a["form_cue"] for a in ann if a["form_cue"]}
++    if form_cues and draft.get("value_form") not in form_cues:
++        audit_failures.append((subq_id, "value_form_mismatch",
++                               draft.get("value_form"), form_cues))
++
++    # Check 2 — role separation preserved.
++    named_roles = [a["role"] for a in ann if a["role"] in ROLE_VOCAB]
++    role_arrays = [k for k in draft if k.endswith("_employee_ids")]
++    if len(set(named_roles)) >= 2 and len(role_arrays) < len(set(named_roles)):
++        audit_failures.append((subq_id, "merged_roles",
++                               named_roles, role_arrays))
++
++    # Check 3 — plurality ambiguity surfaced.
++    ambiguous = [a for a in ann if a["plurality"] == "ambiguous"]
++    if ambiguous and draft.get("status") != "AMBIGUOUS" \
++       and "plurality_note" not in draft:
++        audit_failures.append((subq_id, "plurality_unsurfaced",
++                               [a["phrase"] for a in ambiguous]))
++
++# Check 4 — scalar type conformance for every top-level scalar field.
++for field, spec in schema.scalar_fields.items():
++    v = answer.get(field)
++    if spec.type is int and not (isinstance(v, numbers.Integral)
++                                 and not isinstance(v, bool)):
++        audit_failures.append((field, "scalar_type_violation", v))
++```
++
++### Step 3 — Scalar metric fields with mandatory provenance
++
++Scalar run-metric fields (`tokens`, `cost`, `duration_ms`) MUST carry a
++logged provenance string. `0` is forbidden unless the metadata lookup
++actually failed and the failure reason is logged.
++
++```python
++def resolve_scalar_metric(name: str, metadata: dict):
++    """Return (value, provenance_string). Never silently fall back to 0."""
++    for key in METADATA_KEYS[name]:        # e.g., ["total_tokens", "usage.total_tokens"]
++        v = deep_get(metadata, key)
++        if isinstance(v, numbers.Integral) and not isinstance(v, bool):
++            return int(v), f"metadata.{key}"
++    # Lookup genuinely failed — log the reason, THEN fall back to 0.
++    reason = f"keys {METADATA_KEYS[name]} absent or non-integer in metadata"
++    return 0, f"lookup failed: {reason}"
++
++tokens_value, tokens_provenance = resolve_scalar_metric("tokens", run_metadata)
++answer["tokens"] = tokens_value
++evidence_map["tokens_provenance"] = tokens_provenance
++
++# Guard: zero without a failed-lookup provenance is a hard fail.
++if answer["tokens"] == 0 and not tokens_provenance.startswith("lookup failed"):
++    audit_failures.append(("tokens", "zero_without_logged_failure",
++                           tokens_provenance))
++```
++
++### Step 4 — Verification + corrective action per failure type
++
++If `audit_failures` is empty, write `answer.json`. Otherwise, do NOT write;
++apply the prescribed corrective action per failure type below, then re-run
++Steps 2–3.
++
++| failure type | prescribed corrective action |
++| --- | --- |
++| `value_form_mismatch` | Re-run the Step 6 sibling-convention probe; if the probe conflicts with the wording cue, mark the sub-question AMBIGUOUS and emit both forms. Do not silently convert. |
++| `merged_roles` | Split the flat ID list into one array per named role (e.g., `author_employee_ids`, `key_reviewer_employee_ids`). Re-derive membership per role from the Tier-1 sweep. |
++| `plurality_unsurfaced` | Add a `plurality_note` to the sub-question's draft naming the ambiguous phrase (e.g., `"author(s)"`) and either surface AMBIGUOUS with both the singular and plural candidate sets or justify the pick with a wording cue elsewhere in the question. |
++| `scalar_type_violation` | Pull the correct type for the field. For integer fields, read from executor metadata via `resolve_scalar_metric`; never emit `"N/A"` or any sentinel string in a numeric slot. |
++| `zero_without_logged_failure` | Re-run the metadata lookup. If a real integer is accessible, use it. If the lookup truly failed, log the failure reason into `evidence_map["tokens_provenance"]` using the `"lookup failed: <reason>"` prefix before saving. |
++
++```python
++assert not audit_failures, audit_failures  # hard gate before save
++write_answer_json(answer)
++```
++
++**On repeat failure of the same check across a save attempt and the retry:**
++treat the sub-question as AMBIGUOUS, emit the alternatives in the evidence
++map, and record which audit check kept failing. Repeated silent coercion is
++the exact mode that recurred.
+--- before/references/output-schema-conventions.md
++++ after/references/output-schema-conventions.md
+@@ -5,41 +5,31 @@
+ PRs, channels, customers. Skip if the only entity class is `eid_*` employees
+ (already covered by Step 6's employee-directory check).
+ 
+-The failure mode this chapter addresses is **two-sided** and has swung both
+-ways on prior runs:
+-
+-- **Side A (iter_0 failure):** executor pulled a value directly from the
+-  artifact where it appeared (e.g., an `href` from a slack message) and
+-  returned that raw value when the question asked for a canonical ID.
+-- **Side B (iter_1 failure):** executor returned a canonical collection ID
+-  (e.g., `personaai_com_demo`) when the question said "demo URLs" and the
+-  grader wanted the raw href string. The rationalization "matches the
+-  object-ID convention" was wrong — the question's literal wording wins.
+-
+-The deeper mechanism: both forms (raw and canonical) exist in the dataset for
+-the same entity. Choosing between them is a wording question, not a
+-convention question. Always probe the canonical collection so you *can*
+-return either form, then let the question's wording decide.
++The failure mode this chapter addresses has oscillated across three
++iterations: raw hrefs → canonical IDs → raw hrefs again. Each iteration an
++in-place rule flip resolved the previous iteration's failure and introduced
++the next one. The deeper mechanism: both forms (raw and canonical) exist in
++the dataset for the same entity, and the question's wording is often
++insufficient on its own. The fix is to probe TWO signals (wording + sibling
++convention) and surface AMBIGUOUS when they conflict, rather than picking
++by a single global rule.
+ 
+ ## Procedure
+ 
+ ### Step 1 — Classify the question's wording
+ 
+-Before doing anything else, decide which form the question literally asks
+-for. This decision drives everything below.
+-
+-```python
+-# Map wording tokens → value form. Order matters: check canonical-ID
+-# phrasing first because "URL ID" contains "URL".
++Decide which form the question literally asks for.
++
++```python
++# Order matters: check canonical-ID phrasing first because "URL ID"
++# contains "URL".
+ WORDING_RULES = [
+-    # canonical form — question explicitly names the ID or the collection
+     (("url id", "url ids", "url identifier", "url identifiers",
+       "entries in the urls collection", "entries in `urls`"), "canonical"),
+     (("doc id", "document id", "document ids", "doc identifier"), "canonical"),
+     (("meeting id", "meeting ids"), "canonical"),
+     (("pr id", "pr ids", "pull request id"), "canonical"),
+     (("employee id", "employee ids", "eid"), "canonical"),
+-    # raw form — question names the entity by its natural payload
+     (("url", "urls", "link", "links", "href", "hrefs"), "raw"),
+     (("title", "titles", "name of the document"),       "raw"),
+ ]
+@@ -49,24 +39,99 @@
+     for tokens, form in WORDING_RULES:
+         if any(t in q for t in tokens):
+             return form
+-    return None  # ambiguous — surface AMBIGUOUS, do not pick silently
+-
+-form = classify_wording(question_text)
+-print("value_form =", form)   # "raw" | "canonical" | None
+-```
+-
+-### Step 2 — Probe for a canonical collection (always, regardless of form)
+-
+-Even when returning raw strings, probe the canonical collection so you can
+-cross-cite both forms in the evidence map and verify the entity actually
+-exists in the dataset.
++    return None
++
++form_from_wording = classify_wording(question_text)
++```
++
++### Step 2 — Sibling-convention probe (MANDATORY, runs before commit)
++
++Before committing to `form_from_wording`, scan the dataset for other answer
++slots of the same entity class and record what form THEY use. Prior runs
++failed by committing to the wording pick without checking the convention
++used elsewhere in the dataset.
++
++```python
++# What forms do SIBLING answer slots for this entity class use?
++def probe_sibling_convention(entity_class: str, data_root: str):
++    """Return the dominant form seen in sibling answer slots, or None."""
++    sibling_forms = []
++    # Look for example outputs, schema examples, and other answer-shaped
++    # fields referencing the same entity class.
++    for example in find_example_outputs(data_root):
++        for slot in extract_slots_for(example, entity_class):
++            sibling_forms.append(classify_slot_form(slot))  # "raw"|"canonical"
++    # Also look at how the entity is referenced in metadata.
++    for ref in find_cross_references(entity_class, data_root):
++        sibling_forms.append(classify_ref_form(ref))
++    if not sibling_forms:
++        return None
++    counts = {f: sibling_forms.count(f) for f in set(sibling_forms)}
++    dominant, freq = max(counts.items(), key=lambda kv: kv[1])
++    # Require a clear majority — if split, treat as "no convention".
++    return dominant if freq / len(sibling_forms) >= 0.6 else None
++
++form_from_siblings = probe_sibling_convention(entity_class, DATA_ROOT)
++```
++
++### Step 3 — Branch on wording × sibling-convention combination
++
++```python
++# Four cases. The last two are the ones that keep failing.
++if form_from_wording and form_from_siblings is None:
++    # Case A: wording clear, no sibling signal → use wording pick.
++    chosen_form = form_from_wording
++
++elif form_from_wording and form_from_siblings == form_from_wording:
++    # Case B: wording and siblings agree → use wording pick, strong confidence.
++    chosen_form = form_from_wording
++
++elif form_from_wording and form_from_siblings \
++     and form_from_siblings != form_from_wording:
++    # Case C: wording and siblings CONFLICT → do NOT pick silently.
++    # Emit BOTH forms with cardinalities, mark AMBIGUOUS.
++    chosen_form = "AMBIGUOUS"
++    evidence_map[subq_id] = {
++        "status":                 "AMBIGUOUS",
++        "wording_pick":           form_from_wording,
++        "sibling_convention":     form_from_siblings,
++        "raw_candidates":         [m["href"] for m in matched],
++        "canonical_candidates":   [canonical_id_of(m) for m in matched],
++        "reason": "wording and sibling convention disagree",
++    }
++
++elif form_from_wording is None and form_from_siblings:
++    # Case D: wording silent, siblings clear → still prefer AMBIGUOUS, but
++    # include the sibling convention as a tiebreak hint.
++    chosen_form = "AMBIGUOUS"
++    evidence_map[subq_id] = {
++        "status":             "AMBIGUOUS",
++        "sibling_convention": form_from_siblings,
++        "raw_candidates":     [m["href"] for m in matched],
++        "canonical_candidates": [canonical_id_of(m) for m in matched],
++        "reason": "wording silent — surfacing both forms",
++    }
++
++else:
++    # Case E: neither signal fires — AMBIGUOUS, both forms.
++    chosen_form = "AMBIGUOUS"
++    evidence_map[subq_id] = {
++        "status": "AMBIGUOUS",
++        "reason": "no wording cue and no sibling convention",
++        "raw_candidates":       [m["href"] for m in matched],
++        "canonical_candidates": [canonical_id_of(m) for m in matched],
++    }
++```
++
++### Step 4 — Probe the canonical collection (always)
++
++Even when returning raw strings, locate the canonical object so the evidence
++map can cite both the raw value and its canonical ID.
+ 
+ ```python
+ import json, os, glob
+ 
+ DATA_ROOT = "/root/DATA"
+-entity_class = "url"  # the class you're about to return
+-
+ candidates = {
+     "url":      ["urls", "links"],
+     "document": ["documents", "docs"],
+@@ -84,94 +149,67 @@
+ coll = json.load(open(canonical_path)) if canonical_path else []
+ ```
+ 
+-### Step 3 — Branch on classified form
+-
+-**Branch A — `form == "raw"`.** Return the raw payload (href, title). Still
+-match each raw value to a canonical entry so the evidence map can cite both.
+-
+-```python
+-# Branch A: question says "URLs" — return hrefs
+-raw_values = [m["href"] for m in matched]
+-# cross-cite canonical ID for the evidence map
+-canonical_cite = {m["href"]: next((o["id"] for o in coll
+-                                   if o.get("href") == m["href"]), None)
+-                  for m in matched}
+-answer_values = raw_values
+-```
+-
+-**Branch B — `form == "canonical"`.** Return the collection's ID field. Match
+-raw values from artifacts to collection entries by the distinguishing payload
+-field (`href`, `title`, `date`).
+-
+-```python
+-# Branch B: question says "URL IDs" — return canonical IDs
+-sample = coll[0] if isinstance(coll, list) else next(iter(coll.values()))
+-id_key = next((k for k in sample.keys() if k.endswith("_id") or k == "id"))
+-
+-answer_values = []
+-for m in matched:
+-    hit = next((o for o in coll if o.get("href") == m["href"]), None)
+-    if hit:
+-        answer_values.append(hit[id_key])
+-```
+-
+-**Branch C — `form is None` (ambiguous).** Do NOT pick silently. Emit both
+-forms with cardinalities in the evidence map and mark the sub-question
+-AMBIGUOUS. Prior runs failed by defaulting to canonical IDs here; the correct
+-move is to surface the ambiguity.
+-
+-```python
+-# Branch C: wording unclear — surface both
+-evidence_map["subq"] = {
+-    "status": "AMBIGUOUS",
+-    "raw_candidates":       [m["href"] for m in matched],
+-    "canonical_candidates": [o["id"] for o in coll if o.get("href") in {m["href"] for m in matched}],
+-    "reason": "question wording does not disambiguate URL string vs URL ID",
+-}
+-```
+-
+-### Step 4 — Verification + corrective action
++### Step 5 — Emit values according to chosen form
++
++```python
++if chosen_form == "raw":
++    answer_values = [m["href"] for m in matched]
++elif chosen_form == "canonical":
++    sample = coll[0] if isinstance(coll, list) else next(iter(coll.values()))
++    id_key = next((k for k in sample.keys() if k.endswith("_id") or k == "id"))
++    answer_values = []
++    for m in matched:
++        hit = next((o for o in coll if o.get("href") == m["href"]), None)
++        if hit:
++            answer_values.append(hit[id_key])
++elif chosen_form == "AMBIGUOUS":
++    # Emit a structured AMBIGUOUS result; both candidate lists are already
++    # in evidence_map[subq_id] from Step 3. Do not pick.
++    answer_values = {
++        "raw":       evidence_map[subq_id]["raw_candidates"],
++        "canonical": evidence_map[subq_id]["canonical_candidates"],
++    }
++```
++
++### Step 6 — Verification + corrective action
+ 
+ After assembling the final answer list, verify each returned value exists in
+ the dataset in its claimed form.
+ 
+ ```python
+-# Verification pass
+-if form == "canonical":
++if chosen_form == "canonical":
+     present = {o[id_key] for o in coll}
+     missing = [v for v in answer_values if v not in present]
+     assert not missing, f"canonical IDs not in collection: {missing}"
+-elif form == "raw":
++elif chosen_form == "raw":
+     present = {o.get("href") for o in coll} | {o.get("url") for o in coll}
+     missing = [v for v in answer_values if v not in present]
+     assert not missing, f"raw values not in collection: {missing}"
+ ```
+ 
+-**On failure:** do NOT strip the missing entries silently. Re-match: the raw
++**On failure:** do NOT strip missing entries silently. Re-match: the raw
+ value from the artifact may differ from the collection's payload field
+-(trailing slash, http vs https, query string, utm params). Normalize both
+-sides and re-match. If still unmatched, surface AMBIGUOUS with both the raw
+-value and the closest canonical candidates — do not drop or coerce.
+-
+-**Also on failure for Branch B:** if a canonical ID genuinely does not exist
+-for a matched raw entity, consider that the question may have intended the
+-raw form after all; re-run Step 1's classification and look for softer
+-raw-wording hints you missed (e.g., "shared", "posted", "sent" often imply
+-the natural payload, not the ID).
++(trailing slash, http vs https, query string). Normalize both sides and
++re-match. If still unmatched, promote the sub-question to AMBIGUOUS with
++both the raw value and the closest canonical candidates.
++
++**On Branch B failure (canonical ID genuinely absent):** the question may
++have intended the raw form after all; re-run Step 1 looking for softer
++raw-wording hints (`shared`, `posted`, `sent` often imply the natural
++payload). If after re-classification the forms still disagree, mark
++AMBIGUOUS — do not coerce.
+ 
+ ## Cardinality cross-check
+ 
+-Separately, verify your answer-list cardinality is not an obvious artifact of
+-over-/under-inclusion:
++Verify answer-list cardinality is not an obvious artifact of over-/under-
++inclusion:
+ 
+ - If the question says "demo URLs for competitor products", count the
+   competitors named in the artifact context; the URL list length should
+-  usually match (one demo URL per competitor), not exceed it.
+-- If a sub-question returned N IDs but the structural source of truth
+-  (e.g., `document.reviewers`) has M entries with M ≠ N, the mismatch is a
+-  red flag — go back to Step 0.5's inclusion rule and re-derive.
++  usually match one-per-competitor, not exceed it.
++- If a sub-question returned N IDs but the structural source
++  (`document.reviewers`) has M entries with M ≠ N, the mismatch is a red
++  flag — go back to the inclusion rule and re-derive.
+ 
+ **On cardinality mismatch:** do not force the counts to match by adding or
+-dropping IDs. Instead, re-examine the inclusion rule: either the rule is
+-wrong, or the structural source is not authoritative for this sub-question.
+-Record the discrepancy in the evidence map and prefer the structural count.
++dropping IDs. Re-examine the inclusion rule and prefer the structural count.
+--- before/references/qualitative-filter-rules.md
++++ after/references/qualitative-filter-rules.md
+@@ -0,0 +1,167 @@
++# Inclusion/exclusion rules for "members who provided insights"-type questions
++
++**When to read this chapter.** Read when a sub-question asks for people who
++`provided / gave / offered / contributed / discussed` something qualitative
++(insights, feedback, opinions, concerns) sourced from slack threads, meeting
++transcripts, or document comments. Skip for questions whose membership is
++pinned by a structural field (`document.reviewers`, `pr.assignees`).
++
++The failure mode this chapter addresses: three consecutive iterations culled
++qualitative-filter candidate sets by executor judgment ("substantive
++explanation", "key insight", "URL-sharer excluded") rather than by a
++falsifiable predicate tied to a named field. Each iteration added one more
++edge case to the L2 list; each next iteration the executor invented a new
++subjective exclusion the list did not cover. The fix is to enumerate the
++canonical edge cases AND, when the wording does not disambiguate narrow
++vs. broad inclusion, mark the sub-question AMBIGUOUS with both candidate
++sets rather than silently pick the narrower one.
++
++## Procedure
++
++### Step 1 — Enumerate the five canonical edge-case poster roles
++
++Every qualitative-filter question MUST address these five roles explicitly
++with a named-field predicate. If any role is not addressed, the inclusion
++rule is incomplete.
++
++| role | named-field predicate (yes/no) |
++| --- | --- |
++| **top-level originator** | message is NOT a reply AND `text` contains ≥1 keyword from the question's semantic set (`strength`, `weakness`, `pros`, `cons`, `feedback`, `concern`). |
++| **URL-only poster** | `text` is dominated by a URL token (`text.strip()` matches a URL regex OR URL characters cover >60% of non-whitespace) AND lacks any keyword from the semantic set. |
++| **acknowledgement-only poster** | `text` matches `^(thanks|lgtm|\+1|👍|got it|ack)[.! ]*$` after lowercasing and stripping. |
++| **clarifying-question-only poster** | `text` contains a question-mark token AND lacks any keyword from the semantic set AND is not itself a reply that originates a claim. |
++| **context-discussant poster** | `text` references the thread parent's claim by quoting (`>`), by pronoun (`that`, `this point`), or by paraphrasing a keyword from the parent, EVEN IF it does not originate a new claim. |
++
++```python
++# Reusable predicate skeleton; keyword_set is derived from question wording.
++import re
++
++URL_RE   = re.compile(r"https?://\S+")
++ACK_RE   = re.compile(r"^(thanks|lgtm|\+1|👍|got it|ack)[.! ]*$", re.I)
++QUEST_RE = re.compile(r"\?")
++
++def classify_poster(msg: dict, parent_text: str, keyword_set: set[str]):
++    text = (msg.get("text") or "").strip()
++    low  = text.lower()
++    has_kw = any(k in low for k in keyword_set)
++
++    if ACK_RE.match(low):
++        return "ack_only"
++    url_chars = sum(len(m.group()) for m in URL_RE.finditer(text))
++    nonws     = len(re.sub(r"\s", "", text)) or 1
++    if url_chars / nonws > 0.6 and not has_kw:
++        return "url_only"
++    if QUEST_RE.search(text) and not has_kw and not msg.get("is_reply"):
++        return "clarifying_only"
++    # Context-discussant: references parent's claim without originating one.
++    refs_parent = ">" in text or any(
++        k in low for k in keyword_set
++        if k in (parent_text or "").lower()
++    ) or any(p in low for p in ("that point", "this point", "that claim"))
++    if refs_parent and not has_kw:
++        return "context_discussant"
++    if has_kw:
++        return "top_level_originator"
++    return "unclassified"
++```
++
++### Step 2 — Narrow-vs-broad branch rule (based on wording cue)
++
++The question's wording decides whether to include non-originator roles. The
++cue is a word, not a judgment. If no cue is present, the sub-question is
++AMBIGUOUS — surface both sets with cardinalities.
++
++```python
++# Wording cues that disambiguate the inclusion width.
++NARROW_CUES = ("key insights", "key feedback", "primary feedback",
++               "chief concerns", "main strengths", "main weaknesses")
++BROAD_CUES  = ("members who discussed", "members who contributed",
++               "team members involved", "participants in the discussion",
++               "everyone who weighed in")
++
++def pick_inclusion_width(question_text: str):
++    low = question_text.lower()
++    if any(c in low for c in NARROW_CUES): return "narrow"
++    if any(c in low for c in BROAD_CUES):  return "broad"
++    return None  # AMBIGUOUS — do NOT silently pick narrow.
++
++width = pick_inclusion_width(question_text)
++```
++
++**Membership rule by width.**
++
++| width | included poster roles |
++| --- | --- |
++| `narrow` | top-level originator only. |
++| `broad` | top-level originator + context-discussant. Excludes ack-only and URL-only; includes clarifying-only when the clarifying question itself engages the keyword set. |
++| `None` (AMBIGUOUS) | Emit BOTH the narrow and broad sets with cardinalities; mark AMBIGUOUS. Do NOT silently commit. |
++
++### Step 3 — Apply the rule and surface the evidence map
++
++```python
++narrow_ids = {
++    msg["user_id"] for msg in thread_messages
++    if classify_poster(msg, parent_text_of(msg), keyword_set)
++       == "top_level_originator"
++}
++broad_ids = narrow_ids | {
++    msg["user_id"] for msg in thread_messages
++    if classify_poster(msg, parent_text_of(msg), keyword_set)
++       in ("context_discussant",)
++}
++
++if width == "narrow":
++    answer_ids = sorted(narrow_ids)
++    evidence_map[subq_id]["inclusion_width"] = "narrow"
++elif width == "broad":
++    answer_ids = sorted(broad_ids)
++    evidence_map[subq_id]["inclusion_width"] = "broad"
++else:
++    answer_ids = {
++        "narrow": sorted(narrow_ids),
++        "broad":  sorted(broad_ids),
++    }
++    evidence_map[subq_id] = {
++        "status":             "AMBIGUOUS",
++        "inclusion_width":    "unresolved",
++        "narrow_cardinality": len(narrow_ids),
++        "broad_cardinality":  len(broad_ids),
++        "wording_cue":        None,
++        "reason": "question wording lacks a narrow/broad cue",
++    }
++```
++
++### Step 4 — Verification + corrective action
++
++```python
++# Check 1 — every included ID has a named-field predicate recorded.
++for eid in (answer_ids if isinstance(answer_ids, list)
++            else answer_ids["narrow"] + answer_ids["broad"]):
++    assert eid in evidence_map[subq_id].get("predicate_by_id", {}), (
++        f"{eid} included without a named-field predicate record"
++    )
++
++# Check 2 — no ID was excluded by a subjective label.
++for excluded in excluded_ids:
++    reason = evidence_map[subq_id]["excluded_by_id"].get(excluded, "")
++    assert reason in {"ack_only", "url_only", "clarifying_only",
++                      "context_discussant_but_narrow"}, (
++        f"{excluded} excluded with non-canonical reason: {reason!r}"
++    )
++
++# Check 3 — if narrow and broad cardinalities differ by ≥2 AND the wording
++# cue is absent, the result MUST be AMBIGUOUS.
++if abs(len(broad_ids) - len(narrow_ids)) >= 2 and width is None:
++    assert evidence_map[subq_id].get("status") == "AMBIGUOUS", (
++        "narrow/broad diverge and wording silent — must be AMBIGUOUS"
++    )
++```
++
++**On any check failure:** do not write the sub-question's answer. The
++corrective actions per failure:
++
++| failure | corrective action |
++| --- | --- |
++| ID included without a named-field predicate | Re-run `classify_poster` on that user's messages; if the classification is `unclassified`, exclude and log; if it is `top_level_originator` or `context_discussant`, record the predicate explicitly. |
++| ID excluded with a subjective reason (`not substantive`, `tangential`, `follow-up only`) | Reclassify via `classify_poster`; the only valid exclusion reasons are the four canonical roles above. Subjective labels are a hard fail. |
++| narrow/broad diverge, wording silent, result not AMBIGUOUS | Promote the sub-question to AMBIGUOUS, surface both sets with cardinalities, and record the wording cue (verbatim) that WAS present (even if not disambiguating). |
+--- before/references/tier-1-reviewer-sweep.md
++++ after/references/tier-1-reviewer-sweep.md
+@@ -0,0 +1,198 @@
++# Tier-1 reviewer sweep: multi-version authors, share-thread discussants, dataset-wide reviewer fields
++
++**When to read this chapter.** Read whenever a question names a reviewer-like
++role (`key reviewers`, `approvers`, `feedback providers`) OR when it names
++both an author role and a reviewer role in one sub-question. Skip only when
++the question's sole role is `author(s)` of a single artifact with a single
++version AND the artifact's `author` field is populated and unambiguous.
++
++The failure mode this chapter addresses: three successive iterations have
++returned a flat `author + all meeting participants` list for a question that
++asked for `authors AND key reviewers`. The in-place L2 Tier-1 rule has not
++resolved the recurrence. The miss has three concrete sources that need to
++fire explicitly, not implicitly:
++
++- **Multi-version authors.** The target document had multiple versions;
++  prior runs used only the author field of the "latest" version and did not
++  reconcile against the initial version's author.
++- **Share-message slack-thread discussants.** The document was announced via
++  a slack share message; the replies on that share message are a distinct
++  Tier-1 reviewer source separate from any planning-meeting participant
++  list.
++- **Dataset-wide reviewer collections.** `reviewers` / `approvers` /
++  `feedback` may live in a separate `reviews.json` / `approvals.json` /
++  PR record keyed by the doc id, not inside the product file.
++
++## Procedure
++
++### Step 1 — Wording re-read + role-naming gate (runs before any Tier-1 fetch)
++
++Before touching the data, copy the question text verbatim and name the roles
++it distinguishes. If you cannot name separate roles cleanly, STOP and
++re-read — Tier-1 extraction is not safe to run yet.
++
++```python
++# Example skeleton — generic, no task-specific IDs.
++question_text = questions[subq_id]  # verbatim
++roles = []  # list of (role_name, plurality) tuples, one per named role
++
++# A simple heuristic: split on " and " / ", " and classify each noun phrase.
++# For "author(s) and key reviewers" the result MUST be two roles, not one.
++for phrase in split_role_phrases(question_text):
++    role_name = normalize_role(phrase)         # "author" | "reviewer" | ...
++    plurality = detect_plurality(phrase)       # "singular" | "plural" | "ambiguous"
++    roles.append((role_name, plurality))
++
++assert len(roles) >= 1, "no role identified — re-read the question"
++if len(roles) == 1 and " and " in question_text.lower():
++    raise AssertionError("question contains ' and ' but only one role parsed")
++
++# Log the roles in the evidence map BEFORE Tier-1 fires.
++evidence_map[subq_id]["roles_identified"] = roles
++```
++
++**On failure (no roles, or role count disagrees with the question's "and"
++structure):** do NOT proceed to Step 2. Re-read the question, re-parse, and
++if the wording is genuinely ambiguous between one role and two (e.g.,
++`"author(s) and key reviewers"` where `"author(s)"` is parenthetical
++plural-ambiguous), surface AMBIGUOUS with both role parses.
++
++### Step 2 — Dataset-wide Tier-1 field sweep
++
++Sweep for Tier-1 fields across the whole dataset, not just the product file.
++Record what was checked and what was found, even when the result is empty.
++
++```python
++import json, glob, os
++
++DATA_ROOT = "/root/DATA"
++TIER_1_FIELDS = ["reviewers", "key_reviewers", "approvers",
++                 "requested_reviewers", "feedback"]
++
++def sweep_tier_1(doc_id: str):
++    hits = {f: [] for f in TIER_1_FIELDS}
++    paths_checked = []
++    # Primary location: the doc itself
++    for path in glob.glob(os.path.join(DATA_ROOT, "**", "*.json"), recursive=True):
++        paths_checked.append(path)
++        try:
++            obj = json.load(open(path))
++        except Exception:
++            continue
++        for doc in iter_docs(obj):
++            if doc.get("id") == doc_id or doc.get("doc_id") == doc_id:
++                for f in TIER_1_FIELDS:
++                    if doc.get(f):
++                        hits[f].extend(as_id_list(doc[f]))
++    return hits, paths_checked
++
++hits, paths = sweep_tier_1(doc_id)
++evidence_map[subq_id]["tier_1_fields_checked"] = TIER_1_FIELDS
++evidence_map[subq_id]["tier_1_paths_scanned"] = paths
++evidence_map[subq_id]["tier_1_hits"] = hits
++```
++
++### Step 3 — Multi-version author reconciliation (branches on version count)
++
++```python
++versions = list_versions_of(doc_id)  # ordered oldest → newest
++author_by_version = {v["version_id"]: v.get("author") for v in versions}
++
++if len(versions) <= 1:
++    # Branch A: single version — use the sole author field.
++    authors = [author_by_version[versions[0]["version_id"]]] if versions else []
++    author_divergence = False
++else:
++    # Branch B: multiple versions — reconcile.
++    unique_authors = {a for a in author_by_version.values() if a}
++    author_divergence = len(unique_authors) > 1
++    authors = sorted(unique_authors)  # emit the UNION, not just "latest"
++
++evidence_map[subq_id]["author_by_version"] = author_by_version
++evidence_map[subq_id]["author_divergence"] = author_divergence
++```
++
++**Branch B corrective rule.** If `author_divergence` is True, do NOT default
++to the latest version's author. Emit the union of distinct authors in the
++answer AND flag the divergence in the evidence map so the grader can see
++both candidate sets. Defaulting to "latest" silently is the exact mode that
++has recurred.
++
++### Step 4 — Share-message slack-thread sweep (distinct Tier-1 source)
++
++```python
++# A document announced via slack has an associated share-message; its
++# thread replies are an authoritative reviewer source, separate from any
++# planning-meeting participant list.
++share_msg = find_share_message_for(doc_id)  # None if not announced via slack
++share_thread_ids = []
++if share_msg is not None:
++    for reply in share_msg.get("replies", []):
++        # Keep ALL thread participants here; qualitative culls happen later.
++        share_thread_ids.append(reply["user_id"])
++
++evidence_map[subq_id]["share_message_id"] = share_msg["id"] if share_msg else None
++evidence_map[subq_id]["share_thread_participants"] = share_thread_ids
++```
++
++**Important.** Share-thread participants and meeting participants are
++distinct sources. A reviewer question whose Tier-1 fields are empty should
++treat the share thread as a FIRST-CLASS Tier-1 candidate; meeting
++participants remain Tier-3 (participation ≠ review). Do not collapse the
++two sets at this stage.
++
++### Step 5 — Emit per-role arrays (role separation is mandatory)
++
++```python
++# Two named roles → two separate arrays. A flat merged list violates the
++# schema and is the exact failure that keeps recurring.
++answer[subq_id] = {
++    "author_employee_ids":        authors,
++    "key_reviewer_employee_ids":  tier_1_populated_ids or share_thread_ids,
++    "tier_used":                  "tier_1" if tier_1_populated_ids
++                                   else "share_thread"
++                                   if share_thread_ids else "tier_2_or_3",
++    "authoritative_source":       cite_source,
++}
++```
++
++### Step 6 — Verification + corrective action
++
++After assembling the per-role arrays, run these checks. Each prescribes a
++corrective action on failure.
++
++```python
++# Check 1 — no overlap between author array and reviewer array unless the
++# wording explicitly allows (e.g., "contributors").
++overlap = set(answer[subq_id]["author_employee_ids"]) & \
++          set(answer[subq_id]["key_reviewer_employee_ids"])
++if overlap and "contributor" not in question_text.lower():
++    # Corrective: remove overlap from the reviewer side; log the removal.
++    answer[subq_id]["key_reviewer_employee_ids"] = [
++        e for e in answer[subq_id]["key_reviewer_employee_ids"]
++        if e not in overlap
++    ]
++    evidence_map[subq_id]["overlap_removed"] = sorted(overlap)
++
++# Check 2 — reviewer cardinality sanity.
++reviewer_count = len(answer[subq_id]["key_reviewer_employee_ids"])
++meeting_participant_count = len(meeting_participants_of(doc_id))
++if reviewer_count == meeting_participant_count and \
++   answer[subq_id]["tier_used"] not in ("tier_1", "share_thread"):
++    # Corrective: the reviewer list likely equals meeting participants —
++    # the exact mode that keeps recurring. Re-run Steps 2 and 4 before save.
++    raise AssertionError(
++        "reviewer list equals meeting-participant list and Tier-1 was not "
++        "the source — re-run Tier-1 sweep and share-thread sweep"
++    )
++
++# Check 3 — role-count matches wording.
++roles_in_answer = sum(1 for k in answer[subq_id] if k.endswith("_employee_ids"))
++assert roles_in_answer == len(roles), (
++    f"wording named {len(roles)} roles but answer has {roles_in_answer} arrays"
++)
++```
++
++**On any check failure:** do not write `answer.json`. Fix the specific issue
++(remove the overlap, re-run the Tier-1/share-thread sweep, split merged
++arrays) and re-run Step 6. Only save when all three checks pass.

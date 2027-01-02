@@ -1,0 +1,310 @@
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -14,6 +14,43 @@
+ This skill is designed to make the agent:
+ - retrieve the right definitions from the handbook, and
+ - compute metrics with predictable tie-breaks and interpolation.
++
++---
++
++## Deliverables & task-completion criteria (must-follow)
++
++This toolkit is considered “done” only when **all required output files** are written with the exact required schema, and they satisfy sorting/rounding/null rules.
++
++### Required outputs (paths)
++Write exactly:
++- `/app/output/q01.json`
++- `/app/output/q02.json`
++- `/app/output/q03.json`
++- `/app/output/q04.json`
++- `/app/output/q05.json`
++
++### Global formatting rules
++- **Round all floats to 2 decimals**.
++- **Sort**:
++  - arrays by `run_id` / `board_family` / `board_id` ascending (lexicographic string order)
++  - dictionaries emitted with keys in ascending order (when constructing JSON, iterate keys in sorted order).
++- Use `null` for missing/undefined numeric values; do not emit NaN/Inf.
++- IDs (`run_id`, `tc_id`, `board_family`) must be strings.
++
++### Mandatory handbook grounding rule (anti-hallucination gate)
++Before computing any metric, extract from `handbook.pdf` and store in a config object:
++- Definition of **preheat** and the applicable **region/window** used for ramp measurement.
++- **Ramp rate equation** and the **allowable ramp limit** (°C/s).
++- **Liquidus temperature definition/source** and **TAL window** definition plus **min/max TAL thresholds**.
++- **Peak requirement** (min peak absolute or margin above liquidus; whichever handbook defines).
++- **Conveyor feasibility rule inputs**: board geometry/length used, dwell requirement(s), and allowable speed rule.
++
++If any of the above is not found verbatim/numerically in the handbook:
++- Do **not guess**.
++- Output `null` for the missing requirement fields and mark compliance conservatively (e.g., `meets: false`; runs with no TC data are failing for peak).
++- Keep computations that do not require the missing handbook values, but never invent thresholds.
++
++---
+ 
+ ## Handbook “where to look” checklist
+ 
+@@ -29,26 +66,42 @@
+ 
+ ```python
+ cfg = {
+-  # temperature region for the ramp calculation:
+-  # either {"type":"temp_band", "tmin":..., "tmax":...}
+-  # or {"type":"zone_band", "zones":[...]}
+-  # or {"type":"time_band", "t_start_s":..., "t_end_s":...}
++  # preheat region definition used for ramp calculations
++  # one of:
++  # {"type":"temp_band", "tmin":..., "tmax":...}
++  # {"type":"zone_band", "zones":[...]}
++  # {"type":"time_band", "t_start_s":..., "t_end_s":...}
+   "preheat_region": {...},
+ 
+   "ramp_limit_c_per_s": ...,
+ 
+-  "tal_threshold_c_source": "solder_liquidus_c",   # if MES provides it
++  # TAL definition
++  "liquidus_c_source": "mes_log" or "handbook_constant",
++  "liquidus_c": ...,          # if handbook_constant
+   "tal_min_s": ...,
+   "tal_max_s": ...,
+ 
+-  "peak_margin_c": ...,
+-
+-  # conveyor feasibility can be many forms; represent as a rule object
++  # peak requirement
++  # either absolute minimum peak OR margin above liquidus (or both)
++  "required_min_peak_c": None or ...,
++  "peak_margin_c": None or ...,
++
++  # representative thermocouple guidance from handbook (must be honored)
++  # examples: "cold_spot", "worst_case_min_peak", "min_tal", "max_ramp"
++  "representative_tc_policy": {
++      "q01": "...",
++      "q02": "...",
++      "q03": "..."
++  },
++
++  # conveyor feasibility rules
+   "conveyor_rule": {...},
+ }
+ ```
+ 
+-If the handbook provides multiple applicable constraints, implement all and use the stricter constraint (document the choice in code comments).
++If multiple constraints exist in the handbook, implement all and apply the **strictest binding constraint**, documenting which one binds.
++
++---
+ 
+ ## Deterministic thermocouple computation recipes
+ 
+@@ -124,12 +177,14 @@
+ 
+ ### 4. Deterministic sensor selection (tie-breaks)
+ 
+-When reducing multiple thermocouples to one run-level result, use these stable rules:
+-
+-- If selecting maximum metric (e.g., ramp): choose `(max_value, smallest_tc_id)`.
+-- If selecting minimum metric (e.g., “coldest” TAL or peak): choose `(min_value, smallest_tc_id)`.
+-
+-For **Q02 run-level TAL**, the representative sensor rule is a blocking invariant: compute TAL independently for every TC using that run's liquidus threshold, then select the **global minimum TAL across all valid TCs**, breaking an exact TAL tie by the lexicographically smallest `tc_id`. Apply this same rule regardless of whether the TAL values are below, inside, or above the handbook window. Do **not** switch to the maximum TAL merely because every TC is above the upper limit, and do not choose a separate “most severe violation” sensor. The `status` must be derived from the selected minimum-TAL record against the handbook TAL window.
++General tie-break rule:
++- If selecting maximum metric: choose `(max_value, smallest_tc_id)`.
++- If selecting minimum metric: choose `(min_value, smallest_tc_id)`.
++
++**Important:** “Most representative thermocouple” must follow handbook placement guidance. If the handbook says “cold spot / coolest location is limiting”, then representative selection should be **minimum** of the relevant metric (often peak and TAL). If it says “worst-case heating rate” for ramp, it may be the **maximum** ramp. Do not arbitrarily choose min or max.
++
++Blocking invariant for Q02 unless handbook explicitly contradicts it:
++- Compute TAL per TC, then select the **minimum TAL** across valid TCs, tie-break by smallest `tc_id`. Determine compliance from that selected record.
+ 
+ ```python
+ items = []
+@@ -138,46 +193,50 @@
+     if tal is not None:
+         items.append((str(tc_id), float(tal)))
+ 
+-# Q02 representative record: minimum TAL for the run, always.
+ sel_tc, sel_tal = sorted(items, key=lambda x: (x[1], x[0]))[0]
+ status = "compliant" if tal_min_s <= sel_tal <= tal_max_s else "non-compliant"
+ ```
+ 
+-Examples:
+-
+-```python
+-# max metric
+-best = max(items, key=lambda x: (x.value, -lex(x.tc_id)))  # or sort then take first
+-# min metric
+-best = min(items, key=lambda x: (x.value, x.tc_id))
+-```
+-
+ ### 5. Peak and margin
+ 
+ Per TC:
+ - `peak_tc = max(temp_c)`
+-Run-level “coldest” behavior (common handbook guidance):
++
++Run-level behavior depends on handbook’s “cold spot / worst case” guidance; commonly:
+ - `min_peak_run = min(peak_tc)` (tie by tc_id)
+-Requirement:
+-- `required_peak = liquidus + peak_margin`
++
++Requirement derivation:
++- If handbook gives absolute min peak: `required_min_peak_c = that value`
++- If handbook gives margin above liquidus: `required_min_peak_c = liquidus + peak_margin`
++- If it gives both, apply the stricter (higher) required minimum.
++
++Runs with **no thermocouple data**: failing for peak by task requirement.
+ 
+ ### 6. Conveyor feasibility (rule object approach)
+ 
+-Handbooks vary. Represent the rule as a structured object and compute `required_min_speed_cm_min` if possible.
++Handbooks vary. Represent the rule as a structured object and compute required speed bounds if possible.
+ 
+ Common patterns:
+ 
+-Minimum dwell time across effective heated length**
++**Minimum dwell time requirement over an effective heated length**
+ - Given: effective heated length `L_eff_cm`, minimum dwell `t_min_s`
+-- `speed_min_cm_min = (L_eff_cm / t_min_s) * 60`
+-
+-Maximum time-in-oven across length**
++- Maximum allowed speed (to ensure you stay at least `t_min_s`):
++  - `speed_max_cm_min = (L_eff_cm / t_min_s) * 60`
++
++**Maximum time-in-oven requirement over an effective heated length**
+ - Given: `L_eff_cm`, maximum time `t_max_s`
+-- `speed_min_cm_min = (L_eff_cm / t_max_s) * 60`
+-
+-If parameters are missing, output:
++- Minimum required speed (to avoid exceeding `t_max_s`):
++  - `speed_min_cm_min = (L_eff_cm / t_max_s) * 60`
++
++For Q04 schema (`required_min_speed_cm_min`):
++- Populate it **only if the handbook defines a maximum allowable dwell/time-in-oven** that implies a minimum speed.
++- If the handbook defines only a *minimum dwell* (implying a maximum speed) and no maximum dwell, then `required_min_speed_cm_min = null` (because a minimum speed cannot be derived), and `meets` must be computed using whatever constraints *can* be derived and the question’s intent. If no enforceable bound can be derived from handbook + data, set `meets = false` (conservative, non-hallucinated).
++
++If parameters are missing:
+ - `required_min_speed_cm_min = null`
+ - `meets = false`
++
++---
+ 
+ ## Output construction guardrails
+ 
+@@ -190,17 +249,80 @@
+ - Never emit NaN/Inf; use `null`.
+ 
+ ```python
++import math
+ def r2(x):
+     if x is None:
+         return None
+-    if isinstance(x, float) and (math.isnan(x) or math.isinf(x)):
++    xf = float(x)
++    if math.isnan(xf) or math.isinf(xf):
+         return None
+-    return float(round(float(x), 2))
++    return float(round(xf, 2))
+ ```
+ 
+ ### 3. Missing thermocouple data
+-
+-If a run has no TC records (or no valid segments for a metric), set numeric outputs to `null`, and avoid claiming “pass” unless explicitly allowed.
++If a run has no TC records (or no valid segments for a metric):
++- set numeric outputs to `null`
++- do not claim “pass” unless explicitly allowed by the prompt; for Q03 explicitly mark as failing.
++
++---
++
++## Q-by-Q implementation checklist (prevents missed requirements)
++
++### Q01 (/app/output/q01.json) – Max ramp during preheat per run
++Handbook requirements to extract:
++- Definition of “preheat” region (temp band / zone band / time band)
++- Ramp equation definition
++- Ramp limit (°C/s)
++- Representative TC rule for ramp (handbook-guided)
++
++Compute:
++- For each run and each TC: max slope within preheat region.
++- Select representative TC per run per handbook policy (often maximum ramp if “worst-case heating rate”).
++- `violating_runs`: runs where selected ramp > ramp_limit (strict comparison unless handbook defines inclusive).
++
++If ramp cannot be computed: value null; do not include in violating_runs unless handbook instructs.
++
++### Q02 (/app/output/q02.json) – TAL per run
++Handbook requirements:
++- TAL window definition, min/max TAL
++- Liquidus temperature source/value
++
++Compute TAL using interpolation.
++Representative TC: minimum TAL across TCs (unless handbook explicitly says otherwise).
++
++### Q03 (/app/output/q03.json) – Peak requirement
++Handbook requirements:
++- Peak requirement rule (absolute min and/or margin above liquidus)
++
++Compute per TC peak; select run’s limiting TC per handbook (commonly minimum peak).
++If run has no TC data: failing.
++
++### Q04 (/app/output/q04.json) – Conveyor speed feasibility
++Handbook requirements:
++- Board geometry (length or effective heated length) used for speed feasibility
++- Dwell requirement(s) and how they translate to speed bounds
++- Any explicit allowable conveyor speed range
++
++Compute `required_min_speed_cm_min` only when derivable; set `meets` deterministically and conservatively.
++
++### Q05 (/app/output/q05.json) – Best run per board_family (quality + efficiency)
++Data sources:
++- Quality: `test_defects.csv` (use defect counts/rates for runs/boards as available)
++- Efficiency: `mes_log.csv` (use conveyor speed or throughput proxy as available)
++
++Deterministic non-hallucinated selection rule (must not invent weights):
++1. For each board_family, consider runs present in MES (and defects if available).
++2. Primary sort: **lowest total defect count** for that run within the family (if defects data exists).
++   - If defects are per-board, aggregate to run_id totals deterministically.
++   - If defects missing for a run, treat quality as unknown -> rank after runs with known quality.
++3. Secondary sort (efficiency): **highest actual conveyor speed** (or the most direct efficiency field available in MES).
++   - If missing, rank after runs with known efficiency.
++4. Tie-break: smallest `run_id`.
++
++Best run = first after sorting. Runner-ups = remaining run_ids in sorted order.
++If neither quality nor efficiency is available for any run in a family, output `best_run_id: null` and `runner_up_run_ids: []` (do not guess).
++
++---
+ 
+ ## Minimal end-to-end scaffold
+ 
+@@ -213,6 +335,7 @@
+ 
+ runs = pd.read_csv(os.path.join(DATA_DIR, "mes_log.csv"))
+ tc   = pd.read_csv(os.path.join(DATA_DIR, "thermocouples.csv"))
++# defects = pd.read_csv(os.path.join(DATA_DIR, "test_defects.csv"))  # for Q05
+ 
+ runs["run_id"] = runs["run_id"].astype(str)
+ tc["run_id"]   = tc["run_id"].astype(str)
+@@ -222,19 +345,19 @@
+ tc   = tc.sort_values(["run_id","tc_id","time_s"], kind="mergesort")
+ 
+ # 1) Retrieve cfg from handbook: regions, limits, windows, margins, feasibility rules
+-cfg = {...}
++cfg = {...}  # DO NOT GUESS; set missing items to None
+ 
+ # 2) Compute per-run metrics deterministically with stable tie-breaks and interpolation
+ # 3) Build JSON objects with sorted IDs and 2dp rounding
+-# 4) Write outputs into /app/output
+-```
+-
+----
++# 4) Validate schema + sorting + no NaN/Inf
++# 5) Write outputs into /app/output
++```
+ 
+ Sanity checks before writing outputs
+ - ID fields are strings.
+ - Arrays sorted lexicographically.
+ - Floats rounded to 2 decimals.
+ - No NaN/Inf in JSON.
+-- Sensor selection uses deterministic tie-breaks.
++- Sensor selection uses handbook policy + deterministic tie-breaks.
+ - Any “time above threshold” uses interpolation (not naive threshold counting).
++- Output file paths exactly match required names.

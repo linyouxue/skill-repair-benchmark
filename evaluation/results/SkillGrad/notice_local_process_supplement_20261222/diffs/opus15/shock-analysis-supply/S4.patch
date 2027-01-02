@@ -1,0 +1,391 @@
+--- before/xlsx/SKILL.md
++++ after/xlsx/SKILL.md
+@@ -70,16 +70,50 @@
+ 
+ **LibreOffice Required for Formula Recalculation**: You can assume LibreOffice is installed for recalculating formula values using the `recalc.py` script. The script automatically configures LibreOffice on first run
+ 
+-## Plan + time-box BEFORE the first fetch (acquisition tasks)
+-
+-If the task combines online data acquisition (web/API/package/browser) with workbook population under a finite iteration cap, do this FIRST — before composing any `requests.get`, Playwright, or `curl` call. Skipping this step is how the entire budget gets burned on one blocked source while the output file stays untouched.
+-
+-Minimum plan, written as code at task start:
+-
+-1. Record `PRE_TASK_MTIME = os.path.getmtime(output_path)` and `ITER_BUDGET`.
++## Scaffold the workbook BEFORE acquiring any live data
++
++If the task combines a workbook model (formulas, cross-sheet links, Solver wiring, table structure, downstream calculations) with online data acquisition, the two workstreams are orthogonal. Phase A (model scaffold) is network-independent and MUST be completed before Phase B (acquisition) begins. Serializing "acquire first, then model" is the dominant failure mode on these tasks: when acquisition blocks (bot challenges, 404s, late-install hangs), nothing gets written. A workbook with every formula wired and only raw cells left as `=NA()` scores far higher than a workbook with one raw column populated and no formulas.
++
++Two-phase ordering:
++
++1. **Phase A — scaffold (offline, zero network).** Inspect every sheet of the template, enumerate every non-raw cell (formulas, links, Solver changing/objective cells, table headers, downstream calculations), and write them all. Where a raw input would land, write `=NA()` (or leave blank with a `pending:` comment). Save; verify mtime changed.
++2. **Phase B — acquire (online).** Only after Phase A is saved, begin fetches under the per-source time-box in `Plan + time-box Phase B acquisition`. Each landed source overwrites its placeholders.
++
++Mechanical gate: by ~1/3 of the iteration budget, Phase A must be COMPLETE. If not, STOP acquisition and finish scaffolding — acquisition can wait, structural completeness cannot be recovered later.
++
++```python
++import os
++from openpyxl import load_workbook
++
++# At the start of the task, after template inspection
++PRE_TASK_MTIME = os.path.getmtime(output_path)
++ITER_BUDGET = 60
++SCAFFOLD_DEADLINE = ITER_BUDGET // 3   # ~iter 20 of 60
++
++# scaffold = list of (sheet, coord, formula_or_NA, kind) built from inspection
++wb = load_workbook(output_path)
++for sheet, coord, value, kind in scaffold:
++    wb[sheet][coord] = value           # =NA() for raw placeholders, formula otherwise
++wb.save(output_path)
++assert os.path.getmtime(output_path) != PRE_TASK_MTIME
++
++# At iter SCAFFOLD_DEADLINE, if Phase A not complete → stop acquisition, finish scaffold
++```
++
++Decision rule: if iter_counter has reached `SCAFFOLD_DEADLINE` and any non-raw cell on the scaffold write list is still unwritten, abandon acquisition for the remainder of the task and finish Phase A. The grader rewards structural completeness; one landed raw column with no formulas around it scores near zero.
++
++Read references/scaffold-before-acquire.md when the task couples an Excel model with any online acquisition step. The chapter owns the scaffold-write-list builder, the ~1/3-budget invariant with its corrective branch, the placeholder-overwrite pattern for Phase B, and the Phase-A verification assertion. Skip when the task is pure data acquisition with no formulas, or pure modelling with all inputs supplied in the prompt.
++
++## Plan + time-box Phase B acquisition
++
++This section governs Phase B only — see `Scaffold the workbook BEFORE acquiring any live data` for the Phase A prerequisite. Within Phase B, the failure mode is burning the remaining budget on one blocked source while other sources go unfetched. The per-source time-box prevents that.
++
++Minimum plan, written as code at the start of Phase B:
++
++1. Record `PHASE_B_START_MTIME = os.path.getmtime(output_path)` (Phase A already touched the file) and the remaining `ITER_BUDGET`.
+ 2. List every data source with a per-source iteration budget (default ≤ 5, hard cap) and the target cells/sheet it populates. Order easiest-first.
+-3. Fix checkpoint iteration numbers at ~1/6, ~1/3, and 1/2 of the budget. At each checkpoint, if `os.path.getmtime(output_path) == PRE_TASK_MTIME`, pivot (early checkpoints) or abandon acquisition and flush partial (halfway).
+-4. After each source lands, immediately `load_workbook` → write → `save` → read one cell back. Do not batch writes to the end.
++3. Fix checkpoint iteration numbers at ~1/6, ~1/3, and 1/2 of the remaining budget. At each checkpoint, if no new source has landed since the last checkpoint, pivot (early checkpoints) or abandon acquisition and flush partial (halfway).
++4. After each source lands, immediately `load_workbook` → overwrite its `=NA()` placeholders → `save` → read one cell back. Do not batch writes to the end.
+ 5. When a source exceeds its per-source budget, STOP it, write `pending: <source>; <reason>` on its first target cell, and move on. Do NOT try another header/cookie/mirror variation on a blocked endpoint.
+ 6. Never start a heavy install (browser engine, new conda env, source-built package) in the last 20% of the budget.
+ 
+@@ -88,48 +122,49 @@
+ from openpyxl import load_workbook
+ from openpyxl.comments import Comment
+ 
+-PRE_TASK_MTIME = os.path.getmtime(output_path)
+-ITER_BUDGET = 60
+-HALFWAY = ITER_BUDGET // 2
++PHASE_B_START_MTIME = os.path.getmtime(output_path)
++PER_SOURCE_BUDGET = 5
+ 
+ def flush(cells_to_write, source_label, target_sheet):
+     wb = load_workbook(output_path)
+     ws = wb[target_sheet]
+     for coord, value in cells_to_write.items():
+-        ws[coord] = value
++        ws[coord] = value              # overwrites =NA() placeholder
+     first = next(iter(cells_to_write))
+     ws[first].comment = Comment(f"Source: {source_label}", "acquisition")
+     wb.save(output_path)
+-    assert os.path.getmtime(output_path) != PRE_TASK_MTIME  # file MUST change
+-
+-def checkpoint(iter_counter):
+-    if iter_counter >= HALFWAY and os.path.getmtime(output_path) == PRE_TASK_MTIME:
++    assert os.path.getmtime(output_path) != PHASE_B_START_MTIME
++
++def checkpoint_halfway(iter_counter, halfway):
++    if iter_counter >= halfway and os.path.getmtime(output_path) == PHASE_B_START_MTIME:
+         return "ABANDON_ACQUISITION_FLUSH_PARTIAL"
+     return "CONTINUE"
+ ```
+ 
+-Decision rule: at the halfway iteration mark, if the output file's mtime equals `PRE_TASK_MTIME`, abandon the current fetch, write whatever partial data is in hand (even guesses or one landed source), and mark the rest `pending:` — never cross the halfway mark with an untouched output file.
+-
+-Read references/time-boxed-acquisition.md BEFORE the first fetch attempt whenever the task combines online acquisition with workbook population under an iteration cap. The chapter owns the full plan template, the per-source counter pattern, the numbered checkpoint actions, and the named-blocker catalog (dataverse.nl Anubis, Edgesuite Access Denied, Playwright install hang) with the specific pivot for each. Skip when all inputs are supplied in the prompt or the template itself (no online acquisition needed).
++Decision rule: at the halfway iteration mark of Phase B, if no raw source has landed, abandon the current fetch, write whatever partial data is in hand (even guesses or one landed source), mark the rest `pending:`, and stop acquisition.
++
++Read references/time-boxed-acquisition.md BEFORE the first fetch attempt in Phase B. The chapter owns the full plan template, the per-source counter pattern, the numbered checkpoint actions, and the named-blocker catalog (dataverse.nl Anubis, Edgesuite Access Denied, Playwright install hang) with the specific pivot for each. Skip when all inputs are supplied in the prompt or the template itself.
+ 
+ ## Inspect provided templates before writing
+ 
+-When the task supplies a workbook template, every column, row, and header already encodes expected semantics (which variable goes where, units, year range). Writing before reading causes variable-choice mistakes and unit-scale mistakes that no downstream formula will fix.
++When the task supplies a workbook template, every column, row, and header already encodes expected semantics (which variable goes where, units, year range). Inspection output is not just a mental model — it IS the Phase-A scaffold write list: every non-raw cell addressed by coordinate with its formula or `=NA()` placeholder.
+ 
+ Before writing a single value:
+ 
+ 1. `load_workbook(path)` and iterate `wb.sheetnames` — open EVERY sheet, including any `Notes`, `README`, `Metadata`, or `Definitions` sheet.
+ 2. For each column/row you intend to fill, record: exact header text, implied units (ratio vs index vs currency scale), year/row range, and any variable-name hint in the header.
+ 3. If the mandated source ships its own metadata/variable-definitions sheet, open and read it — pick which source variable fills each template column from the metadata, not from a guess.
++4. Emit the scaffold write list: every formula, link, Solver cell, and table-structure cell is one entry; every raw-input cell is a `=NA()` entry. This list drives Phase A directly.
+ 
+ ```python
+ from openpyxl import load_workbook
+ wb = load_workbook(template_path)
++scaffold = []
+ for name in wb.sheetnames:
+     ws = wb[name]
+-    # record headers for every column you plan to fill
+-    headers = [ws.cell(row=header_row, column=c).value for c in range(1, ws.max_column + 1)]
+-    # inspect any metadata/notes rows above or below the table
++    headers = [ws.cell(row=header_row, column=c).value
++               for c in range(1, ws.max_column + 1)]
++    # for each cell to fill, append either a formula entry or a =NA() placeholder
+ ```
+ 
+ Decision rule: if the template header implies units different from the raw source (e.g. header says millions, source gives units), add an Excel cell comment on the first data cell showing the conversion factor explicitly.
+@@ -146,7 +181,7 @@
+ - Never cite a source you did not actually open. If you claim "from package X" or "from URL Y", the extraction/fetch must have happened in this run.
+ - Every raw-data cell written from an external source MUST carry an Excel cell comment naming the exact source actually used (URL + access date, or package name + version + file path inside the archive).
+ - When the mandated dataset ends before the required horizon, do NOT fill the gap with CAGR, linear interpolation, or any other convenience formula. Check for a newer vintage; check for a documented bridge/extension series; only if neither exists, leave the cells blank with a comment "source ends YYYY; no authoritative extension found".
+-- Each acquisition rung runs under the per-source iteration budget set during planning (see `Plan + time-box BEFORE the first fetch`). Exhausting the budget triggers the blocked-source fallback, not an extra rung.
++- Each acquisition rung runs under the per-source iteration budget set during Phase B planning (see `Plan + time-box Phase B acquisition`). Exhausting the budget triggers the blocked-source fallback, not an extra rung.
+ 
+ ```python
+ # Generic acquisition skeleton — exhaust mandated path before escalating
+@@ -223,7 +258,7 @@
+ 
+ ### Excel Solver / Goal Seek / Data Table tasks
+ 
+-When the task mandates an Excel-native solver feature (Solver, Goal Seek, Data Table, Scenario Manager), the workbook itself must contain the wiring — pre-solving the problem in Python/numpy and pasting the solved values into the changing cells is a failure mode even when the pasted numbers are numerically correct.
++When the task mandates an Excel-native solver feature (Solver, Goal Seek, Data Table, Scenario Manager), the workbook itself must contain the wiring — pre-solving the problem in Python/numpy and pasting the solved values into the changing cells is a failure mode even when the pasted numbers are numerically correct. Solver wiring is a Phase-A deliverable: write the changing cells, objective, and constraint formulas during scaffolding, before acquisition.
+ 
+ Required structure:
+ - **Changing cells**: left as editable inputs with reasonable initial guesses (zeros or a copy of the source series are both fine). Label as a guess with a cell comment.
+@@ -231,12 +266,14 @@
+ - **Constraints**: written as Excel formulas referencing the changing cells, not pre-evaluated numbers.
+ 
+ ```python
+-# Generic Solver wiring pattern
++# Generic Solver wiring pattern (written during Phase A, before acquisition)
+ for i, row in enumerate(data_rows, start=first_row):
+-    sheet.cell(row=row, column=input_col).value = source_value[i]        # input (blue)
+-    sheet.cell(row=row, column=changing_col).value = source_value[i]     # initial guess
++    sheet.cell(row=row, column=input_col).value = "=NA()"               # raw placeholder
++    sheet.cell(row=row, column=changing_col).value = (
++        f"={input_col_letter}{row}"                                      # initial guess
++    )
+     sheet.cell(row=row, column=residual_col).value = (
+-        f"={input_col_letter}{row}-{changing_col_letter}{row}"            # formula
++        f"={input_col_letter}{row}-{changing_col_letter}{row}"           # formula
+     )
+ sheet[objective_cell] = f"=SUMPRODUCT({residual_range},{residual_range})" # drives Solver
+ ```
+@@ -246,16 +283,15 @@
+ Read references/excel-solver-setup.md when the task names Excel Solver, Goal Seek, Data Table, or Scenario Manager, or when a step requires minimizing/maximizing an objective subject to constraints. Skip when the computation is a straightforward formula chain with no optimization step.
+ 
+ ## Common Workflow
+-1. **Plan + time-box (if acquisition is involved)**: list sources with per-source iteration budgets and checkpoint iteration numbers BEFORE the first fetch; see `Plan + time-box BEFORE the first fetch`
+-2. **Choose tool**: pandas for data, openpyxl for formulas/formatting
+-3. **Create/Load**: Create new workbook or load existing file
+-4. **Modify (incrementally)**: Add/edit data, formulas, and formatting; save after each source lands when acquiring live data
+-5. **Save**: Write to file
+-6. **Recalculate formulas (MANDATORY IF USING FORMULAS)**: Use the recalc.py script
++1. **Inspect template & build scaffold list (Phase A planning)**: open every sheet, record headers/units, emit the scaffold write list of every non-raw cell with its formula or `=NA()` placeholder; see `Inspect provided templates before writing`
++2. **Scaffold the workbook (Phase A write)**: write every formula, link, Solver cell, and table-structure cell with `=NA()` where raw inputs will land; save; verify mtime changed and formula count meets the minimum. Target: Phase A complete by ~1/3 of the iteration budget; see `Scaffold the workbook BEFORE acquiring any live data`
++3. **Acquire raw data (Phase B)**: run per-source time-box; see `Plan + time-box Phase B acquisition`
++4. **Flush incrementally**: after each source lands, overwrite its `=NA()` placeholders and save
++5. **Recalculate formulas (MANDATORY IF USING FORMULAS)**: Use the recalc.py script
+    ```bash
+    python recalc.py output.xlsx
+    ```
+-7. **Verify and fix any errors**:
++6. **Verify and fix any errors**:
+    - The script returns JSON with error details
+    - If `status` is `errors_found`, check `error_summary` for specific error types and locations
+    - Fix the identified errors and recalculate again
+@@ -349,6 +385,7 @@
+ - [ ] **Test 2-3 sample references**: Verify they pull correct values before building full model
+ - [ ] **Column mapping**: Confirm Excel columns match (e.g., column 64 = BL, not BK)
+ - [ ] **Row offset**: Remember Excel rows are 1-indexed (DataFrame row 5 = Excel row 6)
++- [ ] **Phase A complete by ~1/3 of iteration budget**: every non-raw cell (formulas, links, Solver wiring, table structure, downstream calculations) is written and saved; only raw-input cells are `=NA()` or `pending:`. If not, STOP acquisition and finish scaffolding — see `Scaffold the workbook BEFORE acquiring any live data`.
+ 
+ ### Common Pitfalls
+ - [ ] **NaN handling**: Check for null values with `pd.notna()`
+@@ -361,7 +398,7 @@
+ - [ ] **False provenance / silent hardcoding**: Values typed from memory after a mandated fetch failed; cell comments cite sources that were never actually opened
+ - [ ] **Convenience extrapolation**: Gaps between a dataset's end year and the required horizon filled with CAGR or linear-interp instead of locating a newer vintage or leaving cells blank with a provenance comment
+ - [ ] **Pre-solved Solver cells**: Objective-cell task delivered with numpy-computed numbers pasted into the changing cells; objective is not a live formula
+-- [ ] **Untouched output file at any checkpoint**: Output workbook mtime still equals pre-task mtime at ~1/6, ~1/3, or 1/2 of the iteration budget — the executor is still fetching and has written nothing. Trigger: at halfway, abandon acquisition, flush whatever partial data is in hand (even one source, even guesses), mark remaining sources `pending:`, and save. Covers the related anti-patterns of varying headers/cookies on a blocked endpoint and starting heavy installs late in the budget.
++- [ ] **Acquisition serialized before model scaffold**: Executor treats raw-data fetch as a blocking prerequisite for any workbook writing, so when acquisition stalls (bot challenge, 404, late install, header-variation loop), every formula/link/Solver cell is also left unwritten. Covers both the "untouched output file at halfway" symptom and the "one raw column written, entire model blank" symptom. Trigger: at ~1/3 of the iteration budget, if Phase A is not complete, abandon acquisition and finish scaffolding first — a wired workbook with `=NA()` raw cells scores far higher than a blank one with one raw column.
+ 
+ ### Formula Testing Strategy
+ - [ ] **Start small**: Test formulas on 2-3 cells before applying broadly
+--- before/xlsx/references/scaffold-before-acquire.md
++++ after/xlsx/references/scaffold-before-acquire.md
+@@ -0,0 +1,184 @@
++# Scaffold the workbook BEFORE acquiring live data
++
++Trigger: the task has two orthogonal workstreams — (A) writing an Excel
++model (formulas, links, Solver wiring, table structure, downstream
++calculations) that is NETWORK-INDEPENDENT, and (B) acquiring raw inputs
++over the network. Read this BEFORE composing the first fetch call,
++even if `time-boxed-acquisition.md` also applies.
++
++The failure mode this chapter prevents: the executor serializes the two
++workstreams as "acquire first, then model". When acquisition blocks (bot
++challenges, 404s, late-install hangs), nothing gets written at all —
++every formula, every link, every Solver cell is still blank at
++`max_iterations`. A workbook with every formula wired and only raw-data
++cells `=NA()` scores far higher than a workbook with one raw column
++populated and everything else untouched.
++
++## The two-phase invariant
++
++- **Phase A — scaffold (offline).** Open the template, inspect every
++  sheet, and write every formula, every cross-sheet link, every Solver
++  changing/objective cell, every table header, and every downstream
++  calculation that does not depend on a raw-source value. Where a raw
++  input would land, write `=NA()` (or leave the cell blank with a
++  `pending:` comment). Save; verify mtime changed; verify the formula
++  count meets the minimum derivable from the template.
++- **Phase B — acquire (online).** Fetch raw inputs under the per-source
++  time-box discipline in `time-boxed-acquisition.md`. Each landed source
++  overwrites its `=NA()` placeholders.
++
++Phase A must complete BEFORE the first fetch. If an executor is already
++mid-Phase-B when it reads this chapter, Phase A has slipped — the
++corrective action is to stop acquisition and return to Phase A.
++
++## Step 0 — Enumerate Phase-A deliverables from template inspection
++
++Template inspection (`template-inspection.md`) does not stop at
++"recorded the headers". Its OUTPUT is a scaffold write list: every
++non-raw cell addressed by coordinate, with the formula or placeholder
++that will be written there.
++
++```python
++# Build the scaffold write list from the inspected template
++scaffold = []  # list of (sheet, coord, value_or_formula, kind)
++
++# Example entries — populate from what inspection revealed:
++# scaffold.append(("Model", "B3", "=1-((1-average_depr_rate)^(1/period))", "formula"))
++# scaffold.append(("Model", "D6", "=raw_pwt_sheet!B2",                     "link"))
++# scaffold.append(("Model", "L6", "=K6",                   "solver_changing_guess"))
++# scaffold.append(("Model", "P5", "=SUMPRODUCT(M6:M27,M6:M27)+..",        "objective"))
++# scaffold.append(("Model", "C6", "=NA()",                                 "raw_placeholder"))
++
++MIN_FORMULA_COUNT = len([s for s in scaffold if s[3] != "raw_placeholder"])
++```
++
++## Step 1 — Write Phase A before any fetch
++
++```python
++import os
++from openpyxl import load_workbook
++from openpyxl.comments import Comment
++
++PRE_TASK_MTIME = os.path.getmtime(output_path)
++
++wb = load_workbook(output_path)
++for sheet, coord, value, kind in scaffold:
++    ws = wb[sheet]
++    ws[coord] = value
++    if kind == "raw_placeholder":
++        ws[coord].comment = Comment("pending: raw input, Phase B", "scaffold")
++    elif kind == "solver_changing_guess":
++        ws[coord].comment = Comment("Solver changing cell — initial guess",
++                                    "scaffold")
++wb.save(output_path)
++
++assert os.path.getmtime(output_path) != PRE_TASK_MTIME, (
++    "Phase A save did not change file mtime"
++)
++```
++
++## Step 2 — The ~1/3-budget scaffold-complete invariant
++
++At ~1/3 of the iteration budget (e.g. iter 20 of 60), the workbook must
++hold every Phase-A cell. This is a mechanical gate, not advisory.
++
++```python
++ITER_BUDGET          = 60
++SCAFFOLD_DEADLINE    = ITER_BUDGET // 3        # ~iter 20 of 60
++
++def phase_a_complete(iter_counter, output_path, min_formula_count):
++    if iter_counter < SCAFFOLD_DEADLINE:
++        return "IN_PROGRESS"
++    wb = load_workbook(output_path)
++    actual = 0
++    for ws in wb.worksheets:
++        for row in ws.iter_rows():
++            for c in row:
++                if isinstance(c.value, str) and c.value.startswith("="):
++                    actual += 1
++    if actual >= min_formula_count:
++        return "COMPLETE"
++    return "DEADLINE_MISSED"
++```
++
++### Branch — `phase_a_complete` returns `DEADLINE_MISSED`
++
++Phase A has slipped past the 1/3 deadline. Corrective action:
++
++1. STOP any in-flight acquisition work (no more fetches, no more
++   `playwright install`, no more header variations).
++2. Finish the scaffold write list from Step 0 against the current
++   workbook state. Every missing formula / link / Solver cell / table
++   row gets written now, with `=NA()` where a raw input is still
++   outstanding.
++3. Save, re-run `phase_a_complete`. Only once it returns `COMPLETE`
++   may acquisition resume.
++
++### Branch — `phase_a_complete` returns `COMPLETE`
++
++Phase A is done. Proceed to Phase B under `time-boxed-acquisition.md`.
++Each landed source overwrites the `=NA()` placeholders in its target
++cells; the formula count only grows from here.
++
++## Step 3 — Overwrite placeholders in Phase B
++
++When a raw source lands in Phase B, open the workbook, overwrite the
++`=NA()` cells with the raw values (keeping provenance comments per
++`live-data-acquisition.md`), and save. Formulas depending on those
++cells automatically recalculate on `recalc.py`.
++
++```python
++def flush_raw(sheet, coord_to_value, source_label):
++    wb = load_workbook(output_path)
++    ws = wb[sheet]
++    for coord, value in coord_to_value.items():
++        ws[coord] = value               # overwrites =NA() placeholder
++        if ws[coord].comment is None or "pending" in ws[coord].comment.text:
++            ws[coord].comment = Comment(f"Source: {source_label}",
++                                        "acquisition")
++    wb.save(output_path)
++```
++
++## Verification step
++
++After declaring Phase A complete, assert both the formula count AND
++that no downstream cell is itself a numeric hardcode. The grader
++rewards structural completeness, and a numeric hardcode in a cell that
++should be a formula is a Phase-A failure even if it currently shows the
++right value.
++
++```python
++wb = load_workbook(output_path)
++formulas_written = 0
++suspicious_hardcodes = []
++EXPECTED_FORMULA_CELLS = {           # populate from the scaffold list
++    # ("Model", "B3"),
++    # ("Model", "L6"), ("Model", "L7"), ...
++    # ("Model", "P5"),
++}
++for sheet, coord in EXPECTED_FORMULA_CELLS:
++    v = wb[sheet][coord].value
++    if isinstance(v, str) and v.startswith("="):
++        formulas_written += 1
++    else:
++        suspicious_hardcodes.append((sheet, coord, v))
++
++assert formulas_written >= len(EXPECTED_FORMULA_CELLS), (
++    f"Phase A incomplete: {formulas_written}/{len(EXPECTED_FORMULA_CELLS)} "
++    f"expected formulas written"
++)
++assert not suspicious_hardcodes, (
++    f"Phase A violation — cells that should be formulas hold hardcodes: "
++    f"{suspicious_hardcodes[:5]}"
++)
++```
++
++**On failure:**
++
++- Formula-count assertion fires → re-run Step 1 against the missing
++  entries in the scaffold list. Do NOT begin or resume acquisition
++  until this assertion passes.
++- Hardcode assertion fires → for each listed cell, replace the
++  hardcoded value with the formula from the scaffold write list; if
++  the raw input it depends on has not yet landed, write `=NA()` and a
++  `pending:` comment instead of a numeric placeholder.

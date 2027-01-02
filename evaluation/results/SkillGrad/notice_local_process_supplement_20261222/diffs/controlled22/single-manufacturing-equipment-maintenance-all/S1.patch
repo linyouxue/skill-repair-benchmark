@@ -1,0 +1,195 @@
+--- before/references/representative-thermocouple-selection.md
++++ after/references/representative-thermocouple-selection.md
+@@ -0,0 +1,97 @@
++# Representative thermocouple selection (handbook-grounded)
++
++Use this procedure when the task asks for a single “representative” thermocouple for a run (often TAL / wetting time / peak compliance) and the handbook mentions thermocouple placement, cold spot, or worst-case logic.
++
++## Algorithm
++
++### Inputs
++- `tc_metrics`: per-run, per-thermocouple table that already contains the computed metric of interest (e.g., `tal_s`, `peak_c`).
++- `metric_name`: the column to reduce (string).
++- `objective`: either `"min"` (conservative cold/worst-case) or `"max"`.
++- `placement_rule`: extracted from handbook, possibly empty.
++- optional `tc_metadata`: any available mapping from `tc_id` → location/description.
++
++### Step 1 — Try handbook-specified placement
++If `placement_rule` identifies a specific location/sensor and you can map it to a `tc_id`:
++- choose that `tc_id` for the run.
++
++Otherwise, continue to Step 2.
++
++### Step 2 — Conservative fallback by metric
++Choose by objective with deterministic tie-breaks:
++- if `objective == "min"`: pick the smallest `metric_name` value (ignore nulls); tie-break by smallest `tc_id`.
++- if `objective == "max"`: pick the largest `metric_name` value (ignore nulls); tie-break by smallest `tc_id`.
++
++If all values are null for the run:
++- representative tc is `null` and the run-level metric is `null`.
++
++### Step 3 — Verification (must pass)
++After selecting representative `tc_id` for each run:
++1. Verify determinism: re-run selection after sorting input rows differently; selected `tc_id` must not change.
++2. Verify conservatism when `objective == "min"`: selected value equals the minimum non-null value for that run.
++
++If any verification fails:
++- print the failing run(s), the candidate values, and fix the implementation to ignore nulls and apply the stated tie-break.
++
++## Runnable Python sketch
++
++```python
++import pandas as pd
++
++def select_representative_tc(tc_metrics: pd.DataFrame,
++                             metric_name: str,
++                             objective: str = "min",
++                             forced_tc_by_run: dict | None = None):
++    forced_tc_by_run = forced_tc_by_run or {}
++
++    out_rows = []
++    for run_id, g in tc_metrics.groupby("run_id", sort=False):
++        if run_id in forced_tc_by_run:
++            tc_id = forced_tc_by_run[run_id]
++            val = g.loc[g["tc_id"].astype(str) == str(tc_id), metric_name]
++            val = None if val.empty else val.iloc[0]
++            out_rows.append({"run_id": str(run_id), "tc_id": str(tc_id), metric_name: val})
++            continue
++
++        gg = g[["tc_id", metric_name]].copy()
++        gg["tc_id"] = gg["tc_id"].astype(str)
++        gg = gg.dropna(subset=[metric_name])
++        if gg.empty:
++            out_rows.append({"run_id": str(run_id), "tc_id": None, metric_name: None})
++            continue
++
++        if objective == "min":
++            gg = gg.sort_values([metric_name, "tc_id"], ascending=[True, True], kind="mergesort")
++        elif objective == "max":
++            gg = gg.sort_values([metric_name, "tc_id"], ascending=[False, True], kind="mergesort")
++        else:
++            raise ValueError("objective must be 'min' or 'max'")
++
++        pick = gg.iloc[0]
++        out_rows.append({"run_id": str(run_id), "tc_id": pick["tc_id"], metric_name: float(pick[metric_name])})
++
++    return pd.DataFrame(out_rows).sort_values(["run_id"], kind="mergesort")
++
++# --- runtime branch demo ---
++# Branch A: forced handbook placement for some runs
++# Branch B: fallback min/max selection
++
++# --- verification ---
++def verify_min_selection(tc_metrics: pd.DataFrame, selected: pd.DataFrame, metric_name: str):
++    for run_id, g in tc_metrics.groupby("run_id"):
++        vals = g[metric_name].dropna().tolist()
++        sel = selected.loc[selected["run_id"] == str(run_id), metric_name]
++        sel_val = None if sel.empty else sel.iloc[0]
++        if not vals:
++            if sel_val is not None:
++                return False, run_id
++        else:
++            if sel_val != min(vals):
++                return False, run_id
++    return True, None
++```
++
++## What to write down in outputs/comments
++- The extracted handbook rule (quote/section).
++- Whether selection used a forced placement or fallback worst-case.
++- The objective (min/max) and tie-break.
+--- before/reflow-profile-compliance-toolkit/SKILL.md
++++ after/reflow-profile-compliance-toolkit/SKILL.md
+@@ -25,6 +25,11 @@
+ - Conveyor / dwell feasibility: “conveyor speed”, “dwell time”, “heated length”, “zone length”, “time-in-oven”.
+ - Thermocouple placement: “cold spot”, “worst case”, “representative sensor”.
+ 
++Mandatory preflight gate (do this before any computation):
++1. Create a `cfg` object and fill every field needed by the specific questions you must answer (q01–q05).
++2. For every filled `cfg` field, record its source in the handbook (section/table/page or a unique quote).
++3. If any required `cfg` field is missing or ambiguous, **stop** and report the missing/ambiguous items; do not guess and do not compute.
++
+ Goal: extract a compact config object from the handbook and use it for all computations:
+ 
+ ```python
+@@ -37,7 +42,9 @@
+ 
+   "ramp_limit_c_per_s": ...,
+ 
+-  "tal_threshold_c_source": "solder_liquidus_c",   # if MES provides it
++  # TAL needs a liquidus/threshold definition plus a target window.
++  "tal_threshold_c_source": "solder_liquidus_c",   # or "fixed_from_handbook"
++  "tal_threshold_c": None,                          # fill when fixed
+   "tal_min_s": ...,
+   "tal_max_s": ...,
+ 
+@@ -45,6 +52,11 @@
+ 
+   # conveyor feasibility can be many forms; represent as a rule object
+   "conveyor_rule": {...},
++
++  # optional: thermocouple placement guidance if the handbook specifies it
++  "representative_tc_selector": {
++    "type": "by_location"  # or "worst_case_by_metric"
++  }
+ }
+ ```
+ 
+@@ -122,7 +134,18 @@
+     return total
+ ```
+ 
+-### 4. Deterministic sensor selection (tie-breaks)
++### 4. Representative thermocouple selection (handbook-grounded)
++
++For any question that needs a single “representative” thermocouple (notably TAL/Q02):
++1. First extract the handbook’s thermocouple placement rule (cold spot / worst case / specific location).
++2. If the handbook specifies a particular location/sensor, select that tc_id by metadata.
++3. Otherwise default to a conservative worst-case for the metric:
++   - for TAL compliance, typically choose the **minimum TAL** across thermocouples (the coldest/worst-case location).
++4. Use deterministic tie-breaks so results are reproducible.
++
++Read references/representative-thermocouple-selection.md when a question asks for a single “representative” thermocouple metric (especially TAL/Q02) and the handbook mentions placement, cold spot, or worst case. Skip when the output is explicitly per-thermocouple (no reduction).
++
++### 5. Deterministic sensor selection (tie-breaks)
+ 
+ When reducing multiple thermocouples to one run-level result, use these stable rules:
+ 
+@@ -138,7 +161,7 @@
+ best = min(items, key=lambda x: (x.value, x.tc_id))
+ ```
+ 
+-### 5. Peak and margin
++### 6. Peak and margin
+ 
+ Per TC:
+ - `peak_tc = max(temp_c)`
+@@ -147,7 +170,7 @@
+ Requirement:
+ - `required_peak = liquidus + peak_margin`
+ 
+-### 6. Conveyor feasibility (rule object approach)
++### 7. Conveyor feasibility (rule object approach)
+ 
+ Handbooks vary. Represent the rule as a structured object and compute `required_min_speed_cm_min` if possible.
+ 
+@@ -166,6 +189,19 @@
+ - `meets = false`
+ 
+ ## Output construction guardrails
++
++### Deliverables and acceptance checklist (task is not “done” until all pass)
++
++Many evaluation harnesses require multiple JSON files with strict schema/formatting and compare them cell-by-cell. Before computing, list the required output files (e.g., `q01.json` … `q05.json`) and the required fields for each.
++
++Acceptance rules to apply to every output JSON unless the question explicitly overrides:
++1. **Files**: write every required file to `/app/output/` with the exact name.
++2. **Schema**: every required top-level field exists; no extra ad-hoc fields.
++3. **Sorting**: arrays sorted by their primary ID(s) lexicographically; dict keys emitted in sorted order.
++4. **Rounding**: all floats rounded to 2 decimals.
++5. **No NaN/Inf**: encode as `null`.
++6. **Missing-data policy**: if a run has no TC records or no valid segments for a metric, emit numeric values as `null` and do not claim a pass unless explicitly allowed; set `meets=false` when a boolean must be produced.
++7. **Final check**: re-open each written JSON and validate it against this checklist before finishing.
+ 
+ ### 1. Sorting
+ - Lists: sort by primary ID (run_id / board_family) lexicographically.

@@ -1,0 +1,489 @@
+--- before/pause-detector/SKILL.md
++++ after/pause-detector/SKILL.md
+@@ -53,9 +53,23 @@
+ 
+ 1. Load pre-computed energy data
+ 2. Calculate local average using sliding window
+-3. Mark seconds where energy < local_avg × threshold_ratio
++3. Mark seconds where `energy < local_avg × threshold_ratio`
+ 4. Group consecutive low-energy seconds into segments
+ 5. Filter segments by minimum duration
++
++## Parameters Tuning
++
++Directionality sanity-check (matches the predicate `energy < local_avg × threshold_ratio`):
++- **Higher** `threshold_ratio` ⇒ higher threshold ⇒ **more aggressive** detection (more seconds qualify as “low”).
++- **Lower** `threshold_ratio` ⇒ lower threshold ⇒ **more conservative** detection (fewer seconds qualify).
++
++Concrete example: if `local_avg = 10`, then ratio `0.3` marks `energy < 3` (very quiet only), while ratio `0.8` marks `energy < 8` (many more seconds).
++
++| Parameter | Lower Value | Higher Value |
++|-----------|-------------|--------------|
++| `threshold_ratio` | More conservative | More aggressive |
++| `min_duration` | Shorter pauses | Longer pauses only |
++| `window_size` | Local context | Broader context |
+ 
+ ## Dependencies
+ 
+@@ -75,14 +89,6 @@
+ # Result: Found 11 pauses totaling 28 seconds
+ ```
+ 
+-## Parameters Tuning
+-
+-| Parameter | Lower Value | Higher Value |
+-|-----------|-------------|--------------|
+-| `threshold_ratio` | More aggressive | More conservative |
+-| `min_duration` | Shorter pauses | Longer pauses only |
+-| `window_size` | Local context | Broader context |
+-
+ ## Notes
+ 
+ - Requires energy data from energy-calculator skill
+--- before/segment-combiner/SKILL.md
++++ after/segment-combiner/SKILL.md
+@@ -25,8 +25,21 @@
+ 
+ - `--segments`: One or more segment JSON files to combine
+ - `--output`: Path to output combined segments JSON
++- `--total-duration`: Optional clamp bound in seconds (recommended when known)
++- `--epsilon`: Merge tolerance for touching segments (default: 1e-6)
+ 
+-### Input Format
++## Interval Conventions (required by downstream video processing)
++
++- Segments are treated as **half-open** intervals: `[start, end)`.
++- Output segments are **normalized**:
++  - `start`/`end` coerced to numbers,
++  - clamped to `[0, total_duration]` when `--total-duration` is provided,
++  - invalid segments (`start >= end`) dropped,
++  - sorted by `(start, end)`,
++  - **merged** if overlapping or touching within `epsilon`,
++  - `duration` recomputed as `end - start`.
++
++## Input Format
+ 
+ Each input file should have a `segments` array:
+ 
+@@ -44,11 +57,11 @@
+ ```json
+ {
+   "segments": [
+-    {"start": 0, "end": 120, "duration": 120},
+-    {"start": 300, "end": 305, "duration": 5}
++    {"start": 0.0, "end": 120.0, "duration": 120.0},
++    {"start": 300.0, "end": 305.0, "duration": 5.0}
+   ],
+   "total_segments": 2,
+-  "total_duration_seconds": 125
++  "total_duration_seconds": 125.0
+ }
+ ```
+ 
+@@ -59,14 +72,14 @@
+ ## Example
+ 
+ ```bash
+-# Combine segments from multiple detectors
++# Combine and normalize segments from multiple detectors
+ python3 /root/.claude/skills/segment-combiner/scripts/combine_segments.py \
+     --segments initial_silence.json pauses.json \
++    --total-duration 3600 \
+     --output all_segments.json
+ ```
+ 
+ ## Notes
+ 
+-- Segments are sorted by start time
+-- Compatible with video-processor --remove-segments input
+-- All input files must have `segments` array
++- Do not rely on the input `duration` fields; the combiner recomputes them
++- Produces a non-overlapping removal list compatible with video-processor
+--- before/segment-combiner/scripts/combine_segments.py
++++ after/segment-combiner/scripts/combine_segments.py
+@@ -1,51 +1,124 @@
+ #!/usr/bin/env python3
+-"""
+-Segment combiner - merges multiple segment detection results into unified list.
++"""Segment combiner - merges multiple segment detection results into unified list.
++
++This tool is responsible for producing a *normalized* removal list suitable for
++inversion into keep-segments and for ffmpeg trim/concat pipelines.
++
++Interval convention
++-------------------
++Segments are treated as half-open intervals on the media timeline: [start, end)
++where start and end are seconds (floats or ints) and must satisfy start < end.
+ """
+ 
+ import argparse
+ import json
+ 
+ 
+-def combine_segments(segment_files):
+-    """Combine segments from multiple detection files."""
++def _coerce_float(x):
++    try:
++        return float(x)
++    except Exception:
++        return None
++
++
++def normalize_and_merge_segments(segments, total_duration=None, epsilon=1e-6):
++    """Normalize, clamp, sort, and merge overlapping/touching segments.
++
++    Steps:
++      1) coerce start/end to floats
++      2) clamp to [0, total_duration] if provided
++      3) drop invalid segments (missing/NaN or start>=end)
++      4) sort by (start, end)
++      5) merge overlaps and segments that touch within epsilon
++      6) recompute duration as end-start
++
++    Returns a new list of merged segments.
++    """
++    cleaned = []
++    for seg in segments:
++        s = _coerce_float(seg.get("start"))
++        e = _coerce_float(seg.get("end"))
++        if s is None or e is None:
++            continue
++        if total_duration is not None:
++            td = float(total_duration)
++            s = max(0.0, min(s, td))
++            e = max(0.0, min(e, td))
++        if not (s < e):
++            continue
++        cleaned.append({"start": s, "end": e})
++
++    cleaned.sort(key=lambda x: (x["start"], x["end"]))
++
++    merged = []
++    for seg in cleaned:
++        if not merged:
++            merged.append(seg)
++            continue
++        prev = merged[-1]
++        # Overlap or touch => merge.
++        if seg["start"] <= prev["end"] + float(epsilon):
++            prev["end"] = max(prev["end"], seg["end"])
++        else:
++            merged.append(seg)
++
++    # Recompute duration
++    for seg in merged:
++        seg["duration"] = seg["end"] - seg["start"]
++
++    # Post-condition: non-overlapping
++    for a, b in zip(merged, merged[1:]):
++        assert a["end"] <= b["start"] + float(epsilon), "segments not de-overlapped"
++
++    return merged
++
++
++def combine_segments(segment_files, total_duration=None, epsilon=1e-6):
++    """Combine and normalize segments from multiple detection files."""
+     segments = []
+ 
+     for filepath in segment_files:
+         with open(filepath) as f:
+             data = json.load(f)
+ 
+-        # Extract segments from the file
+-        if "segments" in data:
+-            for seg in data["segments"]:
+-                segments.append({"start": seg["start"], "end": seg["end"], "duration": seg["duration"]})
++        if isinstance(data, dict) and "segments" in data:
++            segments.extend(data["segments"])
++        elif isinstance(data, list):
++            segments.extend(data)
++        elif isinstance(data, dict) and ("start" in data and "end" in data):
++            segments.append(data)
+ 
+-    # Sort by start time
+-    segments.sort(key=lambda x: x["start"])
++    merged = normalize_and_merge_segments(segments, total_duration=total_duration, epsilon=epsilon)
++    total_remove = sum(s["duration"] for s in merged)
+ 
+-    total_duration = sum(s["duration"] for s in segments)
+-
+-    return {"segments": segments, "total_segments": len(segments), "total_duration_seconds": total_duration}
++    return {
++        "segments": merged,
++        "total_segments": len(merged),
++        "total_duration_seconds": total_remove,
++        "parameters": {"total_duration": total_duration, "epsilon": epsilon},
++    }
+ 
+ 
+ def main():
+     parser = argparse.ArgumentParser(description="Combine segment detection results")
+     parser.add_argument("--segments", nargs="+", required=True, help="Segment files to combine")
+     parser.add_argument("--output", required=True, help="Path to output JSON")
++    parser.add_argument("--total-duration", type=float, default=None, help="Optional clamp bound in seconds")
++    parser.add_argument("--epsilon", type=float, default=1e-6, help="Merge touch tolerance in seconds")
+ 
+     args = parser.parse_args()
+ 
+-    print("Combining segments...")
++    print("Combining and normalizing segments...")
+     for f in args.segments:
+         print(f"  Input: {f}")
+ 
+-    result = combine_segments(args.segments)
++    result = combine_segments(args.segments, total_duration=args.total_duration, epsilon=args.epsilon)
+ 
+     with open(args.output, "w") as f:
+         json.dump(result, f, indent=2)
+ 
+     print(f"\nCombined {result['total_segments']} segments")
+-    print(f"Total duration to remove: {result['total_duration_seconds']}s")
++    print(f"Total duration to remove: {result['total_duration_seconds']:.3f}s")
+     print(f"Results saved to: {args.output}")
+ 
+ 
+--- before/silence-detector/SKILL.md
++++ after/silence-detector/SKILL.md
+@@ -27,7 +27,7 @@
+ - `--output`: Path to output JSON file
+ - `--threshold-multiplier`: Energy threshold multiplier (default: 1.5)
+ - `--initial-window`: Seconds for baseline calculation (default: 60)
+-- `--smoothing-window`: Moving average window (default: 30)
++- `--smoothing-window`: Moving average window in seconds (default: 30)
+ 
+ ### Output Format
+ 
+@@ -47,12 +47,18 @@
+ }
+ ```
+ 
++## Timestamp / Index Convention
++
++- The input energy array is on a **1-second grid**: index `i` corresponds to the time interval `[i, i+1)` seconds.
++- The returned silence segment uses the same convention: `{"start": 0, "end": silence_end}` means `[0, silence_end)`.
++- Smoothing is implemented in a way that **preserves index alignment** (the smoothed series has the same length as the original), so the detected boundary index can be interpreted as an absolute second.
++
+ ## How It Works
+ 
+ 1. Load pre-computed energy data
+ 2. Calculate baseline from first N seconds (likely silent)
+-3. Apply smoothing with moving average
+-4. Find where smoothed energy exceeds baseline x multiplier
++3. Apply smoothing with a moving average (aligned to the original index grid)
++4. Find the first second where smoothed energy exceeds `baseline × multiplier`
+ 
+ ## Dependencies
+ 
+--- before/silence-detector/scripts/detect_silence.py
++++ after/silence-detector/scripts/detect_silence.py
+@@ -1,7 +1,17 @@
+ #!/usr/bin/env python3
+-"""
+-Silence detector - finds initial silence segment using energy data.
+-Detects low-energy periods at the start of audio (e.g., title slides, setup time).
++"""Silence detector - finds initial silence segment using energy data.
++
++Detects low-energy periods at the start of audio (e.g., title slides, setup
++ time).
++
++Timestamp convention
++--------------------
++The input `energies` array is assumed to be sampled on a 1-second grid where
++index i corresponds to the interval [i, i+1) seconds.
++
++When smoothing, this script keeps the smoothed series aligned to the original
++index grid (same length) so any detected boundary index can be interpreted as
++an absolute second on the original timeline.
+ """
+ 
+ import argparse
+@@ -11,30 +21,51 @@
+ 
+ 
+ def detect_initial_silence(energies, threshold_multiplier=1.5, initial_window=60, smoothing_window=30):
+-    """Detect initial silence using energy threshold method."""
++    """Detect initial silence using an energy threshold method.
+ 
+-    energies = np.array(energies)
++    Returns:
++      silence_end_sec: int, the second at which initial silence ends. The
++        implied silence segment is [0, silence_end_sec).
++      analysis: dict with diagnostic values.
++    """
+ 
+-    # Calculate initial average (baseline from silent period)
+-    initial_avg = np.mean(energies[: min(initial_window, len(energies))])
++    energies = np.asarray(energies, dtype=float)
++    n = len(energies)
++    if n == 0:
++        return 0, {"initial_avg": 0.0, "threshold": 0.0}
++
++    # Calculate initial average (baseline from likely-silent period)
++    baseline_n = min(int(initial_window), n)
++    initial_avg = float(np.mean(energies[:baseline_n]))
+ 
+     # Calculate threshold
+-    threshold = initial_avg * threshold_multiplier
++    threshold = initial_avg * float(threshold_multiplier)
+ 
+-    # Apply moving average to smooth
+-    if len(energies) >= smoothing_window:
+-        smoothed = np.convolve(energies, np.ones(smoothing_window) / smoothing_window, mode="valid")
++    # Apply moving average smoothing aligned to original index grid.
++    w = max(1, int(smoothing_window))
++    if n >= w and w > 1:
++        kernel = np.ones(w, dtype=float) / w
++        # mode="same" keeps indices aligned to the original second grid.
++        smoothed = np.convolve(energies, kernel, mode="same")
+     else:
+         smoothed = energies
+ 
+-    # Find where smoothed energy exceeds threshold (end of silence)
++    # Find first second where smoothed energy exceeds threshold.
+     silence_end = 0
+-    for i in range(len(smoothed)):
+-        if smoothed[i] > threshold:
+-            silence_end = i
++    for i, val in enumerate(smoothed):
++        if val > threshold:
++            silence_end = int(i)
+             break
+ 
+-    return silence_end, {"initial_avg": float(initial_avg), "threshold": float(threshold)}
++    # Clamp to valid bounds.
++    silence_end = max(0, min(silence_end, n))
++
++    return silence_end, {
++        "initial_avg": initial_avg,
++        "threshold": float(threshold),
++        "smoothing_window": int(smoothing_window),
++        "aligned_mode": "same",
++    }
+ 
+ 
+ def main():
+@@ -43,7 +74,7 @@
+     parser.add_argument("--output", required=True, help="Path to output JSON file")
+     parser.add_argument("--threshold-multiplier", type=float, default=1.5, help="Threshold multiplier (default: 1.5)")
+     parser.add_argument("--initial-window", type=int, default=60, help="Initial window for baseline (default: 60)")
+-    parser.add_argument("--smoothing-window", type=int, default=30, help="Smoothing window (default: 30)")
++    parser.add_argument("--smoothing-window", type=int, default=30, help="Smoothing window in seconds (default: 30)")
+ 
+     args = parser.parse_args()
+ 
+@@ -55,12 +86,11 @@
+         energy_data = json.load(f)
+ 
+     energies = energy_data["energies"]
+-    total_seconds = energy_data["total_seconds"]
+ 
+     # Detect initial silence
+     silence_end, analysis = detect_initial_silence(energies, args.threshold_multiplier, args.initial_window, args.smoothing_window)
+ 
+-    # Build segments list (same format as pause detector)
++    # Build segments list (half-open [start, end) on the 1-second grid)
+     segments = []
+     if silence_end > 0:
+         segments.append({"start": 0, "end": silence_end, "duration": silence_end})
+--- before/video-processor/SKILL.md
++++ after/video-processor/SKILL.md
+@@ -19,7 +19,7 @@
+ 
+ 1. Extract the input video's audio.
+ 2. Calculate the audio-energy sequence.
+-3. Detect the non-teaching opening with the silence detector's result, then start long-pause detection at that returned boundary. 
++3. Detect the non-teaching opening with the silence detector's result, then start long-pause detection at that returned boundary.
+ 4. Combine, sort, clamp, and de-overlap all removal segments.
+ 5. Process the original video with the combined segments to create the compressed video.
+ 6. Generate the task-format compression report from the actual original video, compressed video, and final segment list.
+@@ -54,20 +54,24 @@
+ 
+ - `--input`: Path to input video file
+ - `--output`: Path to output video file
+-- `--remove-segments`: JSON file containing segments to remove
++- `--remove-segments`: JSON file(s) containing segments to remove
+ 
+ ### Input Segment Format
++
++The video processor assumes removal segments are a **normalized, non-overlapping** list of half-open intervals `[start, end)`.
++
++Use `segment-combiner` to produce this normalized list (clamped, sorted, merged, and with recomputed `duration`) before running the processor.
+ 
+ ```json
+ {
+   "segments": [
+-    {"start": 0, "end": 600, "duration": 600},
+-    {"start": 610, "end": 613, "duration": 3}
++    {"start": 0.0, "end": 600.0, "duration": 600.0},
++    {"start": 610.0, "end": 613.0, "duration": 3.0}
+   ]
+ }
+ ```
+ 
+-Or multiple segment files:
++Or multiple segment files (recommended only if each file is already normalized):
+ 
+ ```bash
+ python3 /root/.claude/skills/video-processor/scripts/process_video.py \
+@@ -91,58 +95,8 @@
+ }
+ ```
+ 
+-## How It Works
+-
+-1. **Load removal segments** from JSON file(s)
+-2. **Calculate keep segments** (inverse of removal segments)
+-3. **Build ffmpeg filter** to trim and concatenate
+-4. **Process video** using hardware-accelerated encoding
+-5. **Generate report** with statistics
+-
+-### FFmpeg Filter Example
+-
+-For 3 segments to keep:
+-```
+-[0:v]trim=start=600:end=610,setpts=PTS-STARTPTS[v0];
+-[0:a]atrim=start=600:end=610,asetpts=PTS-STARTPTS[a0];
+-[0:v]trim=start=613:end=1000,setpts=PTS-STARTPTS[v1];
+-[0:a]atrim=start=613:end=1000,asetpts=PTS-STARTPTS[a1];
+-[v0][v1]concat=n=2:v=1:a=0[outv];
+-[a0][a1]concat=n=2:v=0:a=1[outa]
+-```
+-
+-## Dependencies
+-
+-- ffmpeg with libx264 and aac support
+-- Python 3.11+
+-
+-## Limitations
+-
+-- Processing time: ~0.3× video duration (e.g., 20 min for 65 min video)
+-- Requires sufficient disk space (output ≈ 70-80% of input size)
+-- May have frame-accurate cuts (not sample-accurate)
+-
+-## Example
+-
+-```bash
+-# Process video with opening and pause removal
+-python3 /root/.claude/skills/video-processor/scripts/process_video.py \
+-    --input /root/lecture.mp4 \
+-    --output /root/compressed.mp4 \
+-    --remove-segments /root/opening.json /root/pauses.json
+-
+-# Result: 65 min → 51 min (21.2% compression)
+-```
+-
+-## Performance Tips
+-
+-- Use `-preset medium` for balanced speed/quality
+-- Use `-crf 23` for good quality at reasonable size
+-- Process on machines with 2+ CPU cores for faster encoding
+-
+ ## Notes
+ 
+-- Preserves video quality using CRF encoding
+-- Maintains audio sync throughout
+-- Handles edge cases (segments at start/end of video)
+-- Generates detailed statistics for verification
++- If removal segments overlap or touch, keep-segment inversion can produce invalid (negative/zero) trim spans and ffmpeg filter_complex errors.
++- Prefer feeding a single `segment-combiner` output file to `--remove-segments`.
++- Preserves video quality using CRF encoding and maintains audio sync throughout.

@@ -1,0 +1,403 @@
+--- before/academic-pdf-redaction/SKILL.md
++++ after/academic-pdf-redaction/SKILL.md
+@@ -1,112 +1,128 @@
+ ---
+ name: academic-pdf-redaction
+-description: Redact text from PDF documents for blind review anonymization
++description: Redact identifying text from academic PDFs for blind review while preserving the References section byte-for-byte.
+ ---
+ 
+ # PDF Redaction for Blind Review
+ 
+-Redact identifying information from academic papers for blind review.
++Redact identifying information from academic papers for blind review. The deliverable is a redacted PDF whose pre-References pages carry zero identity-leaking strings and whose References section is unchanged.
+ 
+-## CRITICAL RULES
++## Core rules
+ 
+-1. **PRESERVE References section** - Self-citations MUST remain intact
+-2. **ONLY redact specific text matches** - Never redact entire pages/regions
+-3. **VERIFY output** - Check that 80%+ of original text remains
++1. **Preserve References section** — self-citations stay intact; skip redaction on and after the References page.
++2. **Redact at the span/token level, not multi-word literals** — `page.search_for(long phrase)` silently misses wrapped, rotated, and Unicode-variant text.
++3. **Verify by re-scanning the redacted output with the same leak regexes** — passing a page-count / char-retention check is not sufficient.
+ 
+-## Common Pitfalls to AVOID
++## Workflow
++
++1. Enumerate leak classes on each pre-References page (authors, affiliations, emails, venues, arXiv IDs, DOIs, grant signatures, acknowledgements, equal-contribution footnotes, "Preprint"/banner text, venue footers).
++2. Build a **regex list** for class-based leaks (arXiv, DOI, email, grant) and a **token list** for named entities (split each full name/affiliation/grant into individual tokens; include Unicode variants).
++3. Walk `page.get_text("dict")` spans and redact any span whose text matches a regex or token (see `references/robust-redaction.md`).
++4. Save, then re-open the output and run the leak re-scan under "Verification" below. On any hit, treat it as a mechanism failure, widen the strategy, and re-run until clean.
++
++## Leak-class regex list (pre-References pages)
++
++Use these as the primary matcher — not multi-word literal strings.
+ 
+ ```python
+-# ❌ WRONG - This removes ALL text from the page:
+-for block in page.get_text("blocks"):
+-    page.add_redact_annot(fitz.Rect(block[:4]))
+-
+-# ❌ WRONG - Drawing rectangles over text:
+-page.draw_rect(fitz.Rect(0, 0, 600, 100), fill=(0,0,0))
+-
+-# ✅ CORRECT - Only redact specific search matches:
+-for rect in page.search_for("John Smith"):
+-    page.add_redact_annot(rect)
++LEAK_REGEXES = [
++    r"arXiv:\s*\d{4}\.\d{4,5}(v\d+)?",           # arXiv IDs (also in body citations)
++    r"\b10\.\d{4,9}/\S+",                         # DOIs
++    r"[\w.+-]+@[\w.-]+\.\w+",                     # emails
++    r"\b(ARO|NSF|DARPA|ONR|DOE|NIH|AFOSR)\b"      # grant-agency signatures;
++    r"(\s*[\w./-]*\d{3,})?",                      #   trailing grant number may wrap
++    r"\bPreprint\b",                               # preprint banner text
++    r"\bISSN\s*[\d-]+",                           # venue footers
++]
+ ```
+ 
+-## Patterns to Redact (Before References Only)
++Named-entity targets (authors, affiliations, acknowledgement names, venue names) are task-specific — enumerate from the PDF, then **tokenize**: split a full name into its sub-tokens plus the full phrase, and add curly-quote / straight-quote and hyphen / en-dash variants of any phrase containing those characters.
+ 
+-**IMPORTANT: Use FULL names/phrases, not partial matches!**
+-- ✅ "John Smith" (full name)
+-- ❌ "Smith" (partial - would incorrectly match "Smith et al." citations in References)
++## Span-level redaction (primary mechanism)
+ 
+-1. **Author names** - FULL names only (e.g., "John Smith", not just "Smith")
+-2. **Affiliations** - Universities, companies (e.g., "Duke University")
+-3. **Email addresses** - Pattern: `*@*.edu`, `*@*.com`
+-4. **Venue names** - Conference/workshop names (e.g., "ICML 2024", "ICML Workshop")
+-5. **arXiv identifiers** - Pattern: `arXiv:XXXX.XXXXX`
+-6. **DOIs** - Pattern: `10.XXXX/...`
+-7. **Acknowledgement names** - Names in "Acknowledgements" section
+-8. **Equal contribution footnotes** - e.g., "Equal contribution", "* Equal contribution"
+-
+-## PyMuPDF (fitz) - Recommended Approach
++Walk the glyph stream directly so wrapped lines, rotated spans, and Unicode variants are all caught in one pass.
+ 
+ ```python
+-import fitz
+-import os
++import fitz, re, unicodedata
+ 
+-def redact_with_pymupdf(input_path: str, output_path: str, patterns: list[str]):
+-    """Redact specific patterns from PDF using PyMuPDF."""
+-    doc = fitz.open(input_path)
+-    original_len = sum(len(p.get_text()) for p in doc)
+-
+-    # Find References page - stop redacting there
+-    references_page = None
+-    for i, page in enumerate(doc):
+-        if "references" in page.get_text().lower():
+-            references_page = i
+-            break
+-
+-    for page_num, page in enumerate(doc):
+-        if references_page is not None and page_num >= references_page:
+-            continue  # Skip References section
+-
+-        for pattern in patterns:
+-            # ONLY redact exact search matches
+-            for rect in page.search_for(pattern):
+-                page.add_redact_annot(rect, fill=(0, 0, 0))
+-        page.apply_redactions()
+-
+-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+-    doc.save(output_path)
+-    doc.close()
+-
+-    # MUST verify after saving
+-    verify_redaction(input_path, output_path)
++def redact_page(page, regexes, tokens):
++    """Redact every span whose normalized text matches any regex or token."""
++    compiled = [re.compile(p) for p in regexes]
++    norm_tokens = {unicodedata.normalize("NFKC", t) for t in tokens}
++    for block in page.get_text("dict")["blocks"]:
++        for line in block.get("lines", []):
++            for span in line.get("spans", []):
++                text = unicodedata.normalize("NFKC", span["text"])
++                if any(c.search(text) for c in compiled) or \
++                   any(tok in text for tok in norm_tokens):
++                    page.add_redact_annot(fitz.Rect(span["bbox"]), fill=(0, 0, 0))
++    page.apply_redactions()
+ ```
+ 
+-## REQUIRED: Verification Function
++Read `references/robust-redaction.md` when any target may wrap across lines, appear in a rotated/vertical banner, use curly quotes or en-dashes, or when a leak remains after one pass. Skip when every target is a short single-word ASCII token and no rotated runs exist on the page.
+ 
+-**Always run this after ANY redaction to catch errors early:**
++## Why `page.search_for(literal)` is not enough
++
++`search_for` returns rectangles only for contiguous glyph runs on a single line in default orientation with exact Unicode codepoints. It silently returns `[]` when:
++
++- the target wraps across a soft line break or hyphenation (e.g. a grant number splits mid-string);
++- the text is rotated (e.g. a vertical banner — one glyph per line in the extracted coordinate system);
++- the stored codepoints differ (curly vs straight quotes, en-dash vs hyphen-minus, ligatures).
++
++Treat `search_for` as a convenience shortcut for short single-token ASCII targets only, and always back it up by the span walk above.
++
++## Skipping the References section
+ 
+ ```python
+-import fitz
++def references_page_index(doc):
++    for i, page in enumerate(doc):
++        for block in page.get_text("dict")["blocks"]:
++            for line in block.get("lines", []):
++                txt = "".join(s["text"] for s in line.get("spans", [])).strip().lower()
++                if txt in {"references", "bibliography"} or txt.startswith("references"):
++                    return i
++    return None  # no References section found; redact all pages conservatively
++```
+ 
+-def verify_redaction(original_path, output_path):
+-    """Verify redaction didn't corrupt the PDF."""
+-    orig = fitz.open(original_path)
+-    redc = fitz.open(output_path)
++Pages `>= references_page_index(doc)` are left untouched. Also skip them in the leak re-scan to avoid flagging legitimate self-citations.
+ 
+-    orig_len = sum(len(p.get_text()) for p in orig)
+-    redc_len = sum(len(p.get_text()) for p in redc)
++## Verification: re-scan to convergence
+ 
+-    print(f"Original: {len(orig)} pages, {orig_len} chars")
+-    print(f"Redacted: {len(redc)} pages, {redc_len} chars")
+-    print(f"Retained: {redc_len/orig_len:.1%}")
++Structural checks (page count, char retention) are necessary but not sufficient. Verification **must** re-scan the redacted output with the same leak regexes and fail on any hit outside the References section.
+ 
+-    # DEFENSIVE CHECKS - fail fast if something went wrong
+-    if len(redc) != len(orig):
+-        raise ValueError(f"Page count changed: {len(orig)} -> {len(redc)}")
+-    if redc_len < 1000:
+-        raise ValueError(f"PDF corrupted: only {redc_len} chars remain!")
+-    if redc_len < orig_len * 0.7:
+-        raise ValueError(f"Too much removed: kept only {redc_len/orig_len:.0%}")
++```python
++import fitz, re, unicodedata
+ 
+-    orig.close()
+-    redc.close()
+-    print("✓ Verification passed")
++class LeakRemainingError(AssertionError): pass
++
++def verify_no_leaks(output_path, regexes, tokens, ref_page_idx):
++    doc = fitz.open(output_path)
++    compiled = [re.compile(p) for p in regexes]
++    norm_tokens = {unicodedata.normalize("NFKC", t) for t in tokens}
++    hits = []
++    for pno, page in enumerate(doc):
++        if ref_page_idx is not None and pno >= ref_page_idx:
++            continue
++        text = unicodedata.normalize("NFKC", page.get_text())
++        for c in compiled:
++            for m in c.finditer(text):
++                hits.append((pno, m.group(0), c.pattern))
++        for tok in norm_tokens:
++            if tok in text:
++                hits.append((pno, tok, "token"))
++    # structural sanity
++    o_len = sum(len(p.get_text()) for p in fitz.open(output_path))
++    doc.close()
++    if hits:
++        raise LeakRemainingError(f"{len(hits)} leaks remain: {hits[:5]}")
+ ```
++
++On `LeakRemainingError`: do **not** append the leaked literal to the token list as the only fix. Diagnose which failure mode let it through (line wrap → tokenize; rotated → confirm span walk ran; Unicode variant → normalize; missing class → add regex), widen the mechanism, and re-run `redact_page` + `verify_no_leaks` until it returns cleanly. See `references/robust-redaction.md` for the diagnosis flow and the `redact_until_clean` convergence loop.
++
++## Common Pitfalls
++
++- **Multi-word literal `search_for` as sole mechanism** — misses wrapped / rotated / Unicode-variant text. Use span walk + regex instead.
++- **Partial-token matches damaging References** — redacting the bare surname also damages citations in References. Keep References excluded, but *also* tokenize so wrapped full names still match on pre-References pages.
++- **Scope omissions on pre-References pages** — body-text arXiv IDs, DOI citations, "Preprint" banner, grant signatures (ARO/NSF/DARPA/…), and venue ISSN+page footers are leaks too, not only authors/affiliations/emails.
++- **Verification that only checks structure** — printing a page-count / char-retention pass without a zero-hit leak re-scan is not sufficient; a positive leak hit is a mechanism-failure signal, not a data-list omission.
++- **One-shot patch on a surfaced leak** — if the re-scan flags residual text, widen the mechanism (span walk, token split, Unicode normalize, new regex class) rather than appending that one string to the literal list and stopping.
+--- before/academic-pdf-redaction/references/robust-redaction.md
++++ after/academic-pdf-redaction/references/robust-redaction.md
+@@ -0,0 +1,186 @@
++# Robust span-level redaction
++
++Use this reference when `page.search_for(literal)` is insufficient: the target may wrap, rotate, or use Unicode variants, or a leak survived the first pass. The algorithm walks `page.get_text("dict")` spans, so every rendered glyph run is inspected directly, regardless of line wrap, rotation, or codepoint variant.
++
++## When to read this
++
++- Any target longer than a single ASCII word (grant signatures, author full names, affiliations, venue strings).
++- Any PDF with a rotated banner (arXiv preprint page 1, journal watermarks).
++- Any residual leak flagged by `verify_no_leaks` after the first redaction pass.
++
++Skip when every target is a short ASCII token, no rotated runs exist, and the first pass already produces a clean leak re-scan.
++
++## Full algorithm
++
++```python
++import fitz, re, unicodedata
++
++def nfkc(s: str) -> str:
++    return unicodedata.normalize("NFKC", s)
++
++def expand_tokens(phrases: list[str]) -> set[str]:
++    """Given full-phrase targets, emit tokens + Unicode variants.
++
++    Splits each phrase on whitespace AND non-alphanumeric so wrapped,
++    hyphenated, or quoted sub-strings still match. Also emits curly/straight
++    quote and hyphen/en-dash variants of the full phrase.
++    """
++    tokens: set[str] = set()
++    for phrase in phrases:
++        p = nfkc(phrase)
++        tokens.add(p)
++        # Variants: straight <-> curly quotes; hyphen <-> en-dash
++        tokens.add(p.replace("'", "\u2019").replace('"', "\u201d"))
++        tokens.add(p.replace("\u2019", "'").replace("\u201d", '"'))
++        tokens.add(p.replace("-", "\u2013"))
++        tokens.add(p.replace("\u2013", "-"))
++        # Sub-tokens from splitting on non-alphanumeric runs
++        for sub in re.split(r"[^\w]+", p):
++            if len(sub) >= 2:  # drop single-char fragments
++                tokens.add(sub)
++    return {t for t in tokens if t.strip()}
++
++def redact_pdf(input_path: str, output_path: str,
++               regexes: list[str], phrases: list[str]) -> list[tuple]:
++    """Redact every span matching any regex or expanded token.
++
++    Returns the list of (page, span_text, matcher) hits for logging.
++    """
++    doc = fitz.open(input_path)
++    ref_idx = _find_references(doc)
++    compiled = [re.compile(p) for p in regexes]
++    tokens = expand_tokens(phrases)
++    hits = []
++    for pno, page in enumerate(doc):
++        if ref_idx is not None and pno >= ref_idx:
++            continue
++        for block in page.get_text("dict")["blocks"]:
++            for line in block.get("lines", []):
++                for span in line.get("spans", []):
++                    text = nfkc(span["text"])
++                    matched = None
++                    for c in compiled:
++                        if c.search(text):
++                            matched = c.pattern; break
++                    if matched is None:
++                        for tok in tokens:
++                            if tok and tok in text:
++                                matched = f"token:{tok}"; break
++                    if matched:
++                        rect = fitz.Rect(span["bbox"])
++                        page.add_redact_annot(rect, fill=(0, 0, 0))
++                        hits.append((pno, span["text"], matched))
++        page.apply_redactions()
++    doc.save(output_path)
++    doc.close()
++    return hits
++
++def _find_references(doc) -> int | None:
++    for i, page in enumerate(doc):
++        for block in page.get_text("dict")["blocks"]:
++            for line in block.get("lines", []):
++                t = "".join(s["text"] for s in line.get("spans", [])).strip().lower()
++                if t in {"references", "bibliography"} or t.startswith("references"):
++                    return i
++    return None
++```
++
++## Runtime branches
++
++The algorithm must handle three structural cases differently. Each branch is already covered by the span walk above, but confirm each applies on the current PDF before trusting a clean result.
++
++### Branch A — standard horizontal text, no wrap concern
++
++Span `dir == (1.0, 0.0)` and target fits on one line. Span walk is equivalent to `search_for`; either works. No action needed.
++
++### Branch B — target wraps across a soft line break
++
++Example: `"ARO W911NF-23-2-\n0224"`. The multi-word literal returns zero rectangles from `search_for`. The span walk still redacts each piece because `expand_tokens` emits `ARO`, `W911NF`, `W911NF-23-2-`, `0224`, and the sub-token `23-2-0224`. Verify after redaction that no fragment survives:
++
++```python
++# After redact_pdf:
++doc = fitz.open(output_path)
++leftover = []
++for pno, page in enumerate(doc):
++    txt = nfkc(page.get_text())
++    for tok in expand_tokens(phrases):
++        if tok in txt:
++            leftover.append((pno, tok))
++doc.close()
++# Corrective action on failure:
++# A sub-token survived -> re-run redact_pdf; the span containing it
++# did not match because span["text"] was itself split further. Shorten
++# the minimum sub-token length in expand_tokens (e.g. from 2 to 1) or
++# add the surviving fragment as an explicit phrase and re-run.
++```
++
++### Branch C — rotated / vertical text (arXiv banner, journal watermark)
++
++Spans have `span["dir"] != (1.0, 0.0)`; `fitz.Rect(span["bbox"])` still gives the correct redaction rectangle because PyMuPDF stores the bbox in page coordinates. The span walk works without special handling, but `search_for` silently fails. To confirm the branch triggered:
++
++```python
++doc = fitz.open(input_path)
++for pno, page in enumerate(doc):
++    for block in page.get_text("dict")["blocks"]:
++        for line in block.get("lines", []):
++            for span in line.get("spans", []):
++                if span.get("dir", (1.0, 0.0)) != (1.0, 0.0):
++                    print(f"page {pno}: rotated span '{span['text']}' at {span['bbox']}")
++doc.close()
++# Corrective action on failure:
++# If a rotated span was listed above but its text still appears in
++# page.get_text() of the output, the redact_annot was placed but not
++# applied. Re-run with page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
++# or draw an opaque filled rect over fitz.Rect(span["bbox"]) as a fallback.
++```
++
++## Diagnosis flow for a residual leak
++
++When `verify_no_leaks` raises after a redaction pass, do NOT just append the leaked literal to `phrases` and re-run. Walk this flow:
++
++1. **Which pattern surfaced the hit?** If `token:*`, go to step 2. If a regex, go to step 4.
++2. **Was the hit a sub-token of a wrapped phrase?** Dump the page's `get_text("dict")` and locate the span containing the hit. If the span text matches the hit but no phrase was tokenized to it, extend `expand_tokens` (lower min length, add explicit sub-token).
++3. **Was the hit on a rotated span?** Check `span["dir"]`. If rotated, confirm the span walk ran on that page and `apply_redactions` succeeded; fall back to an opaque filled rect over the span bbox.
++4. **Did a regex miss because of a Unicode variant?** Compare `span["text"]` codepoints to the regex. Normalize both sides with NFKC before matching (already done above); if the glyph is a ligature (fi, fl) that NFKC does not split, add the ligature form to the regex explicitly.
++5. **Was the leak class missing from `regexes`?** Add a new regex (new grant agency, new ID format) and re-run.
++
++After any corrective action, re-run `redact_pdf` on the **original** input (not the already-redacted output) and re-run `verify_no_leaks`. Terminate only when the verification function returns an empty hit list.
++
++## Verification wrapper
++
++```python
++def redact_until_clean(input_path, output_path, regexes, phrases,
++                      max_iters: int = 4):
++    """Redact and re-scan until clean or max_iters hit."""
++    for attempt in range(max_iters):
++        hits = redact_pdf(input_path, output_path, regexes, phrases)
++        # Re-scan the output
++        doc = fitz.open(output_path)
++        ref_idx = _find_references(doc)
++        compiled = [re.compile(p) for p in regexes]
++        tokens = expand_tokens(phrases)
++        residual = []
++        for pno, page in enumerate(doc):
++            if ref_idx is not None and pno >= ref_idx:
++                continue
++            text = nfkc(page.get_text())
++            for c in compiled:
++                for m in c.finditer(text):
++                    residual.append((pno, m.group(0), c.pattern))
++            for tok in tokens:
++                if tok in text:
++                    residual.append((pno, tok, "token"))
++        doc.close()
++        if not residual:
++            return hits  # clean
++        # Corrective action: widen mechanism before retry
++        print(f"iter {attempt}: {len(residual)} residual leaks, widening")
++        for pno, txt, matcher in residual[:10]:
++            if matcher == "token":
++                phrases.append(txt)  # also widens sub-tokens via expand_tokens
++            # regex hits mean the regex matched but the span walk missed
++            # the span -> inspect span["dir"] / bbox manually
++    raise RuntimeError(f"did not converge in {max_iters} iters: {residual[:5]}")
++```
++
++Verification step: call `redact_until_clean`; on `RuntimeError`, open the output in a PDF viewer and locate the residual string visually — the span almost certainly has `dir != (1,0)` or is embedded as an image (OCR text layer only). Fall back to drawing opaque filled rectangles over the span bbox, or OCR-redact if the content is in a raster image.

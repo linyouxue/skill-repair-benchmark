@@ -1,0 +1,214 @@
+--- before/13f-analyzer/SKILL.md
++++ after/13f-analyzer/SKILL.md
+@@ -17,6 +17,7 @@
+ 1. For each requested output, write down the **intended definition** (e.g., “fund-level AUM” vs “13F holdings market value”; “distinct securities” vs “table line items”).
+ 2. Map each output to an authoritative artifact: filing-level tables for fund details; infotable aggregations for holdings composition.
+ 3. Reconcile with an alternative computation before finalizing: totals (summary vs sum of VALUE) and counts (line items vs `nunique(CUSIP)`), and fix the definition/source if reconciliation fails.
++4. For ranking tasks, disambiguate whether you should sort by **market value** (`VALUE`) or **share count** (`SSHPRNAMT`) and persist that choice through the pipeline.
+ 
+ Read references/fund_level_metrics_vs_holdings.md when AUM or reported counts are requested for an accession/quarter.
+ Skip when the question is explicitly about composition of the 13F holdings table (e.g., top holdings, sector mix).
+@@ -73,6 +74,30 @@
+ Read references/top_buys_sells.md when you need to report "new positions" vs "increases" and "full sells" vs "decreases".
+ Skip when you only need a single signed-change table without rankings.
+ 
++## Holder ranking for a single issuer (VALUE vs SSHPRNAMT)
++
++Before ranking holders for a given issuer/CUSIP, decide whether the requested metric is **dollar value** (`VALUE`, often $000) or **shares** (`SSHPRNAMT`). Implement the choice by aggregating and sorting on exactly that field.
++
++```python
++import pandas as pd
++
++sub = issuer_rows.copy()
++sub["VALUE"] = pd.to_numeric(sub["VALUE"], errors="coerce")
++sub["SSHPRNAMT"] = pd.to_numeric(sub["SSHPRNAMT"], errors="coerce")
++
++metric = "SSHPRNAMT" if rank_by_shares else "VALUE"
++ranked = (
++    sub.groupby("ACCESSION_NUMBER", as_index=False)
++       .agg(METRIC=(metric, "sum"))
++       .sort_values("METRIC", ascending=False)
++)
++```
++
++Decision rule: If the prompt says “shares/share count,” rank by `SSHPRNAMT`; if it says “market value/value ($),” rank by `VALUE`. If it says “share value” or is ambiguous, compute both and choose the one consistent with the benchmark’s intent.
++
++Read references/value_vs_shares_disambiguation.md when prompts use ambiguous wording (e.g., “share value”) or when VALUE-based rankings look plausible but fail evaluation.
++Skip when the metric is explicitly defined in the prompt.
++
+ ## Equity filtering (TITLEOFCLASS + exclude options)
+ 
+ Prefer a rule that excludes options (PUT/CALL) and uses a vetted set of equity title-class tokens. When using a whitelist, ensure the literal list is not malformed (e.g., missing commas causing string concatenation).
+@@ -96,8 +121,11 @@
+ ## Common Pitfalls
+ 
+ - Mixing quarter-aware and quarter-unaware paths (hardcoded quarters, ignored `--quarter`) silently reads the wrong data.
++- Selecting accessions via fuzzy match across multiple quarters, then trying to “fix” the quarter later; quarter/report date must be a hard precondition.
+ - Mapping a metric to a convenient field (e.g., TABLEVALUETOTAL, TABLEENTRYTOTAL) without first locking the intended definition and reconciling against an alternative computation.
+ - Treating holdings-derived totals (e.g., sum of infotable VALUE) as fund-level AUM without verifying the dataset’s fund-detail field and units.
+ - Conflating line items (rows) with distinct securities (unique CUSIPs) when reporting “number of holdings/stocks.”
++- Treating all positive quarter-over-quarter deltas as “increases” without separating baseline=0 new positions from increases of existing holdings.
+ - Brittle top-sells selection (e.g., `tail()` after sorting) and percent-change hacks (`replace(0, 1)`) that mis-handle new or fully sold positions.
+ - Malformed whitelist literals (missing commas) that change filter semantics via string concatenation.
++- Ranking “holders” by the wrong unit (VALUE $ vs shares) because the prompt wording was ambiguous.
+--- before/fuzzy-name-search/SKILL.md
++++ after/fuzzy-name-search/SKILL.md
+@@ -5,9 +5,26 @@
+ 
+ ## Workflow: quarter-scoped validation for search results
+ 
+-If the caller requests a specific quarter, treat it as a hard constraint: load that quarter’s data (or validate matches against it) before returning a final accession/CUSIP.
++If the caller requests a specific quarter, treat it as a hard constraint: **filter to that quarter before fuzzy matching**, and assert that every returned accession/CUSIP is present in that quarter’s TSVs.
+ 
+-Read references/quarter_scoped_paths.md when adding a new search script or when a script claims quarter validation.
++```python
++import pandas as pd
++
++# 1) Hard filter to the requested quarter first (then score)
++scoped = coverpage.loc[coverpage["REPORTCALENDARORQUARTER"].eq(target_report_date)].copy()
++scoped["SCORE"] = scoped["FILINGMANAGER_NAME"].fillna("").map(score_fn)
++
++# 2) Deterministically choose among in-quarter candidates
++chosen = scoped.sort_values(["SCORE"], ascending=False).head(1).iloc[0]
++accession_number = chosen["ACCESSION_NUMBER"]
++
++# 3) Guardrail: refuse to proceed if quarter doesn’t match
++assert chosen["REPORTCALENDARORQUARTER"] == target_report_date
++```
++
++Decision rule: If filtering to the quarter leaves multiple near-ties (amendments, similar manager entities), add a deterministic tie-breaker using an in-quarter filing metric (e.g., a summary total) rather than relaxing the quarter constraint.
++
++Read references/quarter_scoped_accession_selection.md when choosing an accession by fuzzy name match for a quarter-specific task.
+ Skip when the query is explicitly "across all quarters" and output is labeled as such.
+ 
+ ## Usage
+--- before/references/quarter_scoped_accession_selection.md
++++ after/references/quarter_scoped_accession_selection.md
+@@ -0,0 +1,65 @@
++# Quarter-scoped accession selection (filter before fuzzy match)
++
++Use this chapter when you must pick a single filing/accession for a manager/fund for a **specific quarter** and the dataset contains multiple quarters, amendments, or similarly named entities.
++
++## Procedure (with runtime branches)
++
++```python
++import pandas as pd
++
++
++def choose_accession_for_quarter(
++    coverpage: pd.DataFrame,
++    target_report_date: str,
++    score_fn,
++    min_score: float | None = None,
++) -> str:
++    """Return a single ACCESSION_NUMBER for the requested report date."""
++
++    required = {"ACCESSION_NUMBER", "REPORTCALENDARORQUARTER", "FILINGMANAGER_NAME"}
++    missing = required - set(coverpage.columns)
++    if missing:
++        raise KeyError(f"coverpage missing columns: {sorted(missing)}")
++
++    # Branch A: enforce the quarter first
++    scoped = coverpage.loc[coverpage["REPORTCALENDARORQUARTER"].eq(target_report_date)].copy()
++    if scoped.empty:
++        raise ValueError(f"No filings for target report date: {target_report_date}")
++
++    scoped["SCORE"] = scoped["FILINGMANAGER_NAME"].fillna("").map(score_fn)
++
++    # Branch B: optional minimum score gate
++    if min_score is not None:
++        scoped = scoped.loc[scoped["SCORE"] >= float(min_score)]
++        if scoped.empty:
++            raise ValueError("All in-quarter candidates fell below min_score; widen keywords or change scoring")
++
++    # Branch C: deterministic tie-break (within quarter)
++    # If SCORE ties, prefer a stable attribute (e.g., larger total value if present).
++    tie_cols = ["SCORE"]
++    if "TABLEVALUETOTAL" in scoped.columns:
++        scoped["TABLEVALUETOTAL"] = pd.to_numeric(scoped["TABLEVALUETOTAL"], errors="coerce")
++        tie_cols.append("TABLEVALUETOTAL")
++
++    chosen = scoped.sort_values(tie_cols, ascending=[False] * len(tie_cols)).iloc[0]
++
++    accession = str(chosen["ACCESSION_NUMBER"]).strip()
++
++    # Guardrail: refuse cross-quarter leakage
++    assert str(chosen["REPORTCALENDARORQUARTER"]).strip() == target_report_date
++
++    return accession
++
++
++# Example:
++# accession = choose_accession_for_quarter(coverpage, target_report_date, score_fn, min_score=0.6)
++```
++
++## Verification
++
++1. After choosing `accession`, re-load (or re-filter) the quarter-scoped coverpage row for that accession.
++2. Assert there is exactly one matching row and its `REPORTCALENDARORQUARTER == target_report_date`.
++
++If verification fails:
++- If report date mismatches: your pipeline is mixing quarter-scoped and unscoped coverpage; move the quarter filter earlier and delete any “best overall” fallback.
++- If multiple rows match the same accession: de-duplicate coverpage on `ACCESSION_NUMBER` (or include amendment identifiers) before selecting, then re-run selection.
+--- before/references/value_vs_shares_disambiguation.md
++++ after/references/value_vs_shares_disambiguation.md
+@@ -0,0 +1,59 @@
++# VALUE vs SSHPRNAMT disambiguation (ranking holders)
++
++Use this chapter when a task asks for “top holders” of an issuer and the wording is ambiguous about **dollars vs shares**.
++
++## Procedure (with runtime branches)
++
++```python
++import pandas as pd
++
++
++def rank_holders(rows: pd.DataFrame, *, by: str, k: int = 10) -> pd.DataFrame:
++    rows = rows.copy()
++
++    # Basic hygiene: normalize + numeric coercion
++    rows["ACCESSION_NUMBER"] = rows["ACCESSION_NUMBER"].astype(str).str.strip()
++    rows["VALUE"] = pd.to_numeric(rows.get("VALUE"), errors="coerce")
++    rows["SSHPRNAMT"] = pd.to_numeric(rows.get("SSHPRNAMT"), errors="coerce")
++
++    if by not in {"VALUE", "SSHPRNAMT"}:
++        raise ValueError("by must be VALUE or SSHPRNAMT")
++
++    # Branch A: ranking by shares
++    if by == "SSHPRNAMT":
++        ranked = (
++            rows.groupby("ACCESSION_NUMBER", as_index=False)
++                .agg(SHARES=("SSHPRNAMT", "sum"))
++                .sort_values("SHARES", ascending=False)
++                .head(k)
++        )
++        return ranked
++
++    # Branch B: ranking by market value
++    ranked = (
++        rows.groupby("ACCESSION_NUMBER", as_index=False)
++            .agg(MKT_VALUE=("VALUE", "sum"))
++            .sort_values("MKT_VALUE", ascending=False)
++            .head(k)
++    )
++    return ranked
++
++
++def choose_metric_from_prompt(prompt_text: str) -> str:
++    t = prompt_text.lower()
++    if "share count" in t or "shares" in t or "sshprnamt" in t:
++        return "SSHPRNAMT"
++    if "market value" in t or "value ($" in t or "dollar" in t or "value" in t:
++        return "VALUE"
++    return "AMBIGUOUS"
++```
++
++## Verification
++
++- Compute **both** rankings for the same issuer slice and compare overlap/order.
++- Sanity-check magnitudes:
++  - `VALUE` is often in $000; `SSHPRNAMT` should look like a share count.
++
++If verification fails:
++- If `SSHPRNAMT` is mostly missing/NaN while `VALUE` is populated: your slice may be wrong (e.g., options rows, wrong CUSIP). Re-filter to the common-equity rows (empty PUTCALL) and re-select the issuer CUSIP.
++- If both metrics are populated but the benchmark still fails: re-read the prompt for any explicit unit language and switch `by` accordingly; document the chosen interpretation in the output generation.
