@@ -18,3 +18,10 @@ SkillHone 在 `repair` 上执行五轮开发评分，冻结第 3 轮候选。人
 ## WML + GPT-5.2
 
 [冻结 Skill、repair 组 attempt、环境参考验收和审计报告](wml-gpt5.2/README.md)。repair 组无有效结果，三组泛化测试各有一条审计有效失败。
+
+<!-- skillopt-xhigh-20261220:flink-query -->
+## SkillOpt GPT‑5.2 xhigh
+
+保留历史 GPT‑5.2 high 修复选版及冻结包，三组各有 3 次经独立验收的 GPT‑5.2 xhigh 泛化结果。三个组等权平均正确率为 **64.38%**。原 9 条提前结束的记录、分数及索引均留档，未计入本次均值。Chat 对照未计入。
+
+[逐次成绩及新旧轨迹](../evaluation/results/methods/skillopt-gpt5.2-xhigh/README.md) · [修复选版](skillopt-gpt5.2-xhigh/README.md)
