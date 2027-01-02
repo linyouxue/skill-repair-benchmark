@@ -1,5 +1,9 @@
 # 训练运行证据
 
+[SkillOpt · GPT-5.2 xhigh](skillopt-gpt5.2-xhigh/README.md) 使用训练集第 1 轮通过验收的[冻结包](skillopt-gpt5.2-xhigh/skills/)。原始基线超时，无法估算训练提升。[四组测试](../evaluation/results/methods/skillopt-gpt5.2-xhigh/README.md) · [本次发布文件校验](skillopt-gpt5.2-xhigh/checksums.json)
+
+冻结包中 licenses/seisbench.LICENSE 沿用原任务的空文件，不能作为授权证明。选版清单中的原始运行路径及散列用于追溯本地记录，公开归档以方法 README 中的相对链接为准。
+
 [WML](wml-gpt5.2/skills/) [有效 15/15](../evaluation/results/methods/wml-gpt5.2/runs.json)，泛化均值 69.92%。[SkillTTA](skilltta-gpt5.2/skills/) [有效 15/15](../evaluation/results/methods/skilltta-gpt5.2/runs.json)，泛化均值 70.33%。
 
 原题 GPT-5.2 原 Skill 运行见[历史诊断](../diagnosis/README.md)。原题 P、S 两项 F1 测试均失败，binary reward 为 0。三种修复方法均已完成冻结版四组 CEED 测试。[测试结果](../evaluation/results/README.md)
