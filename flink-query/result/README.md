@@ -18,3 +18,5 @@ SkillHone 在 `repair` 上执行五轮开发评分，冻结第 3 轮候选。人
 ## WML + GPT-5.2
 
 [冻结 Skill、repair 组 attempt、环境参考验收和审计报告](wml-gpt5.2/README.md)。repair 组无有效结果，三组泛化测试各有一条审计有效失败。
+
+- [SkillRevise frozen Skill and verified xhigh retests](skillrevise-gpt5.2-xhigh/README.md)
