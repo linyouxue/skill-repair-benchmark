@@ -19,3 +19,24 @@
 | 3 | `jpg-ocr-stat-skillopt-20261102T055201Z` | 20/20 | 16/20 | 15/65 | `end_turn` |
 
 All submitted runs completed normally. `task_passed=false` in their metadata means only that this verifier reserves pass for 40/40; it is not an infrastructure or trajectory-health failure.
+
+## `group_01` and `group_03` (Opus 4.7 max, added 2026-12-26)
+
+- Configuration: `tatu/claude-opus-4-7`, `reasoning_effort=max`, OpenHands ACP Agent, concurrency 1, max 65 parent iterations, same frozen Skill bundle (`jpg-ocr-stat/result/skillopt__opus47-tatu-r2-image-aware/skills/`).
+- Integrity: Large `llm_trajectory.jsonl` / `results.jsonl` (>10 MB) are losslessly compressed with `xz -6` (and split into `<=85 MiB` `.partXX` chunks when exceeding 85 MiB). Reassembly commands and original SHA-256 checksums are recorded in `group_01/metadata/MANIFEST.json` and `group_03/metadata/MANIFEST.json`.
+- Excluded fault attempt: An earlier `group_03` run hit a gateway 500/timeout and resource-probe failure (`environment_acceptance.passed=false`); it is excluded from the 3 valid repeats below and retained locally.
+- Disclosure: `group_01` reuses 3 previously accepted runs (`jpg-opus47-groups13-repair-20261215`); `group_03` contains 3 fresh recovery runs (`jpg-opus47-group03-recovery-20261221-epoch03`). Both groups are reported separately from `group_02`.
+
+| Group | Run 1 | Run 2 | Run 3 | Total | Mean |
+|---|---:|---:|---:|---:|---:|
+| `group_01` | 29/40 (72.50%) | 19/40 (47.50%) | 25/40 (62.50%) | 73/120 | **60.83%** |
+| `group_03` | 29/40 (72.50%) | 34/40 (85.00%) | 29/40 (72.50%) | 92/120 | **76.67%** |
+
+| Group | Run | Run ID | Date | Amount | Joint | Iterations | Stop |
+|---|---|---|---:|---:|---:|---:|---|
+| `group_01` | 1 | `ef1b97cac932-group_01-r01-245495e6d7` | 18/20 | 11/20 | 9/20 | 65/65 | `max_iterations` |
+| `group_01` | 2 | `d8e957440c0c-group_01-r02-2e2a2a31c9` | 15/20 | 4/20 | 4/20 | 65/65 | `max_iterations` |
+| `group_01` | 3 | `b58a6dc755ee-group_01-r03-3ae0a2ba43` | 15/20 | 10/20 | 7/20 | 65/65 | `max_iterations` |
+| `group_03` | 1 | `a6afe587b391-jpg-g03-r1-009312d5ee1c` | 14/20 | 15/20 | 11/20 | 65/65 | `max_iterations` |
+| `group_03` | 2 | `601c2a3f82bb-jpg-g03-r2-84d80d9ad732` | 18/20 | 16/20 | 15/20 | 65/65 | `max_iterations` |
+| `group_03` | 3 | `6cb9f90c84ae-jpg-g03-r3-563712eefb55` | 13/20 | 16/20 | 11/20 | 65/65 | `max_iterations` |
