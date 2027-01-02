@@ -1,0 +1,376 @@
+--- before/obspy-data-api/SKILL.md
++++ after/obspy-data-api/SKILL.md
+@@ -11,6 +11,9 @@
+ 
+ Seismograms of various formats (e.g. SAC, MiniSEED, GSE2, SEISAN, Q, etc.) can be imported into a `Stream` object using the `read()` function.
+ 
++
++
++If you already have waveform data as NumPy arrays (e.g., from an `.npz` file), you can also construct `Trace`/`Stream` objects manually (without `read()`); see the NPZ/NumPy subsection below.
+ Streams are list-like objects which contain multiple `Trace` objects, i.e. gap-less continuous time series and related header/meta information.
+ 
+ Each Trace object has the attribute `data` pointing to a NumPy `ndarray` of the actual time series and the attribute `stats` which contains all meta information in a dict-like `Stats` object. Both attributes `starttime` and `endtime` of the Stats object are `UTCDateTime` objects.
+@@ -68,6 +71,79 @@
+ UTCDateTime(2009, 8, 24, 0, 20, 3)
+ ```
+ 
++
++
++### Build an ObsPy `Stream` from NPZ / NumPy arrays (no file reader)
++
++Some datasets provide waveform data as in-memory NumPy arrays (e.g., `.npz` with `data`, `dt`, and `channels`) rather than a file format readable by `obspy.read()`. In that case, construct `Trace`/`Stream` objects manually so the time axis, sampling, and channel mapping are explicit.
++
++Common pitfalls:
++- **Channel names** may come as bytes or a 0-d/object NumPy array; decode/unwrap before splitting.
++- **Data orientation** is usually `(n_samples, n_channels)` but sometimes `(n_channels, n_samples)`.
++- Always set **`stats.delta`/`stats.sampling_rate`** from `dt`, and set a **deterministic `starttime`** (e.g., `UTCDateTime(0)`) so pick-time ↔ index conversion is well-defined.
++- For many ML pickers, component **ordering matters** (often expected: **Z/N/E**). Reorder traces using the channel suffix.
++
++```python
++import numpy as np
++from obspy import Stream, Trace, UTCDateTime
++
++npz = np.load('example.npz', allow_pickle=True)
++
++data = npz['data']          # (n_samples, n_channels) e.g., (12000, 3)
++dt = float(npz['dt'])       # sampling interval (seconds)
++channels_raw = npz['channels']
++
++# Robustly parse channels (may be bytes, 0-d array, or object array)
++if isinstance(channels_raw, np.ndarray):
++    if channels_raw.shape == ():
++        channels_raw = channels_raw.item()
++    elif channels_raw.size == 1:
++        channels_raw = channels_raw.reshape(()).item()
++if isinstance(channels_raw, (bytes, np.bytes_)):
++    channels_raw = channels_raw.decode('utf-8')
++channels = [c.strip() for c in str(channels_raw).split(',') if c.strip()]
++
++# If data is provided as (n_channels, n_samples), transpose it.
++if data.ndim == 2 and data.shape[0] == len(channels) and data.shape[1] != len(channels):
++    data = data.T
++
++starttime = UTCDateTime(0)  # deterministic reference time
++
++st = Stream()
++for i, ch in enumerate(channels):
++    tr = Trace(data=data[:, i].astype(np.float32, copy=False))
++    tr.stats.delta = dt
++    tr.stats.sampling_rate = 1.0 / dt
++    tr.stats.starttime = starttime
++    tr.stats.channel = ch
++    st += tr
++
++# Optional but often important: reorder to a consistent Z/N/E order.
++# Many ML pickers assume channels ordered like [Z, N, E].
++order = {'Z': 0, 'N': 1, 'E': 2}
++st.traces.sort(key=lambda tr: order.get(tr.stats.channel[-1].upper(), 99))
++```
++
++**Mapping a pick time back to a sample index**
++
++If you obtain a pick time (seconds-after-start or a `UTCDateTime`), convert it to an index on the *original* sampling grid:
++
++```python
++sr = st[0].stats.sampling_rate
++t0 = st[0].stats.starttime
++
++# UTCDateTime case
++idx = int(round((pick_time - t0) * sr))
++
++# Relative-seconds case
++# idx = int(round(pick_seconds / dt))
++
++idx = max(0, min(idx, st[0].stats.npts - 1))  # optional clipping
++```
++
++**Warning: resampling / changing `dt`**
++
++If you resample or otherwise change `dt` for model convenience, benchmarks usually still expect `pick_idx` on the **original NPZ sampling grid**. Keep `dt_original` and map back (e.g., `idx_original ≈ round(idx_resampled * dt_resampled / dt_original)`), or convert picks to seconds relative to `starttime` and then divide by `dt_original`.
+ ## Event Metadata
+ 
+ Event metadata are handled in a hierarchy of classes closely modelled after the de-facto standard format [QuakeML](https://quake.ethz.ch/quakeml/). See `read_events()` and `Catalog.write()` for supported formats.
+--- before/seisbench-model-api/SKILL.md
++++ after/seisbench-model-api/SKILL.md
+@@ -92,3 +92,220 @@
+ - Although the seisbench model API will normalize the waveform for you, it is still highly suggested to apply normalization yourself. Since seisbench's normalization scheme uses an epsilon `(waveform - mean(waveform)) / (std(waveform) + epsilon)`, for extremely small values (such as `<=1e-10`), their normalization can destroy the signals in the waveform.
+ 
+ - The seisbench model API can process a stream of waveform data of arbitrary length. Hence, it is not necessary to segment the data yourself. In addition, you should not assume a stream of waveform can only contain one P-wave and one S-wave. It is the best to treat the stream like what it is: a stream of continuous data.
++
++
++
++## SkillsBench: seismic-phase-picking (NPZ → SeisBench → /root/results.csv)
++
++This section is a benchmark-ready, copy/paste workflow for the SkillsBench task where each input file is an NPZ in `/root/data/*.npz` containing:
++- `data`: waveform array (typically `npts × 3`)
++- `dt`: sampling interval in seconds
++- `channels`: comma-separated channel names (e.g., `DPE,DPN,DPZ`)
++
++You must write `/root/results.csv` with **exactly** these columns: `file_name,phase,pick_idx`.
++- `phase` must be `P` or `S`.
++- `pick_idx` must be a 0-based integer index into the **original NPZ sampling**.
++- The verifier fails immediately if `/root/results.csv` is missing — always create it, even if empty.
++
++### Recommended pretrained picker
++- Strong, fast default on CPU: `PhaseNet` (pretrained: `original`)
++- Alternative (slower, sometimes stronger S picks): `EQTransformer`
++
++List available weights:
++```python
++import seisbench.models as sbm
++print(sbm.PhaseNet.list_pretrained())
++print(sbm.EQTransformer.list_pretrained())
++```
++
++### Which API to use (annotate vs classify)
++For this benchmark, prefer `model.annotate(stream)`:
++- It returns an ObsPy `Stream` of **probability traces over time** (characteristic functions).
++- You can apply your own thresholds and keep **at most one P and one S** per file (avoids precision collapse from many low-confidence picks).
++- You can safely map picks back to original NPZ indices even if the model internally resamples.
++
++`model.classify(stream)` can also work (it returns discrete picks), but you still need to filter down to at most one P/S and map times → indices. The exact pick object fields can vary by model/version; inspect with `type(picks[0])`, `dir(picks[0])`, or `vars(picks[0])`.
++
++### Input stream expectations (metadata + component order)
++Build a 3-trace `obspy.Stream`:
++- one `Trace` per component,
++- `trace.stats.sampling_rate = 1/dt`,
++- `trace.stats.starttime = UTCDateTime(0)` (any consistent reference works),
++- `trace.stats.channel` set to the component code.
++
++Component order matters for many pickers. If your channels end in `Z`, `N`, `E` (e.g., `DPZ,DPN,DPE`), reorder to **Z,N,E** before creating traces.
++
++### What SeisBench handles internally (important for index mapping)
++SeisBench models typically:
++- normalize internally,
++- may resample to `model.sampling_rate`.
++
++Therefore, the annotation traces returned by `annotate()` can have a **different** `stats.sampling_rate` than your original NPZ. Do **not** treat annotation sample indices as NPZ indices. Convert via time:
++- `pick_time = ann_start + i / ann_sr`
++- `pick_idx = round((pick_time - t0) / dt_original)` and clip to `[0, npts-1]`.
++
++### Discrete pick strategy (default aimed at good F1)
++A conservative, benchmark-friendly default:
++- Apply per-phase probability thresholds (`P_THRESH`, `S_THRESH`).
++- Keep **only the strongest** P peak and strongest S peak above threshold.
++- Enforce `S` occurs after `P` (e.g., at least `MIN_SP_GAP_S` seconds later).
++
++This avoids producing many false picks (precision collapse), which hurts F1.
++
++### Minimal end-to-end script (copy/paste)
++```python
++import os, glob, csv
++import numpy as np
++import torch
++import seisbench.models as sbm
++from obspy import Stream, Trace, UTCDateTime
++
++DATA_DIR = '/root/data'
++OUT_CSV = '/root/results.csv'
++
++# Tune these if precision/recall is off
++P_THRESH = 0.30
++S_THRESH = 0.30
++MIN_SP_GAP_S = 0.20  # enforce S after P by at least this many seconds
++
++def parse_channels(ch_field):
++    # npz may store this as a numpy scalar, bytes, or str
++    if isinstance(ch_field, np.ndarray) and ch_field.shape == ():
++        ch_field = ch_field.item()
++    if isinstance(ch_field, (bytes, bytearray)):
++        ch_field = ch_field.decode('utf-8', errors='ignore')
++    return [c.strip() for c in str(ch_field).split(',') if c.strip()]
++
++def reorder_to_zne(data, channels):
++    '''Reorder columns to Z,N,E if channel suffixes allow; otherwise keep.'''
++    comp_idx = {}
++    for i, ch in enumerate(channels):
++        if ch:
++            comp = ch[-1].upper()  # last char: Z/N/E in common channel codes
++            if comp not in comp_idx:
++                comp_idx[comp] = i
++    order = [comp_idx[c] for c in ('Z', 'N', 'E') if c in comp_idx]
++    order += [i for i in range(data.shape[1]) if i not in order]
++    return data[:, order], [channels[i] for i in order]
++
++def build_stream(data, dt, channels, station):
++    sr = 1.0 / float(dt)
++    t0 = UTCDateTime(0)
++    st = Stream()
++    for i in range(min(3, data.shape[1])):
++        tr = Trace(data=data[:, i].astype(np.float32, copy=True))
++        tr.stats.starttime = t0
++        tr.stats.sampling_rate = sr
++        tr.stats.network = 'XX'
++        tr.stats.station = station
++        tr.stats.channel = channels[i] if i < len(channels) else f'CH{i}'
++        st += tr
++    return st, t0
++
++def find_phase_trace(ann_stream, phase):
++    phase = phase.upper()
++    for tr in ann_stream:
++        ch = str(getattr(tr.stats, 'channel', '')).upper()
++        # Common conventions across SeisBench versions: 'P', 'S', '*_P', '*_S', '*.P', '*.S'
++        if ch == phase or ch.endswith(phase) or f'_{phase}' in ch or f'.{phase}' in ch:
++            return tr
++    return None
++
++def pick_top(tr_prob, thresh, after_time=None):
++    '''Return (pick_time, peak_prob) for strongest peak above thresh.'''
++    prob = np.asarray(tr_prob.data, dtype=float)
++    sr = float(tr_prob.stats.sampling_rate)
++    t0 = tr_prob.stats.starttime
++
++    i0 = 0
++    if after_time is not None:
++        i0 = int(np.ceil((after_time - t0) * sr))
++    i0 = max(i0, 0)
++
++    # Small edge margin to avoid padding artifacts
++    margin = max(1, int(0.05 * sr))  # ~50 ms
++    i0 = min(len(prob), i0 + margin)
++    i1 = max(i0, len(prob) - margin)
++    if i1 <= i0:
++        return None
++
++    imax = int(i0 + np.argmax(prob[i0:i1]))
++    pmax = float(prob[imax])
++    if (not np.isfinite(pmax)) or pmax < float(thresh):
++        return None
++
++    pick_time = t0 + imax / sr
++    return pick_time, pmax
++
++def time_to_npz_index(pick_time, t0, dt_orig, npts_orig):
++    idx = int(np.rint((pick_time - t0) / float(dt_orig)))
++    return max(0, min(int(npts_orig) - 1, idx))
++
++def main():
++    # Load model ONCE
++    model = sbm.PhaseNet.from_pretrained('original')
++    model.eval()
++
++    rows = []
++    for path in sorted(glob.glob(os.path.join(DATA_DIR, '*.npz'))):
++        file_name = os.path.basename(path)
++        try:
++            npz = np.load(path, allow_pickle=True)
++            data = npz['data']
++            if data.shape[0] == 3 and data.shape[1] != 3:
++                data = data.T  # tolerate (3, npts)
++            dt_orig = float(npz['dt']) if np.isscalar(npz['dt']) else float(npz['dt'].item())
++            channels = parse_channels(npz['channels'])
++
++            data = np.nan_to_num(data)
++            if np.nanmax(np.abs(data)) < 1e-8:
++                data = data * 1e10  # optional safeguard for extremely small scales
++
++            data, channels = reorder_to_zne(data, channels)
++            st, t0 = build_stream(data, dt_orig, channels, station=os.path.splitext(file_name)[0])
++
++            with torch.no_grad():
++                ann = model.annotate(st)
++
++            # P pick (at most one)
++            p_time = None
++            p_tr = find_phase_trace(ann, 'P')
++            if p_tr is not None:
++                p = pick_top(p_tr, P_THRESH)
++                if p is not None:
++                    p_time, _ = p
++                    p_idx = time_to_npz_index(p_time, t0, dt_orig, data.shape[0])
++                    rows.append({'file_name': file_name, 'phase': 'P', 'pick_idx': p_idx})
++
++            # S pick (at most one), optionally constrained to be after P
++            s_tr = find_phase_trace(ann, 'S')
++            if s_tr is not None:
++                after = (p_time + MIN_SP_GAP_S) if p_time is not None else None
++                s = pick_top(s_tr, S_THRESH, after_time=after)
++                if s is not None:
++                    s_time, _ = s
++                    s_idx = time_to_npz_index(s_time, t0, dt_orig, data.shape[0])
++                    rows.append({'file_name': file_name, 'phase': 'S', 'pick_idx': s_idx})
++
++        except Exception as e:
++            # Keep going; still write a CSV at the end
++            print(f'[warn] failed on {file_name}: {e}')
++
++    # Always write results.csv (even if rows is empty)
++    os.makedirs(os.path.dirname(OUT_CSV), exist_ok=True)
++    with open(OUT_CSV, 'w', newline='') as f:
++        writer = csv.DictWriter(f, fieldnames=['file_name', 'phase', 'pick_idx'])
++        writer.writeheader()
++        writer.writerows(rows)
++
++    assert os.path.exists(OUT_CSV), f'Missing output: {OUT_CSV}'
++
++if __name__ == '__main__':
++    main()
++```
++
++### Quick tuning notes
++- Too many false picks (low precision): increase `P_THRESH`/`S_THRESH` (e.g., 0.4–0.6).
++- Missing arrivals (low recall): decrease thresholds (e.g., 0.2–0.3) or relax `MIN_SP_GAP_S`.
++- If you switch models (e.g., `EQTransformer`), keep the same time → index mapping; only the annotation trace naming might differ. Inspect with:
++  `[(tr.stats.channel, tr.stats.sampling_rate, len(tr.data)) for tr in ann]`.
+--- before/seismic-picker-selection/SKILL.md
++++ after/seismic-picker-selection/SKILL.md
+@@ -73,6 +73,58 @@
+ - Sometimes misses picks from larger earthquakes that are obvious to humans, for unexplained
+ reason
+ 
++## Benchmark addendum: F1-scored phase picking (±0.1 s) for this benchmark
++
++This benchmark grades **separate F1 scores for P and S picks** (pass thresholds are typically **P ≥ 0.7** and **S ≥ 0.6**) using a **tight ±0.1 s correctness window**. Under these constraints, *how many picks you emit* matters as much as the picker itself.
++
++### Default method choice (recommended)
++- **Use a pretrained deep-learning picker as the default**, specifically **SeisBench PhaseNet or EQTransformer**. They are designed for sample-level arrival picking and usually outperform STA/LTA under tight timing tolerances.
++- Prefer STA/LTA only as a last resort; it tends to generate many spurious triggers (false positives) and less precise onsets, which hurts F1 in this setting.
++
++### Output strategy to maximize F1 (precision matters)
++- Avoid emitting many candidate peaks “just in case.” In F1 scoring, **every extra unmatched pick counts as a false positive**, rapidly lowering **precision** and therefore **F1**.
++- **Safe default:** emit **top‑1 P and top‑1 S per file above thresholds**:
++  - One P pick if the best P score ≥ `P_threshold`, else **no P**.
++  - One S pick if the best S score ≥ `S_threshold`, else **no S**.
++  - Thresholds are tunable; increasing them usually increases precision at the cost of recall. When uncertain, bias toward **higher precision** (fewer picks), because “pick spamming” is heavily penalized.
++
++### Simple constraints to cut false positives
++- **Phase order constraint:** enforce **S after P**.
++  - If the best S candidate occurs before the chosen P, either (a) take the best S peak *after* P, or (b) drop S for that trace.
++- Optional **minimum separation** (helps prevent labeling the same onset as both phases): require
++  - `S_idx - P_idx ≥ min_sep_samples`, where `min_sep_samples = round(min_sep_s / dt)` (often 0.3–0.5 s is a reasonable starting range).
++
++### Convert ±0.1 s tolerance into samples (use for peak/NMS settings)
++For each trace, with sampling interval `dt` (seconds per sample):
++
++- `tol_samples = round(0.1 / dt)`
++
++Use `tol_samples` as a sanity check for:
++- non-maximum suppression / peak distance settings (to avoid duplicate picks within the scoring window),
++- any smoothing or peak-refinement window around the model’s probability peak.
++
++Implementation pointer: follow the recipe below → [End-to-end SeisBench recipe (PhaseNet/EQTransformer)](#end-to-end-seisbench-recipe-phaseneteqtransformer).
++
++## End-to-end SeisBench recipe (PhaseNet/EQTransformer)
++
++Goal: produce `/root/results.csv` with columns `file_name, phase, pick_idx`.
++
++1. **Load a pretrained model (recommended defaults)**
++   - PhaseNet: `seisbench.models.PhaseNet`
++   - EQTransformer: `seisbench.models.EQTransformer`
++
++2. **For each `*.npz` trace file**
++   - Load `data` (shape `n_samples × 3`), `dt`, and `channels`.
++   - Run the model to obtain per-sample phase scores/probabilities (either via SeisBench’s high-level `classify(...)` or by forwarding and reading the P/S probability traces).
++   - Select picks with the **top‑1-per-phase** rule + thresholds:
++     - `P_idx = argmax(P_prob)` if `max(P_prob) ≥ P_threshold`.
++     - `S_idx = argmax(S_prob)` if `max(S_prob) ≥ S_threshold`.
++   - Apply constraints:
++     - enforce `S_idx > P_idx` (and optionally `S_idx - P_idx ≥ min_sep_samples`).
++
++3. **Always write the output file**
++   - Create `/root/results.csv` even if you end up emitting zero picks overall (write header only). This prevents verifier failures due to a missing predictions file.
++
+ ## References
+ - This skill is a derivative of Beauce, Eric and Tepp, Gabrielle and Yoon, Clara and Yu, Ellen and Zhu, Weiqiang. _Building a High Resolution Earthquake Catalog from Raw Waveforms: A Step-by-Step Guide_ Seismological Society of America (SSA) Annual Meeting, 2025. https://ai4eps.github.io/Earthquake_Catalog_Workshop/
+ - Allen (1978) - STA/LTA method

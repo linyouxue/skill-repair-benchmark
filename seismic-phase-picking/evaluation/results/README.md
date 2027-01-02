@@ -1,5 +1,7 @@
 # 地震波相位拾取评测结果
 
+[SkillOpt · GPT-5.2 xhigh](methods/skillopt-gpt5.2-xhigh/README.md) 共 12 次有效测试，P 波 1037/1200，S 波 750/1200，总准确率 74.46%。另存 1 次未获评分的网络中断记录，未计入均值。[逐次成绩](methods/skillopt-gpt5.2-xhigh/runs.csv) · [训练与选版](../../result/skillopt-gpt5.2-xhigh/README.md)
+
 [WML](../../result/wml-gpt5.2/skills/) [有效 15/15](methods/wml-gpt5.2/runs.json)，泛化均值 69.92%。[SkillTTA](../../result/skilltta-gpt5.2/skills/) [有效 15/15](methods/skilltta-gpt5.2/runs.json)，泛化均值 70.33%。 分组统计和逐次轨迹见[汇总](summary.json)。
 
 四组均配置为 Tatu GPT-5.2 xhigh，使用 OpenHands 和原版 Skill，每次最多 60 个父迭代。12 条现行运行均确认预载了原版 Skill，显式 Skill 调用数为 0。历史实际请求缺少 effort 字段，393 条成功响应回显 xhigh，10 条 HTTP 500，保留强度证据限制。
